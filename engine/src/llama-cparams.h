@@ -2,7 +2,9 @@
 
 #include "llama.h"
 
+#include <atomic>
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 #define LLAMA_MAX_SEQ 256
@@ -34,6 +36,7 @@ struct llama_cparams {
     bool causal_attn;
     bool offload_kqv;
     bool flash_attn;
+    bool finite_mask_sparse_fa = false; // DeepSeek4.1 finite-mask K/V gather
     bool auto_fa;
     bool fused_gdn_ar;       // use fused gated delta net (autoregressive)
     bool fused_gdn_ch;       // use fused gated delta net (chunked)
@@ -45,6 +48,8 @@ struct llama_cparams {
     bool pipeline_parallel;
     bool ssd_engram_prefetch = false;
     bool ssd_hc_fused = true;
+    bool dsv41_prefill_tail = false;
+    std::shared_ptr<std::atomic<bool>> dsv41_prefill_tail_reported;
 
     std::vector<bool> embeddings_layer_inp; // [n_layer + 1], extract layer input embeddings
 

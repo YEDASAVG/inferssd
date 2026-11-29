@@ -1,4 +1,5 @@
 #include "llama-context.h"
+#include "models/deepseek41-prefill-tail.h"
 #include "llama-node-name.h"
 
 #include "ggml.h"
@@ -45,7 +46,8 @@ static std::atomic<uint64_t> ssd_cpu_sink_context_epoch { 1 };
 
 llama_context::llama_context(
         const llama_model & model,
-              llama_context_params params) :
+              llama_context_params params,
+              bool enable_dsv41_prefill_tail) :
     model(model),
     ssd_runtime(params.ssd_options ? std::make_unique<llama_ssd_context>(*params.ssd_options) : nullptr),
     cvec(std::make_unique<llama_adapter_cvec>()),
@@ -72,6 +74,7 @@ llama_context::llama_context(
         throw std::runtime_error("n_seq_max must be <= " + std::to_string(LLAMA_MAX_SEQ));
     }
 
+    cparams.finite_mask_sparse_fa = model.arch == LLM_ARCH_DEEPSEEK41;
     cparams.n_threads        = params.n_threads;
     cparams.n_threads_batch  = params.n_threads_batch;
     cparams.yarn_ext_factor  = params.yarn_ext_factor  >= 0.0f ? params.yarn_ext_factor  : hparams.yarn_ext_factor;
@@ -95,6 +98,15 @@ llama_context::llama_context(
     cparams.embeddings_layer_inp.resize(hparams.n_layer + 1, false);
     embd_layer_inp.resize(hparams.n_layer + 1);
     cparams.ctx_other = nullptr;
+
+    // Resolve once per context before the graph consumer is constructed.
+    // Normal entry points enable it; native validation can request a full-row
+    // reference through the internal constructor without a launch setting.
+    cparams.dsv41_prefill_tail = enable_dsv41_prefill_tail && model.arch == LLM_ARCH_DEEPSEEK41 &&
+        !params.embeddings && dsv41_prefill_tail_layout(hparams).rows > 0;
+    if (cparams.dsv41_prefill_tail) {
+        cparams.dsv41_prefill_tail_reported = std::make_shared<std::atomic<bool>>(false);
+    }
 
     cparams.n_ctx            = params.n_ctx           == 0    ? hparams.n_ctx_train           : params.n_ctx;
     // A sequence's context past the trained one holds positions the model has not seen, and its cache memory is

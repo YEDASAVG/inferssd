@@ -1442,6 +1442,8 @@ struct ggml_backend_cuda_context {
     // Borrowed from the owning llama context; outlives this backend.
     const ssd::runtime_services * ssd_services = nullptr;
     int device;
+    // This backend is owned by one llama context; reserve-only queries never publish activation.
+    bool finite_mask_sparse_fa_reported = false;
     std::string name;
     cudaEvent_t copy_event = nullptr;
 

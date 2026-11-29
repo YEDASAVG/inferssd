@@ -12,6 +12,8 @@
 #include "../src/llama-arch.h"
 #include "../src/llama-model.h"
 #include "../src/llama-model-loader.h"
+#include "../src/llama-context.h"
+#include "../src/models/deepseek41-prefill-tail.h"
 #include "../src/ssd/dense-homes.h"
 #include "../src/llama-model-saver.h"
 #include "../src/models/deepseek41-engram.h"
@@ -24,6 +26,7 @@
 #include <cinttypes>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <cstdint>
 #include <filesystem>
@@ -79,7 +82,7 @@ static void set_tensor_data(struct ggml_tensor * tensor, void * userdata) {
 }
 
 static void usage(char ** argv) {
-    printf("Usage: %s [-a/--arch arch] [-s/--seed seed] [-v/--verbose] [--kv-grow] [--nextn] [--engram-layouts] [--dense-ssd]\n", argv[0]);
+    printf("Usage: %s [-a/--arch arch] [-s/--seed seed] [-v/--verbose] [--kv-grow] [--nextn] [--engram-layouts] [--dense-ssd] [--prefill-tail]\n", argv[0]);
 }
 
 static std::vector<llama_token> get_tokens(const uint32_t n_tokens, const uint32_t n_vocab, const size_t seed){
@@ -1969,6 +1972,212 @@ static int test_engram_layouts(const size_t seed, const ggml_log_level log_level
     return ok && readers == 0 ? 0 : 1;
 }
 
+
+// Bounded replay exercises the real graph with shared ratio-1 keys, MXFP4
+// experts, an engram after the source, and both fresh and reused top-k masks.
+static int test_prefill_tail(const size_t seed) {
+    auto require = [](bool ok, const char * message) {
+        if (!ok) { throw std::runtime_error(message); }
+    };
+    // Validate the actual workload's bound, and reject later global publishers.
+    llama_hparams hp = {};
+    hp.n_layer = 40; hp.n_swa = 128; hp.swa_type = LLAMA_SWA_TYPE_STANDARD;
+    hp.swa_layers.fill(1);
+    hp.dsv41_kv_source.fill(20);
+    hp.dsv41_index_key_source.fill(20);
+    hp.dsv41_topk_source.fill(20);
+    hp.dsv4_compress_ratios.fill(1);
+    for (int i = 0; i < 20; ++i) { hp.dsv4_compress_ratios[i] = 0; }
+    require(dsv41_prefill_tail_layout(hp).rows == 2414, "wrong 40-layer exact bound");
+    hp.dsv41_kv_source[30] = 30;
+    require(dsv41_prefill_tail_layout(hp).rows == 0, "accepted a later KV publisher");
+    hp.dsv41_kv_source[30] = 20;
+    hp.dsv41_index_key_source[30] = 30;
+    require(dsv41_prefill_tail_layout(hp).rows == 0, "accepted a later index key publisher");
+    hp.dsv41_index_key_source[30] = 20;
+    hp.swa_layers[30] = 0;
+    require(dsv41_prefill_tail_layout(hp).rows == 0, "accepted nonlocal attention");
+
+    // Independent numeric dependency reference: each layer reads its own
+    // preceding W-1 inputs and a fixed shared source. A one-row-short tail
+    // must fail, while the exact tail preserves both output and live caches.
+    auto reference = [](int retained) {
+        constexpr int n = 64, depth = 3, window = 4;
+        const int start = n - retained;
+        std::vector<double> x(n);
+        for (int i = 0; i < n; ++i) { x[i] = 0.1 + (i % 7)*0.125; }
+        std::vector<double> live;
+        for (int layer = 0; layer < depth; ++layer) {
+            for (int i = n - (window - 1); i < n; ++i) { live.push_back(x[i]); }
+            std::vector<double> y(n, 0.0);
+            for (int i = start; i < n; ++i) {
+                y[i] = 0.01*(i + 1); // shared source and absolute position
+                for (int j = std::max(start, i - window + 1); j <= i; ++j) {
+                    y[i] += x[j]*0.5;
+                }
+            }
+            x = std::move(y);
+        }
+        live.push_back(x.back());
+        return live;
+    };
+    require(reference(64) == reference(10), "exact numeric dependency bound failed");
+    require(reference(64) != reference(9), "short-tail reference did not detect lost dependency");
+    printf("prefill tail: numeric dependency reference exact=10, short=9 rejected\n");
+
+    gguf_context_ptr metadata = get_gguf_ctx(LLM_ARCH_DEEPSEEK41, true, 256);
+    const LLM_KV kv(LLM_ARCH_DEEPSEEK41);
+    const std::vector<uint32_t> ratios = {0, 0, 1, 1, 1, 1};
+    gguf_set_arr_data(metadata.get(), kv(LLM_KV_ATTENTION_COMPRESS_RATIOS).c_str(), GGUF_TYPE_UINT32, ratios.data(), ratios.size());
+    gguf_set_val_u32(metadata.get(), kv(LLM_KV_ATTENTION_SLIDING_WINDOW).c_str(), 8);
+    ggml_context_ptr types(ggml_init({1024*1024, nullptr, true}));
+    for (int il = 0; il < 6; ++il) {
+        for (const char * op : {"up", "gate", "down"}) {
+            const bool down = std::strcmp(op, "down") == 0;
+            ggml_tensor * t = ggml_new_tensor_3d(types.get(), GGML_TYPE_MXFP4, down ? 1024 : 512, down ? 512 : 1024, 2);
+            ggml_set_name(t, ("blk." + std::to_string(il) + ".ffn_" + op + "_exps.weight").c_str());
+            gguf_add_tensor(metadata.get(), t);
+        }
+    }
+    llama_model_params mp = llama_model_default_params();
+    mp.progress_callback = silent_model_load_progress;
+    std::vector<ggml_backend_dev_t> devices = {ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), nullptr};
+    mp.devices = devices.data();
+    size_t model_seed = seed;
+    llama_model_ptr model(llama_model_init_from_user(metadata.get(), [](ggml_tensor * t, void * data) {
+        if (t->type != GGML_TYPE_MXFP4) { set_tensor_data(t, data); return; }
+        std::mt19937 rng(std::hash<std::string>{}(t->name) + *(size_t *) data);
+        std::normal_distribution<float> dist(0.0f, 0.01f);
+        std::vector<float> values(ggml_nelements(t));
+        for (float & v : values) { v = dist(rng); }
+        std::vector<uint8_t> bytes(ggml_nbytes(t));
+        GGML_ASSERT(ggml_quantize_chunk(t->type, values.data(), bytes.data(), 0,
+                    t->ne[1]*t->ne[2], t->ne[0], nullptr) == bytes.size());
+        ggml_backend_tensor_set(t, bytes.data(), 0, bytes.size());
+    }, &model_seed, mp));
+    require(bool(model), "could not create synthetic model");
+    // Metadata-only creation synthesizes optional tensors too. Remove the later
+    // publishers to describe the released shared-source layout at toy size.
+    for (int il = 3; il < 6; ++il) {
+        model->layers[il].attn_comp_wkv = nullptr;
+        model->layers[il].attn_comp_wgate = nullptr;
+        model->layers[il].indexer_attn_k = nullptr;
+        model->hparams.dsv41_kv_source[il] = 2;
+        model->hparams.dsv41_index_key_source[il] = 2;
+    }
+    const auto plan = dsv41_prefill_tail_layout(model->hparams);
+    require(plan.after == 2 && plan.rows == 22, "synthetic layout was not eligible");
+
+    // The eligibility function is also the graph-reuse guard. Alter the output,
+    // positions, embedding flags and sequence shape of an otherwise eligible batch.
+    llama_batch owned = llama_batch_init(96, 0, 1);
+    for (int i = 0; i < 96; ++i) { common_batch_add(owned, i % 128, i, {0}, i == 95); }
+    llama_ubatch ub = {};
+    ub.n_tokens = ub.n_seqs = 96; ub.n_seqs_unq = 1; ub.n_pos = 1;
+    ub.token = owned.token; ub.pos = owned.pos; ub.output = owned.logits;
+    ub.n_seq_id = owned.n_seq_id; ub.seq_id = owned.seq_id;
+    llama_cparams cp = {};
+    cp.n_seq_max = 1;
+    cp.causal_attn = cp.dsv41_prefill_tail = true;
+    require(dsv41_prefill_tail_batch(cp, ub, 1, plan), "eligible batch rejected");
+    owned.logits[0] = 1;
+    require(!dsv41_prefill_tail_batch(cp, ub, 2, plan), "all-output batch accepted");
+    owned.logits[95] = 0;
+    require(!dsv41_prefill_tail_batch(cp, ub, 1, plan), "early output accepted");
+    owned.logits[0] = 0; owned.logits[95] = 1;
+    owned.pos[0] = 1;
+    require(!dsv41_prefill_tail_batch(cp, ub, 1, plan), "replay batch accepted");
+    owned.pos[0] = 0;
+    cp.embeddings = true;
+    require(!dsv41_prefill_tail_batch(cp, ub, 1, plan), "embedding batch accepted");
+    cp.embeddings = false; ub.n_seqs_unq = 2;
+    require(!dsv41_prefill_tail_batch(cp, ub, 1, plan), "multiple sequences accepted");
+    ub.n_seqs_unq = 1; cp.n_seq_max = 2;
+    require(!dsv41_prefill_tail_batch(cp, ub, 1, plan), "multiple cache streams accepted");
+    llama_batch_free(owned);
+
+    const std::array<ggml_tensor *, 3> query_projections = {
+        model->layers[3].indexer_attn_q_b, model->layers[4].indexer_attn_q_b, model->layers[5].indexer_attn_q_b,
+    };
+    for (int variant = 0; variant < 4; ++variant) {
+        const bool reuse_topk = variant % 2 != 0;
+        const bool flash = variant >= 2;
+        // Cover a pure local-window reader after the cut as well as the
+        // released model's compressed readers. Both obey the same bound.
+        model->hparams.dsv4_compress_ratios[5] = flash ? 0 : 1;
+        for (int il = 3; il < 6; ++il) {
+            // Restore the original query projections after a shared-top-k case.
+            model->layers[il].indexer_attn_q_b = query_projections[il - 3];
+            require(model->layers[il].indexer_attn_q_b != nullptr, "missing indexer query fixture");
+            model->hparams.dsv41_topk_source[il] = il;
+        }
+        if (reuse_topk) {
+            for (int il = 3; il < 6; ++il) {
+                model->layers[il].indexer_attn_q_b = nullptr;
+                model->hparams.dsv41_topk_source[il] = 2;
+            }
+        }
+        std::vector<float> result[2];
+        for (int run = 0; run < 2; ++run) {
+            struct trace_data { int64_t rows = 0; int visits = 0; } trace;
+            llama_context_params ctxp = llama_context_default_params();
+            ctxp.n_ctx = 256; ctxp.n_batch = ctxp.n_ubatch = 128;
+            ctxp.flash_attn_type = flash ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
+            ctxp.cb_eval = [](ggml_tensor * t, bool ask, void * data) {
+                if (std::strcmp(t->name, "ffn_norm-5") != 0) { return false; }
+                if (!ask && t->ne[1] > 1) {
+                    auto & trace = *(trace_data *) data;
+                    trace.rows = t->ne[1]; ++trace.visits;
+                }
+                return true;
+            };
+            ctxp.cb_eval_user_data = &trace;
+            // Use the same internal constructor as llama_init_from_model;
+            // disable only this candidate to obtain the full-row reference.
+            llama_context_ptr ctx(new llama_context(*model, ctxp, run == 1));
+            require(bool(ctx), "could not create synthetic context");
+            require(ctx->get_cparams().flash_attn == flash, "requested attention backend was not enabled");
+            llama_batch batch = llama_batch_init(128, 0, 1);
+            // Repeat after clearing, requesting an earlier row on the second
+            // pass. Same token/output counts must not reuse the cropped graph.
+            for (int pass = 0; pass < 3; ++pass) {
+                const bool last_only = pass != 2;
+                llama_memory_clear(llama_get_memory(ctx.get()), true);
+                trace.rows = trace.visits = 0;
+                common_batch_clear(batch);
+                for (int pos = 0; pos < 96; ++pos) {
+                    common_batch_add(batch, (pos*7 + 3) % 128, pos, {0}, pos == (last_only ? 95 : 94));
+                }
+                require(llama_decode(ctx.get(), batch) == 0, "synthetic prompt failed");
+                require(trace.visits > 0 && trace.rows == (run == 1 && last_only ? plan.rows : 96), "wrong executed FFN row count");
+                require(!llama_memory_seq_rm(llama_get_memory(ctx.get()), 0, 80, -1), "partial rollback unexpectedly enabled");
+                if (pass == 1) { continue; } // leave a same-sized prompt graph for the early-output pass
+                const float * logits = llama_get_logits_ith(ctx.get(), -1);
+                result[run].insert(result[run].end(), logits, logits + 128);
+                for (int pos = 96; pos < 114; ++pos) {
+                    common_batch_clear(batch);
+                    common_batch_add(batch, (pos*11 + 1) % 128, pos, {0}, true);
+                    require(llama_decode(ctx.get(), batch) == 0, "synthetic continuation failed");
+                    logits = llama_get_logits_ith(ctx.get(), -1);
+                    result[run].insert(result[run].end(), logits, logits + 128);
+                }
+            }
+            llama_batch_free(batch);
+        }
+        require(result[0].size() == 2*19*128 && result[0].size() == result[1].size(), "wrong numeric case count");
+        float max_abs = 0.0f;
+        for (size_t i = 0; i < result[0].size(); ++i) {
+            const float a = result[0][i], b = result[1][i];
+            require(std::isfinite(a) && std::isfinite(b), "nonfinite synthetic logit");
+            max_abs = std::max(max_abs, std::abs(a-b));
+            require(std::abs(a-b) <= 1e-7f + 1e-5f*std::abs(a), "full/tail continuation mismatch");
+        }
+        printf("prefill tail: flash=%d shared-topk=%d, MXFP4, 96->22 rows, 4864 logits, max_abs=%g nmse=%g\n",
+                int(flash), int(reuse_topk), max_abs, nmse(result[0], result[1]));
+    }
+    return 0;
+}
+
 int main(int argc, char ** argv) {
     // FIXME these tests are disabled in the CI for macOS-latest-cmake-arm64 because they are segfaulting
     common_init();
@@ -1982,6 +2191,7 @@ int main(int argc, char ** argv) {
     bool nextn = false;
     bool engram_layouts = false;
     bool dense_ssd = false;
+    bool prefill_tail = false;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--kv-grow") == 0) {
@@ -1994,6 +2204,10 @@ int main(int argc, char ** argv) {
         }
         if (strcmp(argv[i], "--engram-layouts") == 0) {
             engram_layouts = true;
+            continue;
+        }
+        if (strcmp(argv[i], "--prefill-tail") == 0) {
+            prefill_tail = true;
             continue;
         }
         if (strcmp(argv[i], "--dense-ssd") == 0) {
@@ -2048,6 +2262,9 @@ int main(int argc, char ** argv) {
         }
         if (engram_layouts) {
             return test_engram_layouts(seed, log_level);
+        }
+        if (prefill_tail) {
+            return test_prefill_tail(seed);
         }
         if (dense_ssd) {
             return test_dense_ssd(seed, log_level);

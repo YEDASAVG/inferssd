@@ -277,6 +277,8 @@ private:
     mutable ggml_tensor * candidate_scores = nullptr;
     mutable ggml_tensor * candidate_blocks = nullptr;
 
+    int64_t tail_offset = 0; // original ubatch row of the first live query
+
     const llama_model & model;
 };
 

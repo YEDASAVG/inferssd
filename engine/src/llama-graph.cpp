@@ -2689,7 +2689,7 @@ ggml_tensor * llm_graph_context::build_attn_mha(
 
         ggml_flash_attn_ext_add_sinks(cur, sinks);
         GGML_ASSERT(n_kv_max >= 0 && n_kv_max <= INT32_MAX);
-        if (n_kv_max > 0) {
+        if (cparams.finite_mask_sparse_fa && n_kv_max > 0) {
             // the mask keeps at most n_kv_max finite entries per query (sparse K/V set)
             ggml_flash_attn_ext_set_n_kv_max(cur, static_cast<int32_t>(n_kv_max));
         }

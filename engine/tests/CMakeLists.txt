@@ -1003,8 +1003,11 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     # llama_build_and_test(test-double-float.cpp) # SLOW
 
     llama_build_and_test(test-llama-archs.cpp)
+    target_include_directories(test-llama-archs PRIVATE ../src ../ggml/src)
     llama_test(test-llama-archs NAME test-kv-cache-grow ARGS --kv-grow -s 42)
     llama_test(test-llama-archs NAME test-dsv41-engram-layouts ARGS --engram-layouts -s 42)
+    llama_test(test-llama-archs NAME test-dsv41-prefill-tail ARGS --prefill-tail -s 42)
+    inferssd_ci_test(test-llama-archs test-dsv41-prefill-tail)
     llama_test(test-llama-archs NAME test-llama-archs-dense-ssd ARGS --dense-ssd -s 42)
     # On the hosted macOS runner's paravirtual GPU it aborts on a MUL_MAT the Metal backend does not encode.
     if (NOT APPLE)
@@ -1135,6 +1138,13 @@ MUL_MAT_ID(type_a=q3_K,type_b=f32,n_mats=4,n_used=2,b=0,m=512,n=1,k=256)")
 llama_build(test-backend-ops.cpp get-model.cpp)
 llama_test(test-backend-ops ARGS test -o "${LLAMA_BACKEND_OPS_SMOKE_FILTER}")
 llama_test(test-backend-ops NAME test-backend-ops-full LABEL backend-full ARGS test)
+# Portable numeric oracle for the CUDA finite-mask gather fixtures; device validation is separate.
+llama_test(test-backend-ops NAME test-finite-mask-sparse-fa LABEL unit
+    ARGS test -b CPU -o FLASH_ATTN_EXT -p "n_kv_max=[1-9][0-9]*")
+set_tests_properties(test-finite-mask-sparse-fa PROPERTIES
+    PASS_REGULAR_EXPRESSION "9/9 tests passed"
+    FAIL_REGULAR_EXPRESSION "not supported")
+inferssd_ci_test(test-backend-ops test-finite-mask-sparse-fa)
 
 llama_build_and_test(test-model-load-cancel.cpp LABEL "model")
 llama_build_and_test(test-autorelease.cpp       LABEL "model")

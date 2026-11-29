@@ -72,6 +72,12 @@ source tree.
    engine/models/templates/README.md lists each one's source, revision and
    license. The other templates there come with llama.cpp (entry 1).
 
+7. Colibri bounded prefill design
+   https://github.com/JustVugg/colibri/pull/2376
+   The DeepSeek V4.1 graph applies the shared-KV dependency bound described
+   in this pull request (revision a58611eac0d0a949fb28d6771b7c2c7219dd71a3).
+   The graph implementation is independent and does not copy source code.
+
 MIT permission notice for entries 1-5 and the MIT templates of entry 6
 ----------------------------------------------------------------------
 
