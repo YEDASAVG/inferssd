@@ -135,6 +135,10 @@ The producer and server select by exact whole-field equality. The selected text 
 system turn verbatim, followed by the glossary for the active developer context. A customized
 stock string takes the native path. Generate a separate checkpoint for each stock and reasoning
 variant, passing independent producer and verification requests with the same stock and tool layout.
+Publish stock passages only for engine revisions verified with the complete-stock reader introduced
+in [#464](https://github.com/wici-ai/inferssd/pull/464). Earlier readers return an empty glossary for
+a stock-only profile. Their offline producer rejects the unmatched profile and serving falls back
+to ordinary Responses conversion. Use the legacy passage format for those revisions.
 
 Build the glossary and the producing request from public client defaults. Keep user skills, paths, permissions and
 private tool declarations out of the producing request. Use the same glossary during generation and serving. On Windows, run the one-shot producer with the same model and template settings as serving:

@@ -100,9 +100,12 @@ def legacy_prefixes(engine: str) -> frozenset[tuple[int, str]]:
     return frozenset(entries)
 
 
+TOOL_LAYOUT_OPTIONS = ("canonical_tool_order", "portable_tool_paths", "compact_tool_schemas")
+
+
 def tool_layout_options(path: Path, profile: dict, app: str) -> dict:
     options = {}
-    for field in ("canonical_tool_order", "portable_tool_paths", "compact_tool_schemas"):
+    for field in TOOL_LAYOUT_OPTIONS:
         if field in profile:
             if type(profile[field]) is not bool or (field == "portable_tool_paths" and app != "claude-desktop"):
                 fail(f"{path}: invalid {field} for {app}")
@@ -176,17 +179,27 @@ def catalog_key(entry: dict) -> tuple[str, ...]:
     return entry["os"], entry["model"], entry["app"], entry["app_version"], entry["sha256"]
 
 
+def layout_key(profile: dict | None) -> str | None:
+    if profile is None:
+        return None
+    # The engine enables a layout option only on true. Older publishers omitted disabled options.
+    layout = {k: v for k, v in profile.items() if k not in TOOL_LAYOUT_OPTIONS or v is not False}
+    return json.dumps(layout, sort_keys=True, separators=(",", ":"))
+
+
 def merged(current: list[dict], new: list[dict]) -> list[dict]:
     files = [dict(entry) for entry in current]
     for entry in new:
         key = catalog_key(entry)
         same = next((f for f in files if catalog_key(f) == key), None)
         if same is None:
-            files.append(entry)
+            files.append(dict(entry))
         else:
             for field in ("desktop_profile", "agent_profile"):
-                if same.get(field) != entry.get(field):
+                if layout_key(same.get(field)) != layout_key(entry.get(field)):
                     fail("the same prefix cache cannot use two profiles")
+                if entry.get(field) is not None:
+                    same[field] = {**same[field], **entry[field]}
             same["engines"] = sorted(set(same["engines"]) | set(entry["engines"]))
     kept = []
     for entry in files:
@@ -196,13 +209,20 @@ def merged(current: list[dict], new: list[dict]) -> list[dict]:
         if entry["app_version"] in versions[:KEEP_APP_VERSIONS]:
             kept.append(entry)
     profiles = {}
+    companions = {}
     for entry in kept:
         field = "agent_profile" if entry["app"] in AGENT_PROFILE_APPS else "desktop_profile"
         profile = entry.get(field)
+        layout = layout_key(profile)
         for engine in entry["engines"]:
             key = engine, entry["os"], entry["model"], entry["app"]
-            if profiles.setdefault(key, profile) != profile:
+            if profiles.setdefault(key, layout) != layout:
                 fail("conflicting profiles for cache variants installed together")
+        if profile is not None:
+            # Emit one spelling for equivalent layouts, retaining any explicit false flags.
+            shared = companions.setdefault((entry["os"], entry["model"], entry["app"], layout), {})
+            shared.update(profile)
+            entry[field] = shared
     return kept
 
 
@@ -257,7 +277,7 @@ def main() -> None:
         if existing is None or existing["size"] != entry["size"]:
             fail(f"{path} lacks base-model provenance; regenerate the prefix with an adapter-aware engine")
         for field, label in (("desktop_profile", "Desktop"), ("agent_profile", "agent")):
-            if field in entry and entry[field] != existing.get(field):
+            if field in entry and layout_key(entry[field]) != layout_key(existing.get(field)):
                 fail(f"{path}: a legacy cache can only retain its previously published {label} profile")
             if field in existing:
                 entry[field] = existing[field]
