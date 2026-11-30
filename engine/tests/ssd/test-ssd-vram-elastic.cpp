@@ -5,6 +5,7 @@
 #include "vram-tier.cpp"
 #include "test-ssd-vram-format-fixture.h"
 
+#include <array>
 #include <functional>
 
 namespace {
@@ -488,6 +489,83 @@ int main() {
             q.cancel_seeds();
             require(q.table->free_slots(1)==15,"cancelled seeds kept their slots");
         }
+    }
+
+    // Two expert sizes, layers 1 to 3 Q4_K and layer 4 with a Q5_K down: the pool's slots are each class's share of
+    // every prefix, a block holds its slots one after the other at each slot's own size, the base and the growth are
+    // counted in bytes, and a block given back moves its experts into slots of their own size below it only.
+    {
+        common_environment(inputs);
+        inputs.set("tier.global", "1");
+        const std::array<int32_t,3> small_types={GGML_TYPE_Q4_K,GGML_TYPE_Q4_K,GGML_TYPE_Q4_K};
+        const declared_layout two(256,256,256,{small_types,small_types,small_types,{GGML_TYPE_Q4_K,GGML_TYPE_Q4_K,GGML_TYPE_Q5_K}},
+                {1,2,3,4});
+        const size_t small=stride,big=2*role+((ggml_row_size(GGML_TYPE_Q5_K,256)*256+4095)&~size_t(4095));
+        require(big>small,"the fixture's layer 4 must have the larger expert");
+        tier sizes(1, inputs.tier_policy());
+        sizes.declare(two.c);
+        size_t bigs=0;
+        for (size_t i = 0; i < 20; ++i) bigs+=sizes.slot_bytes(i)==big;
+        require(sizes.class_bytes==std::vector<size_t>({small,big}) && sizes.stride==big && bigs==5 &&
+                sizes.span_bytes(0,20)==15*small+5*big,"the base's slots are not each class's share");
+        tier t(size_t(sizes.span_bytes(0,20)), inputs.tier_policy());
+        t.declare(two.c);
+        int slot = -1;
+        t.begin(18,1,true);t.prepare_format(&key,1,&slot);t.finish(output.data(),256);
+        require(t.capacity_bytes==t.span_bytes(0,t.table->slots.size()),"the tier's bytes are not its slots' bytes");
+        t.prepare_prefill_reclaim();
+        require(t.elastic_active && !t.arena && t.blocks.size()==2 && t.table->slots.size()==20 &&
+                t.capacity_bytes==15*small+5*big,"the two sizes' base is not twenty slots at their own sizes");
+        require(t.blocks[0].bytes==t.span_bytes(0,16) && t.blocks[1].bytes==t.span_bytes(16,4) &&
+                t.slot_base(0)==t.blocks[0].data && t.slot_base(16)==t.blocks[1].data,"a block is not its slots' bytes");
+        for (size_t i = 0; i < 19; ++i) {
+            if (i==15) continue;
+            require(t.slot_base(i+1)==t.slot_base(i)+t.slot_bytes(i),"a slot does not follow the one before at its size");
+        }
+        require(t.allocate_block(16,"test") && t.table->slots.size()==36 && t.capacity_bytes==t.span_bytes(0,36),
+                "a grown block is not its slots' bytes");
+        auto & table=*t.table;
+        size_t last_big=0,last_small=0;
+        for (size_t i = 20; i < 36; ++i) (t.slot_bytes(i)==big?last_big:last_small)=i;
+        require(last_big>=20 && last_small>=20,"the grown block has no slot of each size");
+        const auto place=[&](size_t at,int layer,int expert,int count,unsigned char fill){
+            ssd_vram_request k=key;k.layer=layer;k.expert=expert;
+            table.change(table.slots[at],[&](vram_slot_table::entry & x){x={};x.key=k;x.keyed=true;x.valid=true;});
+            table.layers[size_t(layer)].counts[size_t(expert)]=count;
+            cuda_check(cudaMemset(t.slot_base(at),fill,t.slot_bytes(at)));
+        };
+        const auto held_at=[&](int layer,int expert){
+            ssd_vram_request k=key;k.layer=layer;k.expert=expert;
+            return table.find(k,[](const vram_slot_table::entry & e){return e.valid;});
+        };
+        const auto holds_fill=[&](int at,unsigned char fill){
+            std::vector<unsigned char> bytes(t.slot_bytes(size_t(at)));
+            cuda_check(cudaMemcpy(bytes.data(),t.slot_base(size_t(at)),bytes.size(),cudaMemcpyDefault));
+            return std::all_of(bytes.begin(),bytes.end(),[&](unsigned char b){return b==fill;});
+        };
+        // each moves into an empty slot of its size, bytes and all
+        place(last_big,4,9,5,0xcd);place(last_small,1,3,5,0xab);
+        uint64_t moves=t.compaction_moves;
+        require(t.free_last_block("test",false) && t.compaction_moves==moves+2 && table.slots.size()==20,
+                "a block given back did not move its two experts");
+        const int moved_big=held_at(4,9),moved_small=held_at(1,3);
+        require(moved_big>=0 && moved_big<20 && t.slot_bytes(size_t(moved_big))==big && moved_small>=0 && moved_small<20 &&
+                t.slot_bytes(size_t(moved_small))==small,"an expert did not move into a slot of its size");
+        require(holds_fill(moved_big,0xcd) && holds_fill(moved_small,0xab),"a moved expert's bytes did not move with it");
+        // every slot of the larger size below worth more: the larger expert goes with its block, though slots of the
+        // smaller size are empty, and the smaller one moves
+        for (size_t i = 0, e = 20; i < 20; ++i) {
+            if (t.slot_bytes(i)==big && int(i)!=moved_big) place(i,4,int(e++),9,0x11);
+        }
+        table.layers[4].counts[9]=9;
+        require(t.allocate_block(16,"test") && table.slots.size()==36,"the block did not come back");
+        place(last_big,4,40,5,0xcd);place(last_small,2,3,5,0xab);
+        moves=t.compaction_moves;
+        require(t.free_last_block("test",false) && t.compaction_moves==moves+1 && held_at(4,40)<0 && held_at(2,3)>=0 &&
+                t.slot_bytes(size_t(held_at(2,3)))==small,"the larger expert moved into a slot of another size");
+        size_t empty_small=0;
+        for (size_t i = 0; i < 20; ++i) empty_small+=t.slot_bytes(i)==small && !table.slots[i].valid;
+        require(empty_small==13,"the smaller size's empty slots are not the ones left");
     }
 
     std::printf("REAL_CUDA_ELASTIC_PASS assertions=%d unified=%d\n",assertions,int(unified));

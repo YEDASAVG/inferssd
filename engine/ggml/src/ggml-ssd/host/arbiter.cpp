@@ -349,8 +349,11 @@ result<allocation_ticket> context_client::take(uint64_t host, uint64_t device, r
         }
         const uint64_t extra = add(host, state_->config.unified ? device : 0);
         // The room measured under the mutex, and the ticket issued under the same lock when it fits: both terms for
-        // the caches' growth; for an allocation the run needs (by_limits), only the limits themselves.
-        const auto admit = [&](bool by_limits) -> result<allocation_ticket> {
+        // the caches' growth; for a prompt pass's memory, the envelope (this process's own limits, with the reserve
+        // and the open prefill's pages kept beside them) and the limits; for an allocation the run needs, only the
+        // limits themselves.
+        enum class admission { both, envelope, limits };
+        const auto admit = [&](admission by) -> result<allocation_ticket> {
             std::lock_guard<std::mutex> lock(owner.mutex);
             if (const auto * error = owner.invalid(*state_)) { return failed<allocation_ticket>(status::invalid, error); }
             // Nothing asked for needs no room: a shortage must not stop a run over memory it already holds. So a take of
@@ -359,12 +362,15 @@ result<allocation_ticket> context_client::take(uint64_t host, uint64_t device, r
             room observed;
             if (extra) {
                 observed = owner.measure(extra, true);
-                const bool readable = by_limits ? observed.limits != room_unreadable :
+                const bool readable = by != admission::both ? observed.limits != room_unreadable :
                     (observed.system || observed.cgroup != room_unreadable) &&
                     !(observed.cgroup == room_unreadable && (finite || !owner.budget.unbounded()));
-                if (!(by_limits ? observed.within_limits(extra) : readable && observed.fits())) {
+                const bool fits = by == admission::limits ? observed.within_limits(extra) :
+                    by == admission::envelope ? observed.within_limits(extra) && !observed.cgroup_shortage :
+                    readable && observed.fits();
+                if (!fits) {
                     return {allocation_ticket({}, {}, 0, observed), readable ? status::resource : status::io,
-                            by_limits ? "host memory limit refused" : "host budget refused"};
+                            by == admission::limits ? "host memory limit refused" : "host budget refused"};
                 }
             }
             const uint64_t held_pages = owner.pages();
@@ -382,17 +388,21 @@ result<allocation_ticket> context_client::take(uint64_t host, uint64_t device, r
         // One measurement when the room is there. A shortage runs the context's reclaimer, which gives back what both
         // terms ask. The caches' own growth then measures them again. An allocation outside the caches is one the
         // run needs: refusing it ends the run, so after the reclaimer only a limit it would not fit refuses it,
-        // and terms that cannot be read do not. A pass's memory is refused as the caches' growth is, since a
-        // smaller pass follows; where the terms cannot be read, only the limits decide, as for the run's own.
-        const bool needed = who == requester::outside;
-        auto ticket = admit(false);
+        // and terms that cannot be read do not. A prompt pass's memory is the run's too: the memory available on the
+        // machine, which other processes change, decides only what the caches give back first, and after them only
+        // this process's own limits refuse it, with the reserve kept beside them for the growth nobody accounts while
+        // the pass runs; a pass they refuse takes a smaller ubatch (prefill_refit). Where the terms cannot be read,
+        // only the limits decide, as for the run's own.
+        const bool needed = who == requester::outside, pass = who == requester::pass;
+        auto ticket = admit(admission::both);
         if (ticket.code == status::resource) {
             const auto reclaimed = owner.reclaim(extra, ticket.value.observation(), state_, who);
             if (!reclaimed) { return failed<allocation_ticket>(reclaimed.code, reclaimed.error.c_str()); }
-            if (needed) { return admit(true); }
-            return reclaimed.value ? admit(false) : std::move(ticket);
+            if (needed) { return admit(admission::limits); }
+            if (pass) { return admit(admission::envelope); }
+            return reclaimed.value ? admit(admission::both) : std::move(ticket);
         }
-        if ((needed || who == requester::pass) && ticket.code == status::io) { return admit(true); }
+        if ((needed || pass) && ticket.code == status::io) { return admit(admission::limits); }
         return ticket;
     });
 }

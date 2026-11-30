@@ -49,10 +49,13 @@ struct actions {
 // The RAM cache's own growth has its colder slots give room. The GPU tier's
 // growth takes free room only: it keeps the floor and the RAM cache's demand
 // free itself. The caches grow only while both terms fit. The working memory a
-// prompt pass reserves with its graph (pass) has the caches give room as an
-// allocation outside them does, but a refusal only gives the prompt a smaller
-// pass: it is admitted while both terms fit, so the floor stays free for the
-// growth nobody accounts while the pass runs.
+// prompt pass reserves with its graph (pass: the CPU executor's workspace, the
+// GPU tier's prompt engine) has the caches give room as an allocation outside
+// them does. The memory available on the machine, which other processes
+// change, refuses it no more than it refuses that allocation; only this
+// process's own limits do, with the reserve kept beside them for the growth
+// nobody accounts while the pass runs, and a refusal gives the prompt a smaller
+// pass.
 enum class requester { outside, ram_cache, gpu_tier, pass };
 
 struct snapshot {

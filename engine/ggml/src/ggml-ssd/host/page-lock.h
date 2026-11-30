@@ -40,6 +40,8 @@ struct ssd_host_lock {
     std::thread thread;
     bool stop_requested = false, enabled = false, decided = false;
     std::vector<uint8_t> locked;              // per slot
+    std::vector<size_t> sizes;                // per slot: the bytes its registration locked
+    uint64_t locked_bytes = 0;
     std::deque<size_t> wanted;                // slots whose missed moves are worth a registration
     std::vector<double> rent;                 // per slot: the time the plan's moves from its occupant would have saved
     std::vector<uint64_t> owner;              // per slot: that occupant
@@ -100,13 +102,14 @@ struct ssd_host_lock {
     }
 
     // In a decode layer's wait for reads: hands the thread one wanted slot when the reads left (left_us) are expected
-    // to take longer than twice a registration (prior_us before the first) and the thread is idle. lockable(slot): the
-    // slot holds pages now. True when a slot was handed over.
-    bool offer(double left_us, double prior_us, char * arena, size_t stride, size_t slot_count,
+    // to take longer than twice a registration (prior_us before the first) and the thread is idle. Slot s is
+    // [arena + offsets[s], arena + offsets[s + 1]). lockable(slot): the slot holds pages now. True when a slot was
+    // handed over.
+    bool offer(double left_us, double prior_us, char * arena, const uint64_t * offsets, size_t slot_count,
             const std::function<bool(size_t)> & lockable) {
         std::lock_guard<std::mutex> lock(mutex);
         if (!enabled || pending || busy_slot != SIZE_MAX || left_us < 2.0 * price(prior_us)) { return false; }
-        if (locked.size() != slot_count) { locked.assign(slot_count, 0); }
+        if (locked.size() != slot_count) { locked.assign(slot_count, 0); sizes.assign(slot_count, 0); locked_bytes = 0; }
         size_t slot = SIZE_MAX;
         while (!wanted.empty() && slot == SIZE_MAX) {
             const size_t s = wanted.front();
@@ -114,24 +117,25 @@ struct ssd_host_lock {
             if (s < locked.size() && !locked[s] && lockable(s)) { slot = s; }
         }
         if (slot == SIZE_MAX) { return false; }
-        pending = arena + slot * stride;
+        pending = arena + offsets[slot];
         pending_slot = slot;
-        pending_bytes = stride;
+        pending_bytes = size_t(offsets[slot + 1] - offsets[slot]);
         ++signals;
         cv.notify_all();
         return true;
     }
 
-    // Before slots [first, first + count) lose their pages (arena: their base, stride: a slot's bytes).
-    void unlock(size_t first, size_t count, char * arena, size_t stride) {
+    // Before slots [first, first + count) lose their pages (slot s: arena + offsets[s]).
+    void unlock(size_t first, size_t count, char * arena, const uint64_t * offsets) {
         std::unique_lock<std::mutex> lock(mutex);
         const auto inside = [&](size_t s) { return s >= first && s - first < count; };
         if (pending && inside(pending_slot)) { pending = nullptr; }
         cv.wait(lock, [&] { return !inside(busy_slot); });
         for (size_t s = first; s < locked.size() && s - first < count; ++s) {
             if (!locked[s]) { continue; }
-            if (!unlock_pages(arena + s * stride)) { ++failures; }
+            if (!unlock_pages(arena + offsets[s])) { ++failures; }
             locked[s] = 0;
+            locked_bytes -= sizes[s];
             ++unregistered;
         }
     }
@@ -150,11 +154,11 @@ struct ssd_host_lock {
     }
 
     // [ssd_host_register] receipt (mutex held by the caller or no thread running).
-    void report(FILE * out, const char * reason, size_t stride) const {
+    void report(FILE * out, const char * reason) const {
         const size_t n = size_t(std::count(locked.begin(), locked.end(), uint8_t(1)));
         std::fprintf(out, "[ssd_host_register] reason=%s enabled=%d locked=%zu bytes=%llu registered=%llu failures=%llu "
             "unregistered=%llu signals=%llu wanted=%llu us_mean=%.0f us_max=%.0f us_total=%.0f error=%s\n",
-            reason, int(enabled), n, (unsigned long long) (uint64_t(n) * stride), (unsigned long long) registered,
+            reason, int(enabled), n, (unsigned long long) locked_bytes, (unsigned long long) registered,
             (unsigned long long) failures, (unsigned long long) unregistered, (unsigned long long) signals,
             (unsigned long long) wanted_total, us_mean, max_us, us_total, last_error.empty() ? "-" : last_error.c_str());
     }
@@ -178,11 +182,13 @@ private:
             busy_slot = SIZE_MAX;
             if (ok && slot < locked.size()) {
                 locked[slot] = 1;
+                sizes[slot] = bytes;
+                locked_bytes += bytes;
                 ++registered;
                 us_total += us;
                 max_us = std::max(max_us, us);
                 us_mean = us_mean > 0 ? 0.9 * us_mean + 0.1 * us : us;
-                if (registered % 256 == 0) { report(stderr, "periodic", bytes); }
+                if (registered % 256 == 0) { report(stderr, "periodic"); }
             } else if (!ok) {
                 ++failures;
                 last_error = why;

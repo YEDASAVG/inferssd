@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <string>
 
 namespace ssd { namespace platform {
@@ -32,10 +33,11 @@ void aligned_free(void * p);
 // before it is touched. Ranges are page aligned, and a discard covers whole units.
 
 // Address space only: the ledger admits each resident slot, so the OS must not
-// refuse an arena larger than RAM plus swap. unit: the bytes one discard gives
-// back (a slot), a page multiple that divides bytes, or 0 when nothing is
-// discarded. nullptr, with the reason in *why.
-void * arena_reserve(size_t bytes, size_t unit, std::string * why = nullptr);
+// refuse an arena larger than RAM plus swap. units: the n + 1 bounds of the n
+// ranges one discard each gives back (the slots, units[0] = 0 and units[n] =
+// bytes), each a page multiple; n = 0 when nothing is discarded. nullptr, with
+// the reason in *why.
+void * arena_reserve(size_t bytes, const uint64_t * units, size_t n, std::string * why = nullptr);
 bool arena_commit(void * p, size_t bytes);
 bool arena_discard(void * p, size_t bytes);
 // Ordinary pages, so a discard returns exactly one slot (Linux THP).

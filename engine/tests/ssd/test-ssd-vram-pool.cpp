@@ -292,5 +292,55 @@ int main() { try {
         u.slots[1].locked=false;u.slots[0].native_refs=0;
         rejected([&]{u.move_entry(1,0);});
     }
+    // Layers whose experts differ in size: a class a size, each with its layers' share of the pool's slots, any
+    // prefix of the global pool within a slot of each share and the whole pool exactly its layers' experts. A layer's
+    // admissions, seeds and shrink moves stay in slots of its class.
+    {
+        const std::vector<uint8_t> per_layer={0,0,0,1};       // layers 1 and 2: class 0; layer 3: class 1
+        const std::vector<int> pool_layers={1,2,3};
+        const auto order=vram_slot_table::sequence(per_layer,pool_layers,3*8);
+        size_t big=0;
+        for (size_t n=1;n<=order.size();++n) {
+            big+=order[n-1]==1;
+            require(std::fabs(double(big)-double(n)/3)<1,"a prefix of the pool strays a slot or more from a class's share");
+        }
+        require(big==8,"the whole pool is not each class's layers' experts");
+        vram_slot_table t(6,pool_layers,true,0,true,16,1,92,8);
+        t.set_classes(per_layer);
+        size_t small=0;
+        for (size_t i=0;i<t.slots.size();++i) { require(t.slot_class(i)==order[i],"the table's classes are not the sequence"); small+=order[i]==0; }
+        require(small==4,"six slots of three layers do not give two classes four and two");
+        require(t.free_slots(1)==4 && t.free_slots(3)==2,"a layer counts free slots of another class");
+        // layer 3's experts take its two slots; layer 1's fill the four small ones, then evict among them though the
+        // big ones are free
+        t.next_token();
+        const ssd_vram_request big_two[]={request(3,1),request(3,2)};
+        t.prepare(big_two,2);
+        require(t.admissions[0]>=0 && t.admissions[1]>=0 && t.slot_class(size_t(t.admissions[0]))==1 &&
+                t.slot_class(size_t(t.admissions[1]))==1,"a layer's expert took a slot of another size");
+        publish(t);
+        // free them again: the small class must not take them
+        for (auto & e:t.slots) if (e.key.layer==3) t.change(e,[](vram_slot_table::entry & x){x={};});
+        const ssd_vram_request small_five[]={request(1,1),request(1,2),request(1,3),request(1,4),request(1,5)};
+        t.next_token();t.prepare(small_five,5);
+        size_t admitted=0;
+        for (int slot:t.admissions) if (slot>=0) { ++admitted; require(t.slot_class(size_t(slot))==0,"a small expert took a big slot"); }
+        require(admitted==4,"the small class did not fill its own slots and stop");
+        publish(t);
+        require(t.free_slots(3)==2 && t.free_slots(1)==0,"the free slots of the classes are not their own");
+        const int seed=t.reserve_cold_prefill(request(3,7));
+        require(seed>=0 && t.slot_class(size_t(seed))==1,"a seed went into a slot of another size");
+        t.cancel_cold_prefill(size_t(seed),request(3,7));
+        // a shrink to the first three slots moves the leaving small entries into small slots only
+        const size_t keep=3;
+        for (const auto & m:t.compaction(keep)) require(t.slot_class(m.first)==t.slot_class(m.second),"a shrink moved an entry across sizes");
+        size_t other=0;
+        while (other<t.slots.size() && (t.slot_class(other)==1 || !t.slots[other].valid)) ++other;
+        size_t empty_big=0;
+        while (empty_big<t.slots.size() && (t.slot_class(empty_big)==0 || t.slots[empty_big].valid)) ++empty_big;
+        require(other<t.slots.size() && empty_big<t.slots.size(),"the fixture has no small entry and no empty big slot");
+        rejected([&]{t.move_entry(other,empty_big);});
+        holds_match(t,"held differs in a pool of two sizes");
+    }
     std::printf("VRAM_GLOBAL_POOL_PASS assertions=%d\n",checks);return 0;
 } catch(const std::exception & e) { std::fprintf(stderr,"VRAM_GLOBAL_POOL_FAIL: %s\n",e.what());return 1; } }

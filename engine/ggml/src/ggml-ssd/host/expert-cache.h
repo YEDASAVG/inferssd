@@ -126,6 +126,12 @@ struct expert_cache {
     struct layer {
         int32_t id;
         size_t begin = 0, count = 0;
+        // each role's largest read of the layer's experts (configure), and the slot that holds one of them: the roles
+        // one after the other (geometry), what its first touch costs (its pages and their page tables) and those page
+        // tables (layout_slots)
+        uint64_t read[3] = {};
+        size_t stride = 0, role_bytes[3] = {};
+        uint64_t slot_touch = 0, slot_tables = 0;
         uint64_t token = 0;
         bool seen = false;
         std::map<int32_t, uint64_t> frequency;
@@ -136,10 +142,14 @@ struct expert_cache {
     std::vector<entry> entries;
     ssd_cpu_sink_cache_stats stats = {};
     char * arena = nullptr;
-    // A slot holds each role's largest read (the expert layout's read_bytes, set by configure), one role after the
-    // other; stride is 0 while the cache has no geometry.
-    size_t stride = 0, role_bytes[3] = {};
-    size_t read_bytes[3] = {};
+    // A slot holds an expert of its layer, whose experts a quantization's mix may make larger or smaller than another
+    // layer's: each layer's slots are its own size (layer::stride), and they lie one layer after the other in the
+    // arena, entry i's at [offsets[i], offsets[i + 1]). A global allocation, whose slots any layer takes, gives every
+    // slot the largest layer's size. stride: that largest slot, 0 while the cache has no geometry.
+    size_t stride = 0;
+    std::vector<uint64_t> offsets;
+    // the page tables of every slot paged in (layout_slots)
+    uint64_t max_page_tables = 0;
     int32_t layer_experts = 0;
     int quota = 8;
     uint64_t epoch = 0, token = 0;
@@ -166,7 +176,8 @@ struct expert_cache {
     // The arena was made outside a decode token (at load, reserve_at_load, or by a grouped prefill's read-ahead,
     // take_fresh): the first decode keeps it, whatever its epoch.
     bool adopt = false;
-    // An automatic budget's prices off unified memory (geometry): a slot, and the metadata room kept beside the slots.
+    // An automatic budget's prices off unified memory (geometry): the largest slot, and the metadata room kept beside
+    // the slots.
     uint64_t slot_cost_bytes = 0, metadata_bytes = 0;
     bool prefill_read = false;
     bool elastic = false;
@@ -274,7 +285,7 @@ struct expert_cache {
         current.cache_hits = current.cache_new_slot_bytes = 0;
         release();
         std::vector<entry>().swap(entries);
-        stride = 0; std::fill(role_bytes, role_bytes + 3, 0);
+        drop_geometry();
         stats.capacity_bytes = stats.enabled_bytes = 0;
         paused = true; ++stats.pressure_stops;
         std::fprintf(stderr, "[ssd_cpu_sink_cache] paused=1 reason=%s term=%s reserve_bytes=%llu extra_bytes=%llu\n",
@@ -369,16 +380,18 @@ struct expert_cache {
             }
         }
         if (!entries.empty() && !sized) { stats.enabled_bytes = stats.capacity_bytes; }
-        if (!entries.empty() && sized && stride) { enable_to(size_t(stats.capacity_bytes / stride)); }
+        if (!entries.empty() && sized && stride) { enable_to(enabled_within(stats.capacity_bytes)); }
         clock = age_steps = 0;
     }
-    // layers: the routed layers in priority order; read: each role's largest read; experts: each layer's.
+    // layers: the routed layers in priority order; read: each role's largest read, three a layer in the same order
+    // (layer_reads) or three for every layer; experts: each layer's.
     void configure(uint64_t budget, const int32_t * priority, int n, int per_layer, const uint64_t * read,
-                   int32_t experts) {
+                   int32_t experts, bool layer_reads = false) {
+        const size_t n_read = layer_reads ? size_t(std::max(n, 0)) * 3 : 3;
         if (budget > std::numeric_limits<size_t>::max() ||
             n < 0 || n > 256 || (n && !priority) ||
             (budget && !n) || per_layer < 1 || per_layer > 896 || !read || experts <= 0 ||
-            std::any_of(read, read + 3, [](uint64_t b) { return !b || b > std::numeric_limits<size_t>::max() / 4; })) {
+            std::any_of(read, read + n_read, [](uint64_t b) { return !b || b > std::numeric_limits<size_t>::max() / 4; })) {
             throw std::runtime_error("invalid CPU sink cache budget, layers, quota or slot geometry");
         }
         std::vector<layer> next;
@@ -388,7 +401,9 @@ struct expert_cache {
                     [&](const layer & l) { return l.id == priority[i]; })) {
                 throw std::runtime_error("CPU sink cache layers must be distinct integers in [0,1023]");
             }
-            layer item; item.id = priority[i]; next.push_back(item);
+            layer item; item.id = priority[i];
+            std::copy(read + (layer_reads ? size_t(i) * 3 : 0), read + (layer_reads ? size_t(i) * 3 : 0) + 3, item.read);
+            next.push_back(item);
         }
         if (!layer_quotas.empty()) {
             if (layer_quotas.size() != next.size()) {
@@ -405,8 +420,7 @@ struct expert_cache {
         layers = std::move(next);
         std::vector<entry>().swap(entries);
         stats = {}; stats.budget_bytes = budget;
-        stride = 0; std::fill(role_bytes, role_bytes + 3, 0);
-        std::copy(read, read + 3, read_bytes); layer_experts = experts;
+        drop_geometry(); layer_experts = experts;
         quota = per_layer; active = has_token = paused = elastic_prefill = false;
         if (ledger.state().reclaimable_file) {
             std::fprintf(stderr, "[ssd_cpu_sink_cache] reclaimable_file=1 active_file_counts_as_headroom=1 inactive_file_counts_as_headroom=1\n");
@@ -533,7 +547,7 @@ struct expert_cache {
         return size_t(std::count_if(entries.begin(), entries.end(), [](const entry & e) { return e.enabled; }));
     }
     size_t shrink_to(size_t target, bool guard_reclaim, const char * reason, bool strict) {
-        if ((!elastic && !partial_reclaim) || target > entries.size() || !stride || stride % page_size) {
+        if ((!elastic && !partial_reclaim) || target > entries.size() || !stride || !page_slots()) {
             throw std::runtime_error("invalid CPU sink cache shrink");
         }
         const size_t before = enabled_slots();
@@ -543,25 +557,26 @@ struct expert_cache {
         const auto idle = [](const entry & e) { return e.enabled && !e.leases && !e.reserved && !e.protected_now && !e.inflight; };
         const auto give_back = [&](size_t index) {
             entry & e = entries[index];
+            const uint64_t bytes = slot_bytes(index);
             if (e.resident) {
                 if (arena && before_discard) { before_discard(before_discard_arg, index, 1); }
-                if (!arena || !ssd::platform::arena_discard(arena + index * stride, stride)) {
+                if (!arena || !ssd::platform::arena_discard(arena + offsets[index], size_t(bytes))) {
                     const auto error = detail::cache_sys_error("CPU sink cache slot discard");
                     release();
                     throw error;
                 }
                 e.resident = false;
                 e.was_released = true;
-                stats.committed_bytes -= stride;
-                stats.released_bytes = add(stats.released_bytes, stride);
+                stats.committed_bytes -= bytes;
+                stats.released_bytes = add(stats.released_bytes, bytes);
             }
             if (e.valid) {
                 e.valid = false;
-                stats.valid_bytes -= stride;
+                stats.valid_bytes -= bytes;
                 ++stats.evictions;
             }
             e.enabled = false;
-            stats.enabled_bytes -= stride;
+            stats.enabled_bytes -= bytes;
         };
         for (size_t layer_index = 0; layer_index < layers.size(); ++layer_index) {
             const auto & item = layers[layer_index];
@@ -611,7 +626,7 @@ struct expert_cache {
         if (!elastic || !elastic_prefill || entries.empty()) { elastic_prefill = false; return; }
         const size_t before = enabled_slots();
         for (auto & e : entries) { e.enabled = true; }
-        stats.enabled_bytes = multiply(entries.size(), stride);
+        stats.enabled_bytes = offsets.back();
         elastic_prefill = false;
         if (before != entries.size()) {
             ++stats.phase_grows;
@@ -632,6 +647,7 @@ struct expert_cache {
         if (state == room_unreadable || !partial_reclaim || !arena || !stride) { return false; }
         size_t before = enabled_slots();
         while (state == room_pressure && before) {
+            // at least the shortage in the largest slots: the loop measures again after each shrink
             const size_t slots = size_t(std::min<uint64_t>(before, ceil_div(shortage, stride)));
             const size_t after = shrink_to(before - std::max<size_t>(slots, 1), true, reason, false);
             if (after >= before) { break; }
@@ -675,16 +691,134 @@ struct expert_cache {
         for (int role = 0; role < 3; ++role) { if (!(e.source[role] == key(r.role[role]))) { return false; } }
         return true;
     }
-    // Sizes the cache once (its slots hold any expert of any layer); a cache with a geometry keeps it.
+    // The cache without a geometry: no slot has a size or a place.
+    void drop_geometry() {
+        stride = 0; offsets.clear(); max_page_tables = 0;
+        for (auto & l : layers) { l.stride = 0; std::fill(l.role_bytes, l.role_bytes + 3, 0); l.slot_touch = l.slot_tables = 0; }
+    }
+    // The bytes of slot `index` (an entry of the arena).
+    uint64_t slot_bytes(size_t index) const { return offsets[index + 1] - offsets[index]; }
+    // Whether every slot starts and ends on a page, which a slot that gives its own pages back does.
+    bool page_slots() const {
+        if (stride % page_size) { return false; }
+        for (const auto & l : layers) { if (l.stride % page_size) { return false; } }
+        return true;
+    }
+    // Each entry's place in the arena: the layers' slots one layer after the other, each its layer's size (a global
+    // allocation's, any layer's, the largest).
+    void layout_slots() {
+        offsets.assign(entries.size() + 1, 0);
+        std::vector<size_t> size(entries.size(), stride);
+        if (allocation != global) {
+            for (const auto & l : layers) {
+                for (size_t i = l.begin; i < l.begin + l.count && i < entries.size(); ++i) { size[i] = l.stride; }
+            }
+        }
+        for (size_t i = 0; i < entries.size(); ++i) { offsets[i + 1] = add(offsets[i], size[i]); }
+        max_page_tables = 0;
+        for (auto & l : layers) {
+            const uint64_t bytes = allocation == global ? stride : l.stride;
+            l.slot_touch = slot_cost(bytes);
+            l.slot_tables = page_tables(slot_payload_bytes(bytes));
+            if (allocation != global) { max_page_tables = add(max_page_tables, multiply(l.count, l.slot_tables)); }
+        }
+        if (allocation == global) { max_page_tables = multiply(entries.size(), page_tables(slot_payload_bytes(stride))); }
+    }
+    // How many of `n` slots the allocation gives each layer (global: all of them to every layer; explicit quotas: each
+    // layer its quota, whatever n).
+    std::vector<size_t> assign(size_t n) const {
+        std::vector<size_t> counts(layers.size(), 0);
+        size_t assigned = 0;
+        for (size_t i = 0; i < layers.size(); ++i) {
+            counts[i] = allocation == uniform ? n / layers.size() + (i < n % layers.size()) :
+                std::min(size_t(quota), n - assigned);
+            if (!layer_quotas.empty()) { counts[i] = layer_quotas.at(layers[i].id); }
+            if (allocation == global) { counts[i] = n; continue; }
+            assigned += counts[i];
+        }
+        return counts;
+    }
+    // What `n` slots take as the allocation gives them out, a slot of a layer whose slots are `strides[i]` bytes taking
+    // size(strides[i]): its bytes, or what its first touch costs.
+    template<class F> uint64_t slots_cost(size_t n, const std::vector<size_t> & strides, F size) const {
+        if (allocation == global) { return n ? multiply(n, size(strides.empty() ? 0 : strides[0])) : 0; }
+        const auto counts = assign(n);
+        uint64_t total = 0;
+        for (size_t i = 0; i < counts.size(); ++i) { if (counts[i]) { total = add(total, multiply(counts[i], size(strides[i]))); } }
+        return total;
+    }
+    // The metadata of `slots` slots: their entries and their places in the arena (offsets).
+    uint64_t metadata_cost(size_t slots) const {
+        if (!slots) { return 0; }
+        return add(allocation_cost(multiply(slots, sizeof(entry))), allocation_cost(multiply(add(slots, 1), sizeof(uint64_t))));
+    }
+    // The pages a slot of `bytes` commits at its first touch: the arena is page aligned, and a slot that is not a
+    // whole number of pages can straddle one more.
+    uint64_t slot_payload_bytes(uint64_t bytes) const {
+        return multiply(add(ceil_div(bytes, page_size), bytes % page_size != 0), page_size);
+    }
+    // A slot's first touch: its pages and their page tables.
+    uint64_t slot_cost(uint64_t bytes) const {
+        const uint64_t payload = slot_payload_bytes(bytes);
+        return add(payload, page_tables(payload));
+    }
+    // Each layer's slot: its roles' reads one after the other (a global allocation's slots: the largest layer's). A
+    // slot that gives its own pages back starts on a page. Roles pad to 4 KiB, which is less than the 16 KiB pages of
+    // Apple silicon.
+    std::vector<size_t> layer_strides(size_t & largest, size_t & smallest) const {
+        std::vector<size_t> strides(layers.size());
+        largest = 0; smallest = SIZE_MAX;
+        for (size_t i = 0; i < layers.size(); ++i) {
+            const uint64_t * bytes = layers[i].read;
+            uint64_t sum = add(add(bytes[0], bytes[1]), bytes[2]);
+            if (gives_room_back() && sum) { sum = multiply(ceil_div(sum, page_size), page_size); }
+            if (!sum || sum > std::numeric_limits<size_t>::max()) { throw std::runtime_error("invalid CPU sink cache stride"); }
+            strides[i] = size_t(sum);
+            largest = std::max(largest, strides[i]);
+            smallest = std::min(smallest, strides[i]);
+        }
+        if (allocation == global) { std::fill(strides.begin(), strides.end(), largest); smallest = largest; }
+        return strides;
+    }
+    // The most slots, up to every layer's quota, that `room` holds as the allocation gives them out, a slot taking
+    // size(its layer's stride).
+    template<class F> size_t most_slots(uint64_t room, const std::vector<size_t> & strides, F size) const {
+        size_t low = 0, high = static_cast<size_t>(multiply(layers.size(), uint64_t(quota)));
+        while (low < high) {
+            const size_t middle = low + (high - low + 1) / 2;
+            if (slots_cost(middle, strides, size) <= room) { low = middle; }
+            else { high = middle - 1; }
+        }
+        return low;
+    }
+    // What the slots enable_to(target) enables take, each layer its share of slots of its own size (uniform
+    // allocation, as a cache that enables slots has): their bytes, or (touch) what their first touches cost.
+    uint64_t enabled_cost(size_t target, bool touch) const {
+        uint64_t total = 0;
+        for (size_t layer_index = 0; layer_index < layers.size(); ++layer_index) {
+            const auto & item = layers[layer_index];
+            const size_t wanted = std::min(item.count, target / layers.size() + (layer_index < target % layers.size()));
+            total = add(total, multiply(wanted, touch ? item.slot_touch : uint64_t(item.stride)));
+        }
+        return total;
+    }
+    // The most slots enable_to may enable within `bytes`.
+    size_t enabled_within(uint64_t bytes) const {
+        size_t low = 0, high = entries.size();
+        while (low < high) {
+            const size_t middle = low + (high - low + 1) / 2;
+            if (enabled_cost(middle, false) <= bytes) { low = middle; }
+            else { high = middle - 1; }
+        }
+        return low;
+    }
+    // Sizes the cache once (each layer's slots hold any expert of that layer); a cache with a geometry keeps it.
     bool geometry(size_t max_requests) {
         if (stride) { return true; }
-        const size_t * bytes = read_bytes;
-        uint64_t sum = add(add(bytes[0], bytes[1]), bytes[2]);
-        // A slot that gives its own pages back starts on a page. Roles pad to 4 KiB, which is less than the 16 KiB
-        // pages of Apple silicon.
-        if (gives_room_back() && sum) { sum = multiply(ceil_div(sum, page_size), page_size); }
-        if (!sum || sum > std::numeric_limits<size_t>::max()) { throw std::runtime_error("invalid CPU sink cache stride"); }
-        const size_t next_stride = size_t(sum);
+        if (layers.empty()) { return false; }
+        size_t largest = 0, smallest = 0;
+        const std::vector<size_t> strides = layer_strides(largest, smallest);
+        const auto bytes_of = [](size_t s) { return uint64_t(s); };
         uint64_t budget = stats.budget_bytes;
         if (budget == auto_budget) {
             // With a GPU tier on a unified-memory GPU the tier keeps the same experts in the same DRAM and
@@ -694,13 +828,15 @@ struct expert_cache {
             // The receipt names both terms: on a discrete GPU the cgroup term should be the smaller one.
             uint64_t surplus = 0;
             const room_state state = check_room(0, nullptr, &surplus, true);
+            uint64_t staging = 0;
+            for (const size_t s : strides) { staging = add(staging, s); }
             budget = tier_caches
-                    ? multiply(multiply(layers.size(), uint64_t(std::max(1, staging_per_layer))), next_stride)
+                    ? multiply(uint64_t(std::max(1, staging_per_layer)), staging)
                     : (state == room_ok ? surplus : 0);
             const auto & r = last_room;
             // binding: the term that sizes the cache, or the short one when the room is already taken
-            std::fprintf(stderr, "[ssd_cpu_sink_cache] auto_budget=%llu unified=%d tier=%d slot_bytes=%zu cgroup_surplus=%llu system_surplus=%llu available=%llu floor=%llu binding=%s\n",
-                    (unsigned long long) budget, int(ledger.state().unified), int(tier_caches), next_stride,
+            std::fprintf(stderr, "[ssd_cpu_sink_cache] auto_budget=%llu unified=%d tier=%d slot_bytes=%zu smallest_slot_bytes=%zu cgroup_surplus=%llu system_surplus=%llu available=%llu floor=%llu binding=%s\n",
+                    (unsigned long long) budget, int(ledger.state().unified), int(tier_caches), largest, smallest,
                     (unsigned long long) (r.cgroup == room_unreadable ? 0 : r.cgroup_surplus), (unsigned long long) r.system_surplus,
                     (unsigned long long) r.available, (unsigned long long) r.floor,
                     state == room_unreadable ? "unreadable" : state == room_pressure ? binding_term(r) :
@@ -711,14 +847,22 @@ struct expert_cache {
         // grows into the rest as the room allows at later requests (regrow); every other cache holds all of its slots.
         const size_t limit = static_cast<size_t>(multiply(layers.size(), uint64_t(quota)));
         const bool sized = room_sized();
-        size_t count = static_cast<size_t>(std::min<uint64_t>(budget / next_stride, limit)), fits = count;
-        if (stats.budget_bytes == auto_budget && !tier_caches) {
+        size_t count = layer_quotas.empty() ? most_slots(budget, strides, bytes_of) : 0, fits = count;
+        if (!layer_quotas.empty()) {
+            // the quotas' slots fill the budget: it holds them, and no slot more unless they are every slot there is
+            size_t total = 0;
+            for (const auto & item : layer_quotas) { total = size_t(add(total, item.second)); }
+            const uint64_t used = slots_cost(total, strides, bytes_of);
+            if (used > budget || (budget - used >= smallest && total < limit)) {
+                throw std::runtime_error("CACHE_LAYER_QUOTAS sum must equal the cache budget's physical slot count");
+            }
+            count = fits = total;
+        }
+        if (stats.budget_bytes == auto_budget && !tier_caches && layer_quotas.empty()) {
             // Price the same page rounding/tables and allocation guards used
             // by admission. Payload-only division can spend their headroom,
             // making an automatically chosen arena pause before it fills.
-            const uint64_t pages = add(ceil_div(next_stride, page_size), next_stride % page_size != 0);
-            const uint64_t payload = multiply(pages, page_size);
-            const uint64_t slot_cost = add(payload, page_tables(payload));
+            const auto first_touch = [&](size_t s) { return slot_cost(s); };
             const bool frequencies = policy == count_decay2 || policy == lfu || policy == decay;
             const uint64_t node = sizeof(std::pair<const int32_t, uint64_t>) + 4 * sizeof(void *);
             const uint64_t node_storage = frequencies
@@ -727,7 +871,7 @@ struct expert_cache {
             // a room-sized cache's metadata covers every slot it may hold, whatever it holds now
             const auto cost = [&](size_t slots) {
                 if (!slots) { return uint64_t(0); }
-                return add(add(multiply(slots, slot_cost), allocation_cost(multiply(sized ? limit : slots, sizeof(entry)))),
+                return add(add(slots_cost(slots, strides, first_touch), metadata_cost(sized ? limit : slots)),
                            add(add(node_storage, node_guard), 64 * 1024));
             };
             size_t low = 0, high = count;
@@ -738,39 +882,40 @@ struct expert_cache {
             }
             fits = count = low;
             if (sized) { count = limit; }
-            slot_cost_bytes = slot_cost;
+            slot_cost_bytes = slot_cost(largest);
             metadata_bytes = add(add(node_storage, node_guard), 64 * 1024);
             std::fprintf(stderr,
                     "[ssd_cpu_sink_cache] auto_capacity_bytes=%llu capacity_cost_bytes=%llu surplus_bytes=%llu slot_cost_bytes=%llu metadata_node_storage_bytes=%llu metadata_guard_bytes=%llu limit_slots=%zu\n",
-                    (unsigned long long) multiply(fits, next_stride), (unsigned long long) cost(fits),
-                    (unsigned long long) budget, (unsigned long long) slot_cost,
+                    (unsigned long long) slots_cost(fits, strides, bytes_of), (unsigned long long) cost(fits),
+                    (unsigned long long) budget, (unsigned long long) slot_cost_bytes,
                     (unsigned long long) node_storage, (unsigned long long) node_guard, sized ? limit : fits);
         }
-        const uint64_t capacity = multiply(fits, next_stride);
+        const uint64_t capacity = slots_cost(fits, strides, bytes_of);
         if (elastic && prefill_slots > count) {
             throw std::runtime_error("CACHE_PREFILL_SLOTS exceeds the decode cache slot count");
         }
-        if (!layer_quotas.empty()) {
-            uint64_t total = 0;
-            for (const auto & item : layer_quotas) { total = add(total, item.second); }
-            if (total != count) {
-                throw std::runtime_error("CACHE_LAYER_QUOTAS sum must equal the cache budget's physical slot count");
-            }
-        }
         if (count > size_t(INT_MAX) || count > entries.max_size() ||
-                multiply(count, next_stride) > uint64_t(std::numeric_limits<ptrdiff_t>::max())) {
+                slots_cost(count, strides, bytes_of) > uint64_t(std::numeric_limits<ptrdiff_t>::max())) {
             throw std::runtime_error("CPU sink cache geometry exceeds addressable storage");
         }
+        const auto sized_layers = [&]() {
+            for (size_t i = 0; i < layers.size(); ++i) {
+                auto & l = layers[i];
+                l.stride = strides[i];
+                std::copy(l.read, l.read + 3, l.role_bytes);
+            }
+            stride = largest;
+        };
         // Check before vector value-initialization can touch metadata pages.
         // Existing allocations are already included in memory.current.
-        auto metadata_ticket = take_guard(allocation_cost(multiply(count, sizeof(entry))));
+        auto metadata_ticket = take_guard(metadata_cost(count));
         if (!metadata_ticket && sized) {
             // The room holds not even the metadata now: no cache until a later request finds room (regrow).
             release();
             std::vector<entry>().swap(entries);
             for (auto & l : layers) { l.begin = l.count = 0; }
-            std::copy(bytes, bytes + 3, role_bytes);
-            stride = next_stride;
+            sized_layers();
+            layout_slots();
             stats.capacity_bytes = stats.enabled_bytes = 0;
             return true;
         }
@@ -780,16 +925,14 @@ struct expert_cache {
         release();
         // Geometry is first learned during the first decode token's prepare.
         age_steps = active ? 1 : 0;
-        std::copy(bytes, bytes + 3, role_bytes);
-        stride = next_stride;
+        sized_layers();
         entries = std::move(next);
+        const auto counts = assign(count);
         size_t assigned = 0;
         for (size_t i = 0; i < layers.size(); ++i) {
             auto & l = layers[i];
             l.begin = assigned;
-            l.count = allocation == uniform ? count / layers.size() + (i < count % layers.size()) :
-                std::min(size_t(quota), count - assigned);
-            if (!layer_quotas.empty()) { l.count = layer_quotas.at(l.id); }
+            l.count = counts[i];
             if (allocation == global) { l.begin = 0; l.count = count; }
             if (allocation == global) { continue; }
             for (size_t index = l.begin; index < l.begin + l.count; ++index) {
@@ -797,6 +940,7 @@ struct expert_cache {
             }
             assigned += l.count;
         }
+        layout_slots();
         stats.capacity_bytes = capacity;
         if (sized) {
             for (auto & e : entries) { e.enabled = false; }
@@ -825,7 +969,7 @@ struct expert_cache {
             for (size_t i = item.begin; i < item.begin + item.count && have < wanted; ++i) {
                 if (entries[i].enabled) { continue; }
                 entries[i].enabled = true; ++have;
-                stats.enabled_bytes = add(stats.enabled_bytes, stride);
+                stats.enabled_bytes = add(stats.enabled_bytes, slot_bytes(i));
             }
         }
     }
@@ -858,7 +1002,7 @@ struct expert_cache {
             auto r = std::find_if(requests.begin(), requests.end(), [&](const expert_request & request) { return request.id == e.id; });
             if ((policy == window && !repeat && (!previous || r == requests.end())) ||
                     (r != requests.end() && !matches(e, *r))) {
-                e.valid = e.reserved = false; ++stats.evictions; stats.valid_bytes -= stride;
+                e.valid = e.reserved = false; ++stats.evictions; stats.valid_bytes -= slot_bytes(i);
             }
         }
         l.seen = true; l.token = token;
@@ -915,7 +1059,7 @@ struct expert_cache {
             }
             if (r.cache_hit >= 0) {
                 ++current.cache_hits;
-                current.cache_hit_bytes = add(current.cache_hit_bytes, stride);
+                current.cache_hit_bytes = add(current.cache_hit_bytes, slot_bytes(size_t(r.cache_hit)));
             }
         }
         find_backups(l, layer_index);
@@ -943,7 +1087,7 @@ struct expert_cache {
                 }
                 if (free != entries.begin() + l.begin + l.count) {
                     free->valid = false;
-                    ++stats.evictions; stats.valid_bytes -= stride;
+                    ++stats.evictions; stats.valid_bytes -= slot_bytes(size_t(free - entries.begin()));
                     if (free->prefetched) { free->prefetched = false; ++prefetch_unused; }
                 }
             }
@@ -952,31 +1096,35 @@ struct expert_cache {
             for (int role = 0; role < 3; ++role) { free->source[role] = key(r.role[role]); }
             r.cache_admit = int(free - entries.begin());
         }
-        uint64_t new_slots = 0;
+        uint64_t new_touch = 0, new_tables = 0;
         for (const auto & r : requests) {
-            if (r.cache_admit >= 0 && !entries[r.cache_admit].resident) { ++new_slots; }
+            if (r.cache_admit >= 0 && !entries[r.cache_admit].resident) {
+                new_touch = add(new_touch, l.slot_touch);
+                new_tables = add(new_tables, l.slot_tables);
+            }
         }
         // No unused slot or whole-layer quota is charged here.
-        auto slot_ticket = take_guard(add(first_touch_bytes(new_slots), arena ? 0 : 64 * 1024));
+        auto slot_ticket = take_guard(add(new_touch, arena ? 0 : 64 * 1024));
         if (!slot_ticket) {
             reject_admission(requests, current, "cgroup_headroom"); return;
         }
         if (!arena && stats.capacity_bytes && !requests.empty()) {
             if (const char * failed = map_arena()) { pause(requests, current, failed); return; }
         }
-        count_page_tables(new_slots);
+        count_page_tables(new_tables);
         for (const auto & r : requests) {
             if (r.cache_admit < 0 || entries[r.cache_admit].resident) { continue; }
+            const uint64_t bytes = slot_bytes(size_t(r.cache_admit));
             if (entries[r.cache_admit].was_released) {
-                stats.refaulted_bytes = add(stats.refaulted_bytes, stride);
+                stats.refaulted_bytes = add(stats.refaulted_bytes, bytes);
                 entries[r.cache_admit].was_released = false;
             }
             // Finish the admitted first touch before publishing resident slots
             // or asynchronous read targets. Only this new slot is written.
             if (!page_in(size_t(r.cache_admit))) { pause(requests, current, "commit_failed"); return; }
             entries[r.cache_admit].resident = true;
-            stats.committed_bytes = add(stats.committed_bytes, stride);
-            current.cache_new_slot_bytes = add(current.cache_new_slot_bytes, stride);
+            stats.committed_bytes = add(stats.committed_bytes, bytes);
+            current.cache_new_slot_bytes = add(current.cache_new_slot_bytes, bytes);
         }
         stats.peak_bytes = std::max(stats.peak_bytes, stats.committed_bytes);
         slot_ticket.value.commit();
@@ -986,8 +1134,8 @@ struct expert_cache {
     // single slots back (arena_discard). Every slot's address space: a room-sized cache grows into the slots it does
     // not hold yet. nullptr, or why it failed.
     const char * map_arena() {
-        const uint64_t bytes = multiply(entries.size(), stride);
-        void * memory = ssd::platform::arena_reserve(size_t(bytes), gives_room_back() ? stride : 0);
+        const uint64_t bytes = offsets.back();
+        void * memory = ssd::platform::arena_reserve(size_t(bytes), offsets.data(), gives_room_back() ? entries.size() : 0);
         if (!memory) { return "mmap_failed"; }
         arena = static_cast<char *>(memory); stats.mapped_bytes = bytes;
         return ssd::platform::arena_no_hugepage(arena, stats.mapped_bytes) ? nullptr : "nohugepage_failed";
@@ -995,8 +1143,8 @@ struct expert_cache {
     // Commits the pages of slots [first, first + count) before their first touch, and again after a discard: Windows
     // charges commit here; Linux and macOS charge at the touch. Pages a neighbouring slot shares stay as they are.
     bool commit_slots(size_t first, size_t count) const {
-        const uint64_t begin = multiply(first, stride) / page_size * page_size;
-        const uint64_t end = ceil_div(multiply(add(first, count), stride), page_size) * page_size;
+        const uint64_t begin = offsets[first] / page_size * page_size;
+        const uint64_t end = ceil_div(offsets[first + count], page_size) * page_size;
         return ssd::platform::arena_commit(arena + begin, size_t(end - begin));
     }
     // A slot's first touch: its pages committed and paged in. It writes only that slot's bytes and reads only the
@@ -1004,27 +1152,19 @@ struct expert_cache {
     // pages in a read-ahead's fresh slot with it.
     bool page_in(size_t index) const {
         if (!commit_slots(index, 1)) { return false; }
-        touch_pages(arena + index * stride, stride, size_t(page_size));
+        touch_pages(arena + offsets[index], size_t(slot_bytes(index)), size_t(page_size));
         return true;
     }
-    // The pages a slot's first touch commits: the arena is page aligned, and a stride that is not a whole number of
-    // pages can straddle one more.
-    uint64_t slot_payload_bytes() const {
-        return multiply(add(ceil_div(stride, page_size), stride % page_size != 0), page_size);
-    }
-    // The room `slots` first touches take: their pages and page tables.
-    uint64_t first_touch_bytes(uint64_t slots) const {
-        const uint64_t payload = slot_payload_bytes();
-        return add(multiply(slots, payload), multiply(slots, page_tables(payload)));
-    }
-    // The page tables of `slots` slots paged in. A discard may retain upper-level page tables. Keep a lifetime
+    // The page tables slot `index` takes once paged in.
+    uint64_t slot_tables(size_t index) const { return page_tables(slot_payload_bytes(slot_bytes(index))); }
+    // The room `slots` first touches of the largest slots take: their pages and page tables.
+    uint64_t first_touch_bytes(uint64_t slots) const { return multiply(slots, slot_cost(stride)); }
+    // The page tables `tables` paged in slots take. A discard may retain upper-level page tables. Keep a lifetime
     // upper bound, while capping refaults so repeated phase churn cannot make the diagnostic grow beyond one per
     // mapped slot.
-    void count_page_tables(uint64_t slots) {
-        const uint64_t tables = page_tables(slot_payload_bytes());
-        const uint64_t maximum_tables = multiply(entries.size(), tables);
-        stats.page_table_bytes = std::min(stats.page_table_bytes, maximum_tables);
-        stats.page_table_bytes += std::min(multiply(slots, tables), maximum_tables - stats.page_table_bytes);
+    void count_page_tables(uint64_t tables) {
+        stats.page_table_bytes = std::min(stats.page_table_bytes, max_page_tables);
+        stats.page_table_bytes += std::min(tables, max_page_tables - stats.page_table_bytes);
     }
     // A cache that can give room back to the ledger: partial reclaim, or elastic (its prefill shrinks to its prefill
     // slots).
@@ -1058,31 +1198,35 @@ struct expert_cache {
             decode_view view(decode_projection);
             if (!geometry(std::max<size_t>(1, max_requests)) || !stats.capacity_bytes) { return 0; }
         }
-        const uint64_t slot_pages = add(ceil_div(stride, page_size), stride % page_size != 0);
-        const uint64_t payload_pages = multiply(slot_pages, page_size), tables = page_tables(payload_pages);
-        auto cost = [&](size_t n) { return add(multiply(n, add(payload_pages, tables)), 64 * 1024); };
         // The room as the one take below for all of these slots measures it, at the full watermark boost: sized from
         // MemAvailable as it is, they would ask for the boost's headroom too, and the take would refuse them all.
         uint64_t surplus = 0;
         if (check_room(0, nullptr, &surplus, true) == room_unreadable) { return 0; }
-        size_t n = std::min<size_t>(entries.size(), surplus > 64 * 1024 ? (surplus - 64 * 1024) / add(payload_pages, tables) : 0);
-        // The slots committed, as runs [first, first + count): the first n, or for a room-sized cache the first of
-        // each layer's enabled slots, n in all.
+        uint64_t free_room = surplus > 64 * 1024 ? surplus - 64 * 1024 : 0, touch = 0, tables = 0;
+        // The slots committed, as runs [first, first + count): the first that fit the room, or for a room-sized cache
+        // the first of each layer's enabled slots that do, a layer after the other.
         std::vector<std::pair<size_t, size_t>> runs;
+        size_t n = 0;
+        const auto take = [&](size_t i) {
+            const uint64_t c = slot_cost(slot_bytes(i));
+            if (c > free_room) { return false; }
+            free_room -= c; touch = add(touch, c); tables = add(tables, slot_tables(i));
+            return true;
+        };
         if (room_sized()) {
-            size_t left = n;
             for (const auto & l : layers) {
                 size_t k = 0;
-                while (k < l.count && entries[l.begin + k].enabled) { ++k; }
-                k = std::min(k, left);
-                left -= k;
+                while (k < l.count && entries[l.begin + k].enabled && take(l.begin + k)) { ++k; }
+                n += k;
                 if (k) { runs.emplace_back(l.begin, k); }
+                if (k < l.count && entries[l.begin + k].enabled) { break; }
             }
-            n -= left;
-        } else if (n) {
-            runs.emplace_back(0, n);
+        } else {
+            while (n < entries.size() && take(n)) { ++n; }
+            if (n) { runs.emplace_back(0, n); }
         }
         if (!n) { return 0; }
+        auto cost = [&](size_t) { return add(touch, 64 * 1024); };
         // A step that does not load says why: the cache then starts empty at the first decode token, and every
         // expert it holds is read from the drive first.
         const auto skipped = [&](const char * why, const room & r) {
@@ -1105,8 +1249,8 @@ struct expert_cache {
         // each worker pages in its share of every run
         auto populate = [&](size_t w) {
             for (const auto & run : runs) {
-                char * begin = arena + (run.first + run.second * w / workers) * stride;
-                char * end = arena + (run.first + run.second * (w + 1) / workers) * stride;
+                char * begin = arena + offsets[run.first + run.second * w / workers];
+                char * end = arena + offsets[run.first + run.second * (w + 1) / workers];
                 if (end > begin && !ssd::platform::arena_populate(begin, size_t(end - begin))) { touched = true; }
             }
         };
@@ -1121,14 +1265,15 @@ struct expert_cache {
         for (auto & t : pool) { t.join(); }
         // Page-aligned production strides are fully populated by the workers;
         // also touch the tail for a valid nonaligned legacy/test geometry.
-        for (const auto & run : runs) { touch_pages(arena + (run.first + run.second) * stride - 1, 1, size_t(page_size)); }
+        for (const auto & run : runs) { touch_pages(arena + offsets[run.first + run.second] - 1, 1, size_t(page_size)); }
         load_ticket.value.commit();
         us = detail::cache_elapsed_us(start);
         for (const auto & run : runs) {
             for (size_t i = run.first; i < run.first + run.second; ++i) { entries[i].resident = true; }
         }
-        stats.committed_bytes = multiply(n, stride);
-        stats.page_table_bytes = multiply(n, tables);
+        stats.committed_bytes = 0;
+        for (const auto & run : runs) { stats.committed_bytes = add(stats.committed_bytes, offsets[run.first + run.second] - offsets[run.first]); }
+        stats.page_table_bytes = tables;
         stats.peak_bytes = std::max(stats.peak_bytes, stats.committed_bytes);
         adopt = true;
         std::fprintf(stderr, "[ssd_cpu_sink_cache] reason=load slots=%zu of=%zu slot_bytes=%zu committed_bytes=%llu us=%.0f threads=%zu pages=%s\n",
@@ -1152,21 +1297,34 @@ struct expert_cache {
     void regrow(const char * after, bool quiet = false) {
         if (!partial_reclaim || elastic || !stride || paused) { return; }
         const bool sized = room_sized();
-        if (sized && entries.empty()) { stride = 0; std::fill(role_bytes, role_bytes + 3, 0); return; }
+        if (sized && entries.empty()) { drop_geometry(); return; }
         if (!arena && !sized) { return; }
         const size_t before = enabled_slots();
-        uint64_t more = entries.size() - before, surplus = 0, owed = 0;
+        uint64_t more = entries.size() - before, surplus = 0, owed = 0, owed_bytes = 0;
         if (!more) { return; }
         if (stats.budget_bytes == auto_budget) {
             // at the full watermark boost, as the slots' admissions take their room
             if (check_room(0, nullptr, &surplus, true) == room_unreadable || !slot_cost_bytes) { return; }
-            for (const auto & e : entries) { owed += e.enabled && !e.resident; }
-            const uint64_t room = surplus > metadata_bytes ? (surplus - metadata_bytes) / slot_cost_bytes : 0;
-            more = std::min<uint64_t>(more, room > owed + 1 ? room - owed - 1 : 0);
+            for (const auto & l : layers) {
+                for (size_t i = l.begin; i < l.begin + l.count; ++i) {
+                    if (entries[i].enabled && !entries[i].resident) { ++owed; owed_bytes = add(owed_bytes, l.slot_touch); }
+                }
+            }
+            // the room past the metadata, the slots owed and one largest slot
+            const uint64_t room = surplus > metadata_bytes ? surplus - metadata_bytes : 0;
+            const uint64_t spare = room > add(owed_bytes, slot_cost_bytes) ? room - owed_bytes - slot_cost_bytes : 0;
+            const uint64_t enabled = enabled_cost(before, true);
+            size_t low = before, high = entries.size();
+            while (low < high) {
+                const size_t middle = low + (high - low + 1) / 2;
+                if (enabled_cost(middle, true) - enabled <= spare) { low = middle; }
+                else { high = middle - 1; }
+            }
+            more = low - before;
         }
         enable_to(before + size_t(more));
         if (quiet && enabled_slots() == before) { return; }
-        if (sized) { stats.capacity_bytes = std::max(stats.capacity_bytes, multiply(enabled_slots(), stride)); }
+        if (sized) { stats.capacity_bytes = std::max(stats.capacity_bytes, stats.enabled_bytes); }
         std::fprintf(stderr, "[ssd_cpu_sink_cache] %s_regrow=1 before_slots=%zu after_slots=%zu of=%zu owed_slots=%llu surplus_bytes=%llu committed_bytes=%llu\n",
                 after, before, enabled_slots(), entries.size(), (unsigned long long) owed, (unsigned long long) surplus,
                 (unsigned long long) stats.committed_bytes);
@@ -1175,23 +1333,30 @@ struct expert_cache {
     // cache enables all of them again at the next decode phase), or before the first decode token maps the arena,
     // what geometry() will size it to for this slot size. Without a unified GPU tier the automatic size depends on
     // the cgroup at that time, and only the GPU tier of a unified device asks.
-    uint64_t pending_bytes(size_t slot_bytes) const {
+    uint64_t pending_bytes() const {
         if (!stats.budget_bytes || paused) { return 0; }
         if (arena) {
             const uint64_t usable = elastic ? stats.capacity_bytes : stats.enabled_bytes;
             return usable > stats.committed_bytes ? usable - stats.committed_bytes : 0;
         }
-        if (!slot_bytes || layers.empty()) { return 0; }
+        if (layers.empty()) { return 0; }
+        size_t largest = 0, smallest = 0;
+        const auto strides = layer_strides(largest, smallest);
+        const auto bytes_of = [](size_t b) { return uint64_t(b); };
         uint64_t budget = stats.budget_bytes;
         if (budget == auto_budget) {
             if (!tier_caches) { return 0; }
-            budget = multiply(multiply(layers.size(), uint64_t(std::max(1, staging_per_layer))), slot_bytes);
+            uint64_t staging = 0;
+            for (const size_t b : strides) { staging = add(staging, b); }
+            budget = multiply(uint64_t(std::max(1, staging_per_layer)), staging);
         }
-        return multiply(std::min(budget / slot_bytes, multiply(layers.size(), uint64_t(quota))), slot_bytes);
+        return slots_cost(most_slots(budget, strides, bytes_of), strides, bytes_of);
     }
+    // Role `role` of the expert slot `index` holds, laid out as its layer's slots lay their roles.
     char * data(int index, int role) const {
-        size_t offset = size_t(index) * stride;
-        for (int r = 0; r < role; ++r) { offset += role_bytes[r]; }
+        uint64_t offset = offsets[size_t(index)];
+        const auto & bytes = layers[entries[size_t(index)].layer_index].role_bytes;
+        for (int r = 0; r < role; ++r) { offset += bytes[r]; }
         return arena + offset;
     }
     // Whether the layer's slots hold the expert or a read of it is on its way. Changes nothing: the next-layer
@@ -1281,13 +1446,13 @@ struct expert_cache {
         if (index < 0 || size_t(index) >= entries.size() || reserved_generation != generation) { return; }
         auto & e = entries[size_t(index)];
         if (!e.inflight || e.resident || e.generation != reserved_generation) { return; }
-        count_page_tables(1);
+        count_page_tables(slot_tables(size_t(index)));
         if (e.was_released) {
-            stats.refaulted_bytes = add(stats.refaulted_bytes, stride);
+            stats.refaulted_bytes = add(stats.refaulted_bytes, slot_bytes(size_t(index)));
             e.was_released = false;
         }
         e.resident = true;
-        stats.committed_bytes = add(stats.committed_bytes, stride);
+        stats.committed_bytes = add(stats.committed_bytes, slot_bytes(size_t(index)));
         stats.peak_bytes = std::max(stats.peak_bytes, stats.committed_bytes);
     }
     // At load (the sink's preload), before any request: an empty slot of the layer for an expert no request has named,
@@ -1330,21 +1495,22 @@ struct expert_cache {
         }
         if (victim < 0) { return -1; }
         auto & e = entries[size_t(victim)];
-        take_victim(e, prior);
+        take_victim(size_t(victim), prior);
         e.id = expert; e.layer_index = layer_index; e.inflight = true; e.prefetched = false;
         e.generation = generation; e.last_touch = ++clock;
         for (int role = 0; role < 3; ++role) { e.source[role] = keys[role]; }
         return victim;
     }
     // A prefetch's victim: its entry is evicted now, or, with prior, kept there for the read's issue to evict.
-    void take_victim(entry & e, prefetch_prior * prior) {
+    void take_victim(size_t index, prefetch_prior * prior) {
+        entry & e = entries[index];
         if (prior) {
             prior->valid = e.valid; prior->prefetched = e.prefetched; prior->id = e.id;
             prior->layer_index = e.layer_index; prior->last_touch = e.last_touch;
             for (int role = 0; role < 3; ++role) { prior->source[role] = e.source[role]; }
         }
         if (e.valid) {
-            e.valid = false; stats.valid_bytes -= stride;
+            e.valid = false; stats.valid_bytes -= slot_bytes(index);
             if (!prior) { evicted(e.prefetched); }
         }
     }
@@ -1369,7 +1535,7 @@ struct expert_cache {
         }
         e.id = prior.id; e.layer_index = prior.layer_index; e.last_touch = prior.last_touch; e.prefetched = prior.prefetched;
         for (int role = 0; role < 3; ++role) { e.source[role] = prior.source[role]; }
-        if (prior.valid && e.enabled && e.resident) { e.valid = true; stats.valid_bytes += stride; }
+        if (prior.valid && e.enabled && e.resident) { e.valid = true; stats.valid_bytes += slot_bytes(size_t(index)); }
         else if (prior.valid) { evicted(prior.prefetched); e.id = -1; e.prefetched = false; }
     }
     static bool lendable_now(const entry & e) {
@@ -1398,8 +1564,11 @@ struct expert_cache {
             size_t index;
         };
         std::vector<candidate> candidates;
+        const auto borrower = std::find_if(layers.begin(), layers.end(), [&](const layer & l) { return l.id == layer_id; });
+        if (borrower == layers.end()) { return slots; }
         for (const auto & l : layers) {
-            if (l.id == calling || l.id == layer_id) { continue; }
+            // a slot of another layer holds the borrower's expert only when it is as large as the borrower's own
+            if (l.id == calling || l.id == layer_id || (allocation != global && l.stride < borrower->stride)) { continue; }
             find_backups(l, size_t(&l - layers.data()));
             for (size_t i = l.begin; i < l.begin + l.count; ++i) {
                 const auto & e = entries[i];
@@ -1445,10 +1614,10 @@ struct expert_cache {
             return -1;
         }
         const auto found = std::find_if(layers.begin(), layers.end(), [&](const layer & l) { return l.id == layer_id; });
-        if (found == layers.end() || !lendable_now(entries[index])) { return -1; }
+        if (found == layers.end() || !lendable_now(entries[index]) || slot_bytes(index) < found->stride) { return -1; }
         const int victim = int(index);
         auto & e = entries[index];
-        take_victim(e, prior);
+        take_victim(index, prior);
         e.id = expert; e.layer_index = size_t(found - layers.begin()); e.inflight = true; e.prefetched = false;
         e.lent = true; e.generation = generation; e.last_touch = ++clock;
         for (int role = 0; role < 3; ++role) { e.source[role] = key(roles[role]); }
@@ -1462,7 +1631,7 @@ struct expert_cache {
             const size_t index = lent[k];
             auto & e = entries[index];
             if ((keep_layer >= 0 && layers[e.layer_index].id == keep_layer) || e.inflight || e.leases) { ++k; continue; }
-            if (e.valid) { e.valid = false; stats.valid_bytes -= stride; }
+            if (e.valid) { e.valid = false; stats.valid_bytes -= slot_bytes(index); }
             e.id = -1; e.prefetched = false; e.lent = false;
             for (size_t l = 0; l < layers.size(); ++l) {
                 if (index >= layers[l].begin && index < layers[l].begin + layers[l].count) { e.layer_index = l; break; }
@@ -1478,12 +1647,12 @@ struct expert_cache {
         if (!e.inflight || e.generation != reserved_generation) { return; }
         e.inflight = false;
         if (e.valid) { // published early as a hit
-            if (!ok) { e.valid = false; e.prefetched = false; e.id = -1; stats.valid_bytes -= stride; }
+            if (!ok) { e.valid = false; e.prefetched = false; e.id = -1; stats.valid_bytes -= slot_bytes(size_t(index)); }
             return;
         }
         if (ok && e.enabled && e.resident) {
             e.valid = true; e.prefetched = prefetched; e.last_touch = ++clock;
-            stats.valid_bytes += stride;
+            stats.valid_bytes += slot_bytes(size_t(index));
         } else {
             e.id = -1;
         }
@@ -1493,7 +1662,7 @@ struct expert_cache {
         auto & e = entries[size_t(index)];
         if (!e.inflight || e.valid || e.generation != reserved_generation || !e.enabled || !e.resident) { return false; }
         e.valid = true; e.prefetched = true; e.last_touch = ++clock;
-        stats.valid_bytes += stride;
+        stats.valid_bytes += slot_bytes(size_t(index));
         return true;
     }
     void prepare_prefill_read(std::vector<expert_request> & requests, int32_t layer_id, ssd_cpu_sink_stats & current) {
@@ -1518,9 +1687,9 @@ struct expert_cache {
                 request.cache_lease = true;
                 e.protected_now = true;
                 ++current.cache_hits;
-                current.cache_hit_bytes = add(current.cache_hit_bytes, stride);
+                current.cache_hit_bytes = add(current.cache_hit_bytes, slot_bytes(index));
                 ++stats.prefill_hits;
-                stats.prefill_hit_bytes = add(stats.prefill_hit_bytes, stride);
+                stats.prefill_hit_bytes = add(stats.prefill_hit_bytes, slot_bytes(index));
                 ++stats.prefill_leases;
                 break;
             }
@@ -1539,10 +1708,11 @@ struct expert_cache {
         if (!e.enabled || !e.resident) { throw std::runtime_error("CPU sink cache admitted a disabled slot"); }
         // All three reads completed and no compute worker retains this slot.
         // Publication changes metadata only; the expert payload never moves.
+        const uint64_t bytes = slot_bytes(size_t(request.cache_admit));
         e.valid = true; e.reserved = false;
-        stats.valid_bytes += stride;
-        stats.admitted_bytes += stride;
-        ++current.cache_admitted; current.cache_admitted_bytes += stride;
+        stats.valid_bytes += bytes;
+        stats.admitted_bytes += bytes;
+        ++current.cache_admitted; current.cache_admitted_bytes += bytes;
     }
     void acquire_lease(int index, const expert_request & request) {
         auto & e = entries.at(size_t(index));

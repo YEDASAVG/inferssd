@@ -71,12 +71,12 @@ Every restore reads the fingerprint and the layout of the file it opened, from t
 with this directory or another fingerprint, wrote or replaced since the server indexed it is a miss. A server writes
 its states under names of its fingerprint, and each file under a name of its own until it renames it into place.
 
-Several servers can share a `--cache-disk` directory. Opening it, a server takes the files of its fingerprint and
-leaves the others': those of other settings or another model, and the temporary files that a server still writes (a
-writer holds its file locked until it renames it into place; on Windows an open file cannot be removed). It removes
-the files of its model and settings that another build wrote, files that no server reads, and temporary files that no
-writer holds any more. `--cache-disk-mib` bounds the files of a server's fingerprint that it knows of, those it found
-on opening the directory and those it wrote since: a shared directory holds up to the sum of its servers' limits.
+Servers with different model or settings fingerprints can share a `--cache-disk` directory. Each holds a lock
+for its configuration until its background checkpoint writer has stopped. A second server with the same configuration,
+or an older server that needs an exclusive lock on the whole directory, must use a separate directory to run concurrently.
+On startup each server indexes its own files and cleans up its own unfinished writes. It removes obsolete builds of
+its configuration and unreadable files. Files belonging to other configurations stay in place. Each server applies
+`--cache-disk-mib` to its own files.
 
 A server with full-size sliding windows (`--swa-full`) restores the state of a writer without them too, of the same
 fingerprint, and that state holds the sliding layers' rows of the window before its end only. Where a prompt parts from
@@ -137,6 +137,12 @@ A prefix cache is made by running the app's request through a server of the publ
 cache: the server saves the state after the shared prefix. The request is the one the app sends on that system with
 the configuration the desktop app gives it, with the user's identifiers already replaced by the server's stand-ins
 (`tools/server/inferssd/identifiers.h`), so the tokens are the ones every user's server renders.
+
+The state carries checkpoints where the prompts of other users or setups are likely to part. A sliding-window model,
+such as Gemma 4, keeps one at each group of tools and where the data in the user's context starts. Supported
+Qwen3-Next and Qwen3.5/3.6 hybrid models can keep the point where that data starts during a single-sequence
+text ubatch. A request of the same app and setup that parts there, in the app's other mode or with commands the
+user approved, can resume from that checkpoint.
 
 The stand-ins are those of the system the server runs on, so a server renders another system's requests as that
 system's servers do only when told which system they come from. With `INFERSSD_IDENTIFIERS_OS` set to `macos`,

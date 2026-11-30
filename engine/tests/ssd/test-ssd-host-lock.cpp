@@ -58,6 +58,8 @@ const auto any_slot = [](size_t) { return true; };
 int main() {
     std::vector<char> arena(16 * 4096);
     const size_t slots = 16, stride = 4096;
+    std::vector<uint64_t> offsets(slots + 1);
+    for (size_t i = 0; i <= slots; ++i) { offsets[i] = i * stride; }
     const double prior = 1000.0; // a registration's price before the first is measured (us)
 
     // Wanted slots wait for a shadow: nothing is page-locked without an offer, and an offer shorter than two
@@ -69,12 +71,12 @@ int main() {
         check(h.missed({ 3 }, { 3 }, 600.0, prior, slots, true) == 1, "rent reaches one registration: wanted");
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
         check(f.calls().empty(), "nothing page-locked without an offer");
-        check(!h.offer(1999.0, prior, arena.data(), stride, slots, any_slot), "a short shadow hands nothing over");
-        check(h.offer(2000.0, prior, arena.data(), stride, slots, any_slot), "a long shadow hands the wanted slot over");
+        check(!h.offer(1999.0, prior, arena.data(), offsets.data(), slots, any_slot), "a short shadow hands nothing over");
+        check(h.offer(2000.0, prior, arena.data(), offsets.data(), slots, any_slot), "a long shadow hands the wanted slot over");
         check(eventually(h, [&] { return h.registered == 1; }) && h.is_locked(3), "the slot is locked");
-        check(!h.offer(1e9, prior, arena.data(), stride, slots, any_slot), "nothing more is wanted");
+        check(!h.offer(1e9, prior, arena.data(), offsets.data(), slots, any_slot), "nothing more is wanted");
         h.stop();
-        h.unlock(0, slots, arena.data(), stride);
+        h.unlock(0, slots, arena.data(), offsets.data());
         check(f.calls() == std::vector<std::string>({ "lock 3", "locked 3", "unlock 3" }), "lock, then unlock at the end");
     }
 
@@ -84,10 +86,10 @@ int main() {
         ssd_host_lock h; f.attach(h); h.start();
         for (size_t s : { 2, 5, 9 }) {
             h.missed({ s }, { s }, prior, prior, slots, true);
-            check(h.offer(1e9, prior, arena.data(), stride, slots, any_slot), "offer");
+            check(h.offer(1e9, prior, arena.data(), offsets.data(), slots, any_slot), "offer");
             check(eventually(h, [&] { return h.busy_slot == SIZE_MAX && !h.pending && h.locked[s]; }), "locked");
         }
-        h.unlock(4, 6, arena.data(), stride); // slots 4..9
+        h.unlock(4, 6, arena.data(), offsets.data()); // slots 4..9
         check(h.is_locked(2) && !h.is_locked(5) && !h.is_locked(9), "the range unlocked, slot 2 kept");
         auto c = f.calls();
         check(c.size() == 8 && c[6] == "unlock 5" && c[7] == "unlock 9", "unlock 5 and 9 only");
@@ -95,10 +97,10 @@ int main() {
         // A hand-off that the thread has not taken (no thread here) is withdrawn by an unlock of its range.
         ssd_host_lock g; f.attach(g); g.enabled = true;
         g.missed({ 7 }, { 7 }, prior, prior, slots, true);
-        check(g.offer(1e9, prior, arena.data(), stride, slots, any_slot) && g.pending, "handed over");
-        g.unlock(6, 2, arena.data(), stride);
+        check(g.offer(1e9, prior, arena.data(), offsets.data(), slots, any_slot) && g.pending, "handed over");
+        g.unlock(6, 2, arena.data(), offsets.data());
         check(!g.pending, "the hand-off was withdrawn");
-        h.unlock(0, slots, arena.data(), stride);
+        h.unlock(0, slots, arena.data(), offsets.data());
     }
 
     // A registration in flight is waited for: the unlock returns only after it, and then undoes it.
@@ -106,10 +108,10 @@ int main() {
         fake_pages f; f.arena = arena.data(); f.stride = stride; f.hold = true;
         ssd_host_lock h; f.attach(h); h.start();
         h.missed({ 4 }, { 4 }, prior, prior, slots, true);
-        check(h.offer(1e9, prior, arena.data(), stride, slots, any_slot), "offer");
+        check(h.offer(1e9, prior, arena.data(), offsets.data(), slots, any_slot), "offer");
         check(eventually(h, [&] { return h.busy_slot == 4; }), "registration in flight");
         std::atomic<bool> returned{ false };
-        std::thread t([&] { h.unlock(0, 8, arena.data(), stride); returned = true; });
+        std::thread t([&] { h.unlock(0, 8, arena.data(), offsets.data()); returned = true; });
         std::this_thread::sleep_for(std::chrono::milliseconds(30));
         check(!returned, "the unlock waits for the registration in flight");
         f.release();
@@ -123,10 +125,10 @@ int main() {
         fake_pages f; f.arena = arena.data(); f.stride = stride; f.refuse = 6;
         ssd_host_lock h; f.attach(h); h.start();
         h.missed({ 6 }, { 6 }, prior, prior, slots, true);
-        check(h.offer(1e9, prior, arena.data(), stride, slots, any_slot), "offer");
+        check(h.offer(1e9, prior, arena.data(), offsets.data(), slots, any_slot), "offer");
         check(eventually(h, [&] { return h.failures == 1; }) && !h.is_locked(6) && h.last_error == "refused",
             "refused: not locked, counted");
-        h.unlock(0, slots, arena.data(), stride);
+        h.unlock(0, slots, arena.data(), offsets.data());
         check(f.calls() == std::vector<std::string>({ "lock 6" }), "nothing to unlock");
     }
 
@@ -136,9 +138,9 @@ int main() {
         ssd_host_lock h; f.attach(h); h.start();
         h.missed({ 1 }, { 1 }, prior, prior, slots, true);
         h.missed({ 8 }, { 8 }, prior, prior, slots, true);
-        check(h.offer(1e9, prior, arena.data(), stride, slots, [](size_t s) { return s != 1; }), "offer");
+        check(h.offer(1e9, prior, arena.data(), offsets.data(), slots, [](size_t s) { return s != 1; }), "offer");
         check(eventually(h, [&] { return h.registered == 1; }) && h.is_locked(8) && !h.is_locked(1), "slot 1 skipped");
-        h.unlock(0, slots, arena.data(), stride);
+        h.unlock(0, slots, arena.data(), offsets.data());
     }
 
     // Before a page-locked copy is measured: no rent, one slot locked to measure it, nothing more until then.
@@ -147,15 +149,15 @@ int main() {
         ssd_host_lock h; f.attach(h); h.start();
         check(h.missed({ 5, 6 }, { 5, 6 }, 10.0, prior, slots, false) == 1, "unmeasured: the first slot is wanted at any gain");
         check(h.missed({ 7 }, { 7 }, 1e6, prior, slots, false) == 0, "unmeasured: one slot at a time");
-        check(h.offer(1e9, prior, arena.data(), stride, slots, any_slot), "offer");
+        check(h.offer(1e9, prior, arena.data(), offsets.data(), slots, any_slot), "offer");
         check(eventually(h, [&] { return h.registered == 1; }) && h.is_locked(5), "the measuring slot is locked");
-        check(h.missed({ 7 }, { 7 }, 1e6, prior, slots, false) == 0 && !h.offer(1e9, prior, arena.data(), stride, slots, any_slot),
+        check(h.missed({ 7 }, { 7 }, 1e6, prior, slots, false) == 0 && !h.offer(1e9, prior, arena.data(), offsets.data(), slots, any_slot),
             "unmeasured after a registration: nothing more");
         check(h.rent.empty() || h.rent[7] == 0.0, "unmeasured: no rent accrued");
         { std::lock_guard<std::mutex> lock(h.mutex); h.us_mean = prior; } // a registration as measured
         check(h.missed({ 7 }, { 7 }, 600.0, prior, slots, true) == 0 && h.missed({ 7 }, { 7 }, 600.0, prior, slots, true) == 1,
             "measured: rent or buy");
-        h.unlock(0, slots, arena.data(), stride);
+        h.unlock(0, slots, arena.data(), offsets.data());
     }
 
     // The rent is the occupant's: a slot that holds another expert starts again from zero.

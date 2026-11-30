@@ -1,11 +1,11 @@
 #include "explicit-fixture-inputs.h"
 // CUDA test of a tier whose layers' experts have different formats, declared per layer: as Muse Spark Q4_K_S's (down
 // Q4_K in most layers, Q5_K in some), layer 1 Q4_K/Q4_K and layer 2 Q4_K/Q5_K; and MXFP4 beside them, layer 1
-// MXFP4/MXFP4 and layer 2 Q4_K/Q5_K. Slots are the larger expert's; both layers' residents share the one pool, an
-// eviction gives a slot to an expert of the other format, a deferred upload copies its own layer's roles while a layer
-// of the other format is prepared, and a host job is copied as its layer lays it out; each layer's rows match its
-// experts computed on the CPU. A second declaration, a layer the layout does not have and roles named by other bytes
-// than the layout's are refused.
+// MXFP4/MXFP4 and layer 2 Q4_K/Q5_K. Each layer's slots are its own expert's size, both layers' residents in the one
+// pool; an eviction gives a slot to another expert of its size only, a deferred upload copies its own layer's roles
+// while a layer of the other format is prepared, and a host job is copied as its layer lays it out; each layer's rows
+// match its experts computed on the CPU. A second declaration, a layer the layout does not have and roles named by
+// other bytes than the layout's are refused.
 #include "gpu-services.h"
 #include "vram-tier.cpp"
 #include "declared-layout.h"
@@ -172,46 +172,58 @@ void run(fixture_inputs & inputs, ggml_type first_layer) {
     const store s;
     const size_t larger = expert_bytes(2);
     require(larger > expert_bytes(1), "the fixture's second layer must have the larger expert");
-    tier t(3 * larger, inputs.tier_policy()); // three slots, one pool for both layers
+    // The budget of three slots of the larger expert holds three slots in the pool's order: the smaller, the larger,
+    // the smaller again (each class its layers' share), not a fourth.
+    const size_t smaller = expert_bytes(1);
+    require(2 * smaller + larger <= 3 * larger && 2 * smaller + 2 * larger > 3 * larger, "the fixture's budget must hold three slots");
+    tier t(3 * larger, inputs.tier_policy());
     const auto declared = layout();
     t.declare(declared.c);
     struct cleanup { ~cleanup() { open_gate(); } } cleanup_on_error; // before the tier waits for a held upload
     t.deferred_hook = upload_gate;
 
-    // Token 1: the layout gives two formats and slots of the larger expert; every request is an admission.
+    // Token 1: the layout gives two formats, a slot class each; every request is an admission into its layer's size.
     t.begin(41, 1, true);
-    layer_step(t, s, 1, 1, { 0, 1 }, "first admissions");
-    require(t.formats.size() == 2 && t.stride == larger && t.table && t.table->slots.size() == 3,
-        "the tier did not take two formats and slots of the larger expert");
-    require(t.capacity_bytes == 3 * larger, "the arena is not three slots of the larger expert");
-    layer_step(t, s, 2, 1, { 0 }, "first admissions");
+    const auto first = layer_step(t, s, 1, 1, { 0, 1 }, "first admissions");
+    require(t.formats.size() == 2 && t.stride == larger && t.table && t.table->slots.size() == 3 && t.class_bytes.size() == 2,
+        "the tier did not take two formats, a slot class each");
+    require(t.capacity_bytes == 2 * smaller + larger, "the arena is not two slots of the smaller expert and one of the larger");
+    const auto second = layer_step(t, s, 2, 1, { 0 }, "first admissions");
     // Token 2: residents of both layers in the one pool, each computed by its own format's engine.
     t.begin(41, 2, true);
-    const auto first = layer_step(t, s, 1, 2, { 0, 1 }, "residents of layer 1");
-    const auto second = layer_step(t, s, 2, 2, { 0 }, "residents of layer 2");
-    require(first[0] >= 0 && first[1] >= 0 && second[0] >= 0, "the residents of both layers were not hits");
+    const auto residents = layer_step(t, s, 1, 2, { 0, 1 }, "residents of layer 1");
+    require(residents[0] >= 0 && residents[1] >= 0 && layer_step(t, s, 2, 2, { 0 }, "residents of layer 2")[0] >= 0,
+        "the residents of both layers were not hits");
+    const int big = residents[0] != 1 && residents[1] != 1 ? 1 : -1;
+    require(big == 1 && t.slot_bytes(1) == larger && t.slot_bytes(0) == smaller && t.slot_bytes(2) == smaller,
+        "the layers' slots are not of their experts' sizes");
     {
         std::vector<char> copied(larger);
-        cuda_check(cudaMemcpy(copied.data(), t.slot_base(size_t(second[0])), larger, cudaMemcpyDeviceToHost));
+        cuda_check(cudaMemcpy(copied.data(), t.slot_base(size_t(big)), larger, cudaMemcpyDeviceToHost));
         require(!std::memcmp(copied.data(), s.expert(2, 0), larger), "a layer 2 resident holds other bytes than its expert");
+        cuda_check(cudaMemcpy(copied.data(), t.slot_base(size_t(residents[0])), smaller, cudaMemcpyDeviceToHost));
+        require(!std::memcmp(copied.data(), s.expert(1, 0), smaller), "a layer 1 resident holds other bytes than its expert");
     }
-    // Token 3: a layer 2 expert takes the least recent slot, a layer 1 expert's; token 4: it is a hit there.
+    // Token 3: a layer 2 expert takes its size's one slot, though a layer 1 expert's is less recent; token 4: a hit.
     t.begin(41, 3, true);
     layer_step(t, s, 2, 3, { 1 }, "eviction");
-    require(t.table->slots[size_t(first[0])].valid && t.table->slots[size_t(first[0])].key.layer == 2,
-        "a layer 2 expert did not take the least recent slot, a layer 1 expert's");
+    require(t.table->slots[size_t(big)].valid && t.table->slots[size_t(big)].key.layer == 2 &&
+            t.table->slots[size_t(big)].key.expert == 1 && t.table->slots[size_t(residents[0])].key.layer == 1 &&
+            t.table->slots[size_t(residents[1])].key.layer == 1,
+        "a layer 2 expert took a slot of the smaller size");
     t.begin(41, 4, true);
     layer_step(t, s, 1, 4, { 1 }, "a layer 1 resident");
-    require(layer_step(t, s, 2, 4, { 1 }, "a layer 2 expert in a layer 1 slot")[0] == first[0],
-        "the layer 2 expert was not a hit in the former layer 1 slot");
-    // Token 5: a layer 1 expert takes the least recent slot, now the first layer 2 expert's; token 6: a hit there.
+    require(layer_step(t, s, 2, 4, { 1 }, "a layer 2 expert in its size's slot")[0] == big,
+        "the layer 2 expert was not a hit in its size's slot");
+    // Token 5: a layer 1 expert takes the least recent slot of its size; token 6: a hit there.
     t.begin(41, 5, true);
-    layer_step(t, s, 1, 5, { 0 }, "eviction");
-    require(t.table->slots[size_t(second[0])].valid && t.table->slots[size_t(second[0])].key.layer == 1,
-        "a layer 1 expert did not take the least recent slot, a layer 2 expert's");
+    layer_step(t, s, 1, 5, { 2 }, "eviction");
+    require(t.table->slots[size_t(residents[0])].valid && t.table->slots[size_t(residents[0])].key.expert == 2 &&
+            t.table->slots[size_t(big)].key.layer == 2, "a layer 1 expert did not take the least recent slot of its size");
     t.begin(41, 6, true);
-    require(layer_step(t, s, 1, 6, { 0 }, "a layer 1 expert in a layer 2 slot")[0] == second[0],
-        "the layer 1 expert was not a hit in the former layer 2 slot");
+    require(layer_step(t, s, 1, 6, { 2 }, "a layer 1 expert in its size's slot")[0] == residents[0],
+        "the layer 1 expert was not a hit in its size's slot");
+    (void) first; (void) second;
 
     // Token 7: a deferred layer 2 upload is held while a layer 1 layer is prepared and computed; it copies its own
     // layer's roles, the whole of the larger expert.
@@ -220,7 +232,7 @@ void run(fixture_inputs & inputs, ggml_type first_layer) {
     const auto deferred = layer_step(t, s, 2, 7, { 2 }, "deferred admission", true);
     require(copy_started(), "the deferred upload did not start");
     const int target = t.table->admissions[0];
-    layer_step(t, s, 1, 7, { 0 }, "a layer 1 hit while a layer 2 upload is in flight");
+    layer_step(t, s, 1, 7, { 2 }, "a layer 1 hit while a layer 2 upload is in flight");
     require(t.now().type[2] == down_types[0], "the tier did not select layer 1's format");
     open_gate();
     {

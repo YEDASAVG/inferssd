@@ -61,9 +61,10 @@ void aligned_free(void * p) {
 #endif
 }
 
-void * arena_reserve(size_t bytes, size_t unit, std::string * why) {
+void * arena_reserve(size_t bytes, const uint64_t * units, size_t n, std::string * why) {
 #if defined(_WIN32)
-    (void) unit;
+    (void) units;
+    (void) n;
     void * p = VirtualAlloc(nullptr, bytes, MEM_RESERVE, PAGE_NOACCESS);
     if (!p && why) {
         const DWORD error = GetLastError();
@@ -80,8 +81,13 @@ void * arena_reserve(size_t bytes, size_t unit, std::string * why) {
 #if defined(__APPLE__)
     // Every unit its own VM object, which a discard replaces whole: a fresh mapping over part of one object frees
     // only some of that part's pages at once and keeps the rest out of phys_footprint until the object goes.
-    if (unit && unit % page_size() == 0 && bytes % unit == 0) {
-        for (size_t at = 0; at < bytes; at += unit) {
+    bool whole = units && n && units[0] == 0 && units[n] == bytes;
+    for (size_t i = 0; whole && i < n; ++i) {
+        whole = units[i + 1] > units[i] && units[i] % page_size() == 0 && units[i + 1] % page_size() == 0;
+    }
+    if (whole) {
+        for (size_t i = 0; i < n; ++i) {
+            const size_t at = size_t(units[i]), unit = size_t(units[i + 1] - units[i]);
             if (mmap(static_cast<char *>(p) + at, unit, PROT_READ | PROT_WRITE,
                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) == MAP_FAILED) {
                 const int error = errno;
@@ -92,7 +98,8 @@ void * arena_reserve(size_t bytes, size_t unit, std::string * why) {
         }
     }
 #else
-    (void) unit;
+    (void) units;
+    (void) n;
 #endif
     return p;
 #endif

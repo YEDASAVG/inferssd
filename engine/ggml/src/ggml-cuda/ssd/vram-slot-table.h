@@ -67,6 +67,62 @@ public:
     void * ram_holds_arg = nullptr;
     bool ram_copy(const ssd_vram_request & key) const { return ram_holds && ram_holds(ram_holds_arg, key.layer, key.expert); }
     uint64_t lease_generation = 0, next_generation = 0;
+    // Slots by size (set_classes): a quantization's mix gives layers experts of different sizes, and a slot holds
+    // experts of one size, its class's. A layer's experts take slots of its class only, and each class has the slots
+    // of as many layers as it has, so that every layer has as many slots as the others. In a global pool slot i's
+    // class is classes[i], a sequence any prefix of which divides its slots between the classes as their layers do;
+    // in layer ranges, a layer's range is its class's. Without classes every layer and slot is class 0.
+    std::vector<uint8_t> layer_class, classes;
+    uint8_t class_of(int layer) const {
+        return layer >= 0 && size_t(layer) < layer_class.size() ? layer_class[size_t(layer)] : 0;
+    }
+    uint8_t slot_class(size_t slot) const { return slot < classes.size() ? classes[slot] : 0; }
+    bool fits(size_t slot, int layer) const { return slot_class(slot) == class_of(layer); }
+    // per_layer: a class for every layer id the pool has (pool_layers). The global pool's sequence covers every slot
+    // it may hold (its layers' experts); layer ranges cover the slots they have.
+    void set_classes(const std::vector<uint8_t> & per_layer) {
+        if (in_flight || lease_generation || native_pinned()) { throw std::runtime_error("VRAM slot classes set with live slots"); }
+        layer_class.assign(layers.size(), 0);
+        for (int id : pool_layers) {
+            if (size_t(id) >= per_layer.size()) { throw std::runtime_error("VRAM slot class of a pool layer missing"); }
+            layer_class[size_t(id)] = per_layer[size_t(id)];
+        }
+        if (std::any_of(slots.begin(), slots.end(), [](const entry & e) { return e.valid || e.uploading || e.locked; })) {
+            throw std::runtime_error("VRAM slot classes set over held slots");
+        }
+        if (!global_pool) {
+            classes.assign(slots.size(), 0);
+            for (int id : pool_layers) {
+                const auto & l = layers[size_t(id)];
+                std::fill(classes.begin() + std::ptrdiff_t(l.begin), classes.begin() + std::ptrdiff_t(l.begin + l.count), layer_class[size_t(id)]);
+            }
+            return;
+        }
+        classes = sequence(layer_class, pool_layers, pool_layers.size() * size_t(experts));
+    }
+    // The global pool's classes of its first n slots: slot i goes to the class furthest behind its share, its layers'
+    // part of the pool's, (i + 1) * its layers - its slots so far * the pool's layers. Any prefix is within a slot of
+    // each class's share, and n of every layer's experts is exactly its layers' experts.
+    static std::vector<uint8_t> sequence(const std::vector<uint8_t> & per_layer, const std::vector<int> & pool, size_t n) {
+        uint8_t n_classes = 1;
+        for (int id : pool) { n_classes = std::max<uint8_t>(n_classes, uint8_t(per_layer.at(size_t(id)) + 1)); }
+        std::vector<uint64_t> weight(n_classes, 0), count(n_classes, 0);
+        for (int id : pool) { ++weight[per_layer[size_t(id)]]; }
+        const uint64_t total = uint64_t(pool.size());
+        std::vector<uint8_t> out(n);
+        for (size_t i = 0; i < n; ++i) {
+            uint8_t best = 0;
+            int64_t behind = INT64_MIN;
+            for (uint8_t c = 0; c < n_classes; ++c) {
+                if (!weight[c]) { continue; }
+                const int64_t b = int64_t((uint64_t(i) + 1) * weight[c]) - int64_t(count[c] * total);
+                if (b > behind) { behind = b; best = c; }
+            }
+            out[i] = best;
+            ++count[best];
+        }
+        return out;
+    }
 
     explicit vram_slot_table(size_t capacity, const std::vector<int> & priority, bool decay, double minimum=0,
             bool global=false, double half=2, int first=1, int last=92, int experts_per_layer=896) :
@@ -129,19 +185,24 @@ public:
         std::vector<std::pair<size_t,size_t>> moves;
         if (keep >= slots.size()) return moves;
         const auto live = [](const entry & e) { return e.locked || e.uploading || e.native_refs; };
-        std::vector<std::pair<double,size_t>> from, to;
-        for (size_t i = keep; i < slots.size(); ++i) {
-            if (slots[i].valid && !live(slots[i])) from.push_back({score(slots[i]), i});
-        }
-        for (size_t i = 0; i < keep; ++i) {
-            if (!live(slots[i])) to.push_back({slots[i].valid ? score(slots[i]) : -1.0, i});
-        }
-        std::sort(from.begin(), from.end(), [&](const auto & a, const auto & b) {
-            return a.first > b.first || (a.first == b.first && slots[a.second].touched > slots[b.second].touched); });
-        std::sort(to.begin(), to.end(), [&](const auto & a, const auto & b) {
-            return a.first < b.first || (a.first == b.first && slots[a.second].touched < slots[b.second].touched); });
-        for (size_t k = 0; k < from.size() && k < to.size() && to[k].first < from[k].first; ++k) {
-            moves.push_back({from[k].second, to[k].second});
+        // an entry moves into a slot of its own class only: a slot holds experts of one size
+        uint8_t n_classes = 1;
+        for (size_t i = 0; i < slots.size(); ++i) n_classes = std::max<uint8_t>(n_classes, uint8_t(slot_class(i) + 1));
+        for (uint8_t c = 0; c < n_classes; ++c) {
+            std::vector<std::pair<double,size_t>> from, to;
+            for (size_t i = keep; i < slots.size(); ++i) {
+                if (slot_class(i) == c && slots[i].valid && !live(slots[i])) from.push_back({score(slots[i]), i});
+            }
+            for (size_t i = 0; i < keep; ++i) {
+                if (slot_class(i) == c && !live(slots[i])) to.push_back({slots[i].valid ? score(slots[i]) : -1.0, i});
+            }
+            std::sort(from.begin(), from.end(), [&](const auto & a, const auto & b) {
+                return a.first > b.first || (a.first == b.first && slots[a.second].touched > slots[b.second].touched); });
+            std::sort(to.begin(), to.end(), [&](const auto & a, const auto & b) {
+                return a.first < b.first || (a.first == b.first && slots[a.second].touched < slots[b.second].touched); });
+            for (size_t k = 0; k < from.size() && k < to.size() && to[k].first < from[k].first; ++k) {
+                moves.push_back({from[k].second, to[k].second});
+            }
         }
         return moves;
     }
@@ -156,6 +217,7 @@ public:
                 slots[to].locked || slots[to].uploading || slots[to].native_refs) {
             throw std::runtime_error("VRAM slot move of a live slot");
         }
+        if (slot_class(from) != slot_class(to)) { throw std::runtime_error("VRAM slot move into a slot of another size"); }
         change(slots[to], [&](entry & x) { evictions += x.valid; x = moved; });
         change(slots[from], [](entry & x) { x = {}; });
     }
@@ -284,7 +346,7 @@ public:
             if(find(requests[j],[](const entry & e){return e.locked || e.native_refs || e.uploading;})>=0)continue;
             int victim=-1;
             for(size_t i=l.begin;i<l.begin+l.count;++i) {
-                const auto & e=slots[i];if(e.locked || e.native_refs || e.uploading)continue;
+                const auto & e=slots[i];if(e.locked || e.native_refs || e.uploading || !fits(i,id))continue;
                 if(!e.valid || e.preloaded){victim=int(i);break;}
                 if(victim<0 || score(e)<score(slots[victim]) ||
                    (score(e)==score(slots[victim]) && e.touched<slots[victim].touched))victim=int(i);
@@ -353,8 +415,9 @@ public:
     size_t free_slots(int id) const {
         if(id<first_layer || size_t(id)>=layers.size())return 0;
         const auto & l=layers[id];
-        return size_t(std::count_if(slots.begin()+l.begin,slots.begin()+l.begin+l.count,[&](const entry & e){
-            return available(e,id);}));
+        size_t n=0;
+        for(size_t i=l.begin;i<l.begin+l.count;++i)n+=available(slots[i],id) && fits(i,id);
+        return n;
     }
     // Seeds the decode after their prompt never selected: prompt heat of a request that is over. Before the next
     // prompt's seeds each becomes what a preload is: it keeps its expert, held and found by a lookup, and the next
@@ -385,7 +448,7 @@ public:
         const auto & l=layers[request.layer];
         for(size_t i=l.begin;i<l.begin+l.count;++i) {
             auto & e=slots[i];
-            if(!available(e,layer))continue;
+            if(!available(e,layer) || !fits(i,request.layer))continue;
             change(e,[&](entry & x){evictions+=x.valid;x={};x.key=request;x.keyed=true;x.touched=++clock;x.uploading=true;x.seed=seed;x.preloaded=!seed;});
             return int(i);
         }

@@ -2,10 +2,17 @@
 // arena. Real file identities exercise version rejection and RAM lease vetoes.
 #include "ggml-ssd/host/expert-cache.h"
 #include "test-resources.h"
+#include <algorithm>
 #include <stdexcept>
 #include <vector>
 using sink_cache = ssd::host::expert_cache;
 using sink_request = ssd::host::expert_request;
+// A hand-made cache's slots: every layer's `stride` bytes, each role `role` bytes, the entries laid out as geometry does.
+static void lay_out(sink_cache & c, size_t stride, size_t role) {
+    c.stride = stride;
+    for (auto & l : c.layers) { l.stride = stride; std::fill(l.role_bytes, l.role_bytes + 3, role); }
+    c.layout_slots();
+}
 int main() {
     // As llama_backend_init does: on Windows ggml_time_us divides by the timer frequency this records.
     ggml_time_init();
@@ -17,7 +24,7 @@ int main() {
     ssd::host::expert_cache_options configuration;
     configuration.require_shared = false; configuration.cache_policy = "lru";
     sink_cache cache(configuration); sink_cache::layer layer; layer.id = 1; layer.count = 1;
-    cache.layers.push_back(layer); cache.entries.resize(1); cache.stride = 12288;
+    cache.layers.push_back(layer); cache.entries.resize(1); lay_out(cache, 12288, 4096);
     sink_request r; r.id = 5;
     auto & e = cache.entries[0]; e.id = 5; e.valid = e.resident = e.enabled = true;
     for (int role = 0; role < 3; ++role) {
@@ -30,8 +37,7 @@ int main() {
         // A read-ahead slot comes from an entry its pass is not likely to use (keep), the older one first otherwise;
         // a load-time preload takes only an empty slot, and none while decode runs.
         sink_cache c(configuration); sink_cache::layer l; l.id = 1; l.count = 2;
-        c.layers.push_back(l); c.entries.resize(2); c.stride = 12288; c.stats.budget_bytes = 1; c.prefill_read = true;
-        for (int role = 0; role < 3; ++role) { c.role_bytes[role] = 4096; }
+        c.layers.push_back(l); c.entries.resize(2); lay_out(c, 12288, 4096); c.stats.budget_bytes = 1; c.prefill_read = true;
         std::vector<char> arena(2 * c.stride); c.arena = arena.data();
         for (int i = 0; i < 2; ++i) {
             auto & x = c.entries[size_t(i)]; x.id = 5 + i; x.valid = x.resident = x.enabled = true; x.last_touch = uint64_t(i + 1);
@@ -82,10 +88,9 @@ int main() {
     }
     {
         // A slot lent to a later layer (prefetch_borrow) and never read into goes back to its own layer as it was.
-        sink_cache c(configuration); c.prefill_read = true; c.stats.budget_bytes = 1; c.stride = 12288;
-        for (int role = 0; role < 3; ++role) { c.role_bytes[role] = 4096; }
+        sink_cache c(configuration); c.prefill_read = true; c.stats.budget_bytes = 1;
         for (int id = 1; id <= 2; ++id) { sink_cache::layer l; l.id = id; l.begin = size_t(id - 1); l.count = 1; c.layers.push_back(l); }
-        c.entries.resize(2);
+        c.entries.resize(2); lay_out(c, 12288, 4096);
         std::vector<char> arena(2 * c.stride); c.arena = arena.data();
         auto & own = c.entries[0]; own.id = 4; own.layer_index = 0; own.valid = own.resident = own.enabled = true;
         c.entries[1].layer_index = 1; c.entries[1].resident = c.entries[1].enabled = true;
@@ -106,12 +111,11 @@ int main() {
         // layer, an empty slot first (layer 4's), then the coldest entry of the finished layer 1, then layer 4's, which
         // the pass has yet to reach, however old, the one slot whose entry the pass may still read. A lent slot is
         // lendable no more. Of layer 1's entries a call names one: what its read-ahead read for it aside, it used one.
-        sink_cache c(configuration); c.prefill_read = true; c.stats.budget_bytes = 1; c.stride = 12288;
-        for (int role = 0; role < 3; ++role) { c.role_bytes[role] = 4096; }
+        sink_cache c(configuration); c.prefill_read = true; c.stats.budget_bytes = 1;
         for (int id = 1; id <= 4; ++id) {
             sink_cache::layer l; l.id = id; l.begin = size_t(2 * (id - 1)); l.count = 2; c.layers.push_back(l);
         }
-        c.entries.resize(8);
+        c.entries.resize(8); lay_out(c, 12288, 4096);
         std::vector<char> arena(8 * c.stride); c.arena = arena.data();
         for (size_t i = 0; i < 8; ++i) {
             auto & x = c.entries[i];
@@ -140,11 +144,11 @@ int main() {
     {
         // A guard's shrink for room: a layer whose slots past its share are busy leaves the rest to the others' coldest
         // idle slots, and every busy slot stays.
-        sink_cache c(configuration); c.partial_reclaim = true; c.stride = 3 * c.page_size;
+        sink_cache c(configuration); c.partial_reclaim = true;
         for (int id = 1; id <= 2; ++id) {
             sink_cache::layer l; l.id = id; l.begin = size_t(4 * (id - 1)); l.count = 4; c.layers.push_back(l);
         }
-        c.entries.resize(8);
+        c.entries.resize(8); lay_out(c, 3 * c.page_size, c.page_size);
         for (size_t i = 0; i < 8; ++i) {
             auto & x = c.entries[i]; x.enabled = true; x.layer_index = i / 4; x.id = int32_t(i % 4); x.last_touch = i + 1;
         }
@@ -161,6 +165,44 @@ int main() {
         bool refused = false;
         try { c.shrink_to(4, false, "test", true); } catch (const std::runtime_error &) { refused = true; }
         require(refused);
+    }
+    {
+        // Layers whose experts differ in size (a quantization's mix) each get slots of their own size: a budget of two
+        // slots a layer holds two of each, laid out one layer after the other, each slot's roles where its layer puts
+        // them, and the bytes held count each slot's own size. A read-ahead borrows another layer's slot only when it
+        // holds the borrower's expert.
+        ssd::host::expert_cache_options uniform = configuration;
+        uniform.cache_allocation = "uniform";
+        sink_cache c(uniform); c.prefill_read = true;
+        const int32_t ids[] = { 1, 2 };
+        const uint64_t reads[] = { 4096, 4096, 4096, 8192, 8192, 8192 };
+        c.configure(2 * 12288 + 2 * 24576, ids, 2, 4, reads, 16, true);
+        require(c.geometry(1) && c.entries.size() == 4 && c.stride == 24576);
+        require(c.layers[0].stride == 12288 && c.layers[1].stride == 24576 && c.layers[1].begin == 2 && c.layers[1].count == 2);
+        require(c.offsets == std::vector<uint64_t>({ 0, 12288, 24576, 49152, 73728 }) && c.stats.capacity_bytes == 73728);
+        std::vector<char> arena(size_t(c.offsets.back())); c.arena = arena.data();
+        c.entries[2].layer_index = 1;
+        require(c.data(2, 2) == arena.data() + 24576 + 2 * 8192 && c.data(1, 1) == arena.data() + 12288 + 4096);
+        for (size_t i = 0; i < 4; ++i) {
+            auto & x = c.entries[i]; x.layer_index = i / 2; x.id = int32_t(i); x.valid = x.resident = x.enabled = true;
+        }
+        c.stats.valid_bytes = 73728;
+        sink_request n; n.id = 9;
+        for (int role = 0; role < 3; ++role) { n.role[role] = {fd,uint64_t(60 + role)*4096,4096}; }
+        require(c.lendable(1, 1).order.empty() == false && c.lendable(2, 2).order.empty());
+        require(c.prefetch_borrow(0, 2, 9, n.role) == -1);
+        sink_cache::prefetch_prior prior;
+        require(c.prefetch_borrow(3, 1, 9, n.role, &prior) == 3 && c.entries[3].layer_index == 0 &&
+                c.stats.valid_bytes == 73728 - 24576);
+        require(c.data(3, 1) == arena.data() + 49152 + 4096);
+        c.prefetch_restore(3, c.generation, prior);
+        require(c.entries[3].layer_index == 1 && c.stats.valid_bytes == 73728);
+        c.arena = nullptr;
+        // one slot of each more does not fit: the budget's slots are four
+        sink_cache d(uniform);
+        d.configure(2 * 12288 + 2 * 24576 + 24575, ids, 2, 4, reads, 16, true);
+        require(d.geometry(1) && d.entries.size() == 5 && d.layers[0].count == 3 && d.layers[1].count == 2 &&
+                d.stats.capacity_bytes == 3 * 12288 + 2 * 24576);
     }
     ssd::platform::close_fd(fd); test_resources::remove_file(path); std::printf("CACHE_LEASE_PASS assertions=%d payload_allocated=0\n",checks); return 0;
 } catch (const std::exception & e) { std::fprintf(stderr,"CACHE_LEASE_FAIL: %s\n",e.what()); return 1; } }

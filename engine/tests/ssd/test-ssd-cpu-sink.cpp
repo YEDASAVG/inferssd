@@ -2595,7 +2595,8 @@ static void cache_load_tests(fixture_inputs & inputs, int threads, int depth) {
             "the load step's geometry is not the decode's, or decode mapped again");
     {
         // Layers whose largest roles differ (unsloth's UD-IQ1_M: up and gate largest in some layers, down in others):
-        // the load step's slots hold each role's largest read, so decode in either layer keeps the arena it mapped.
+        // each layer's slots hold that layer's roles' reads, and the load step's slots are decode's, so decode in either
+        // layer keeps the arena it mapped. The budget a slot of each role's largest read would need holds all 12.
         fixture m; m.native_ranges = true;
         m.layer_types = { { 1, GGML_TYPE_Q6_K }, { 2, GGML_TYPE_Q3_K } };
         m.layer_down_types = { { 1, GGML_TYPE_Q2_K }, { 2, GGML_TYPE_Q8_0 } };
@@ -2605,12 +2606,15 @@ static void cache_load_tests(fixture_inputs & inputs, int threads, int depth) {
         require(read(1, 0) + read(1, 1) + read(1, 2) > read(2, 0) + read(2, 1) + read(2, 2) && read(2, 2) > read(1, 2),
                 "the mixed fixture's largest expert holds the largest down");
         const uint64_t mixed = cache_slot_bytes(inputs, read(1, 0) + read(1, 1) + read(2, 2));
+        const uint64_t slots = 6 * cache_slot_bytes(inputs, read(1, 0) + read(1, 1) + read(1, 2)) +
+                6 * cache_slot_bytes(inputs, read(2, 0) + read(2, 1) + read(2, 2));
+        require(slots < 12 * mixed, "the mixed fixture's layers have slots smaller than the largest roles'");
         auto c = make_sink(inputs, m, threads, depth);
         configure_cache(c.get(), 12 * mixed, { 1, 2 }, 6);
         char error[512] = {};
         require(ssd_cpu_sink_vram_reserve(c.get(), 6, error, sizeof(error)), error);
-        require(cache_snapshot(c.get()).committed_bytes == 12 * mixed,
-                "the load step did not size its slots from each role's largest read");
+        require(cache_snapshot(c.get()).committed_bytes == slots,
+                "the load step did not size each layer's slots from that layer's reads");
         begin_cache(c.get(), 12, 1);
         for (int layer : { 1, 2 }) {
             tensors meta(m, layer);
@@ -2621,7 +2625,7 @@ static void cache_load_tests(fixture_inputs & inputs, int threads, int depth) {
                     "load_mixed_roles: decode committed a slot the load step had");
         }
         const auto mixed_stats = cache_snapshot(c.get());
-        require(!mixed_stats.clears && mixed_stats.committed_bytes == 12 * mixed,
+        require(!mixed_stats.clears && mixed_stats.committed_bytes == slots,
                 "decode rebuilt the cache the load step sized");
     }
     {

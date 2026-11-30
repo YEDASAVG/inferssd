@@ -505,15 +505,20 @@ static void needed_allocations() {
     needed.cancel();
     require(!c->take(GiB, 0, requester::ram_cache, false, allocation_class::tracked),
         "needed: the RAM cache grew below the floor");
-    // A prompt pass's memory, reserved with its graph, is refused below the floor as the caches' growth is (a smaller
-    // pass follows), and admitted where both terms hold it.
-    require(!c->take(GiB, 0, requester::pass, false, allocation_class::tracked),
-        "needed: a prompt pass's memory was admitted below the floor");
-    m.available = 4*GiB;
+    // A prompt pass's memory, reserved with its graph, is the run's too: the machine's memory short of its floor does
+    // not refuse it. Within this process's own limit it keeps the reserve beside it, so it is refused where the
+    // limit holds it but not the reserve too, where an allocation the run needs still goes ahead (a smaller pass
+    // follows).
     auto pass = c->take(GiB, 0, requester::pass, false, allocation_class::tracked);
-    require(bool(pass), "needed: a prompt pass's memory was refused with both terms holding it");
+    require(bool(pass), "needed: a prompt pass's memory was refused for the machine's memory alone");
     pass.cancel();
-    m.available = 256*MiB;
+    m.current = 6*GiB + 768*MiB; // the limit holds 1 GiB more, not the reserve beside it
+    require(!c->take(GiB, 0, requester::pass, false, allocation_class::tracked),
+        "needed: a prompt pass's memory took this process's reserve");
+    auto within = c->take(GiB);
+    require(bool(within), "needed: an allocation the run needs was held to the reserve");
+    within.cancel();
+    m.current = 6*GiB;
     // Past the limit itself it is refused, and the error says which rule did.
     auto past = c->raw->take(2*GiB + 1);
     require(!past && past.code == ssd::status::resource && past.error == "host memory limit refused" &&
@@ -528,6 +533,34 @@ static void needed_allocations() {
     auto unbounded = c->take(4*GiB);
     require(bool(unbounded) && c->measure(4*GiB).limits == room_ok,
         "needed: an allocation the run needs was refused without a finite limit");
+}
+// A prompt pass's memory while another process takes memory: the RAM cache gives back what the machine lacks, and
+// the other process takes more meanwhile, so the machine is still short after it. The pass goes ahead all the same:
+// the memory available on the machine, which other processes change, only decides what the cache gives back first.
+// The RAM cache's own growth stays within both terms.
+static void pass_while_others_take_memory() {
+    machine m; m.limit = 100*GiB; m.current = 20*GiB;
+    auto owner = std::make_shared<test_owner>(m.reader());
+    auto c = owner->make_client();
+    auto conf = config(false); conf.reclaimable_file = false;
+    c->configure(conf);
+    int gave = 0;
+    actions reclaim;
+    reclaim.reclaim_cache = [&](uint64_t) {
+        ++gave;
+        m.current -= 64*MiB; m.available += 64*MiB; // the cache's slots
+        m.available -= 96*MiB;                       // another process, at the same time
+        return true;
+    };
+    c->set_reclaimer(reclaim);
+    const uint64_t workspace = 57*MiB, short_by = 16*MiB;
+    m.available = c->state().floor + workspace - short_by;
+    auto pass = c->take(workspace, 0, requester::pass, false, allocation_class::tracked);
+    require(bool(pass) && gave == 1, "others: a prompt pass's memory was refused over memory another process took");
+    pass.cancel();
+    m.available = c->state().floor + workspace - short_by;
+    require(!c->take(workspace, 0, requester::ram_cache, false, allocation_class::tracked),
+        "others: the RAM cache grew while the machine was short of its floor");
 }
 // The margin learns untracked growth within a decode token on unified memory and never shrinks. An interval begins
 // after a boundary resized the caches and ends at the next boundary before it resizes anything.
@@ -627,7 +660,7 @@ int main() {
         serial_equivalence(); holds_and_pending(); races_and_reclaim(); process_reserves_and_rollback();
         interval_isolation_and_close(); close_waits_for_reclaimer();
         result_errors_and_tracked_allocations(); unified_device_held(); reclaim_order(); needed_allocations();
-        margin_learning(); zero_takes_measure_nothing(); cache_load_at_full_boost();
-        std::cout << "host arbiter: serial equations, holds, atomic tickets, reclaim order, needed allocations, margin learning, interval, close, unified device gates, unmeasured takes of nothing and the cache's load step at the full boost passed\n";
+        pass_while_others_take_memory(); margin_learning(); zero_takes_measure_nothing(); cache_load_at_full_boost();
+        std::cout << "host arbiter: serial equations, holds, atomic tickets, reclaim order, needed allocations, a prompt pass while others take memory, margin learning, interval, close, unified device gates, unmeasured takes of nothing and the cache's load step at the full boost passed\n";
     } catch (const std::exception & error) { std::cerr << error.what() << '\n'; return 1; }
 }

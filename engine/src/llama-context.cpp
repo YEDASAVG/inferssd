@@ -2705,7 +2705,21 @@ int llama_context::decode(const llama_batch & batch_inp) {
         if (n_cells && !memory->reserve_cells(n_cells)) {
             cells_refused = true;
         }
-        sched_reserve();
+        // A prompt's own graph is reserved here when something asked for a reserve before its first ubatch (the
+        // request's sampler, the draft head's next-token embeddings): one that does not fit takes a smaller ubatch,
+        // as in process_ubatch (prefill_refit), and the batch is split again for it below.
+        try {
+            sched_reserve();
+        } catch (const std::exception & error) {
+            if (!cpu_prefill_actual_shape_active || !cpu_prefill_reserve_pending) {
+                throw;
+            }
+            LLAMA_LOG_WARN("%s: the prompt graph for ubatch=%u was refused: %s\n", __func__, cparams.n_ubatch,
+                error.what());
+            if (!prefill_refit()) {
+                throw;
+            }
+        }
         // a prefill whose graph is not reserved yet completes the tier's phase with that reserve (process_ubatch)
         return !tier_phase || cpu_prefill_reserve_pending || cpu_sink_runtime->phase_complete(decode_phase);
     };
@@ -4063,6 +4077,10 @@ uint32_t llama_context::state_seq_at_align() {
     return memory ? memory->state_write_at_align() : 0;
 }
 
+bool llama_context::state_seq_keep_at(llama_seq_id seq_id, int32_t n_tokens) {
+    return memory && n_tokens > 0 && memory->state_keep_at(seq_id, n_tokens);
+}
+
 bool llama_context::state_seq_can_save_at(llama_seq_id seq_id, int32_t n_tokens) {
     return n_tokens < 0 || (memory && memory->state_can_write_at(seq_id, n_tokens));
 }
@@ -5189,6 +5207,10 @@ uint32_t llama_state_seq_at_align(llama_context * ctx) {
 
 bool llama_state_seq_can_save_at(llama_context * ctx, llama_seq_id seq_id, int32_t n_tokens) {
     return ctx->state_seq_can_save_at(seq_id, n_tokens);
+}
+
+bool llama_state_seq_keep_at(llama_context * ctx, llama_seq_id seq_id, int32_t n_tokens) {
+    return ctx->state_seq_keep_at(seq_id, n_tokens);
 }
 
 llama_pos llama_state_seq_pos_min_at(llama_context * ctx, llama_seq_id seq_id, int32_t n_tokens) {

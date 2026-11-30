@@ -588,10 +588,12 @@ struct ssd_cpu_sink {
         const int index = index_of(id);
         return index >= 0 && index + 1 < layout.n_layers ? layout.layers[index + 1].id : -1;
     }
-    // Each role's largest read: a RAM cache slot's roles and a ring slot's buffers.
+    // Each role's largest read: a ring slot's buffers.
     size_t reads[SSD_EXPERT_ROLES] = {};
+    // Each routed layer's (in layout order) largest read of each role: the roles of that layer's RAM cache slots.
+    std::vector<uint64_t> layer_reads;
     // The host memory the RAM cache may still commit (sink_cache::pending_bytes), which the GPU tier leaves it.
-    uint64_t host_demand() const { return cache.pending_bytes(reads[0] + reads[1] + reads[2]); }
+    uint64_t host_demand() const { return cache.pending_bytes(); }
     sink_run_mutex run_mutex;
     sink_ring ring;
     std::vector<sink_slot> slots;
@@ -1017,6 +1019,18 @@ struct ssd_cpu_sink {
         }
         latent = layout.latent; hidden = layout.hidden;
         for (int r = 0; r < SSD_EXPERT_ROLES; ++r) { reads[r] = size_t(layout.read_bytes[r]); }
+        // a layer's reads: its experts' roles, each read in whole units from where it lies in its file
+        layer_reads.assign(size_t(layout.n_layers) * SSD_EXPERT_ROLES, 0);
+        for (int i = 0; i < layout.n_layers; ++i) {
+            const auto & format = layout.formats[layout.layers[i].format];
+            const auto * x = layout.layers[i].extents;
+            for (size_t e = 0; e < size_t(layout.experts); ++e) {
+                for (int r = 0; r < SSD_EXPERT_ROLES; ++r) {
+                    auto & read = layer_reads[size_t(i) * SSD_EXPERT_ROLES + size_t(r)];
+                    read = std::max(read, ssd_expert_read_of(x[e * SSD_EXPERT_ROLES + size_t(r)].offset, format.role[r].bytes).bytes);
+                }
+            }
+        }
         {
             // the layout's sources, each checked once: direct reads, whole units (ssd_expert_read_of)
             std::vector<int> fds;
@@ -2342,7 +2356,7 @@ struct ssd_cpu_sink {
         host_lock.decided = true;
         ssd_vram_host_costs c = {};
         vram.host_api->costs2(vram.context, &c);
-        const bool enabled = host_gpu_enabled && !c.in_place && cache.stride % cache.page_size == 0 &&
+        const bool enabled = host_gpu_enabled && !c.in_place && cache.page_slots() &&
             uintptr_t(cache.arena) % cache.page_size == 0;
         std::fprintf(stderr, "[ssd_host_register] reason=decided enabled=%d in_place=%d host_gpu=%d stride=%zu\n",
             int(enabled), int(c.in_place), int(host_gpu_enabled), cache.stride);
@@ -2367,18 +2381,18 @@ struct ssd_cpu_sink {
                 if (slot.request != index || !(slot.ready_roles & (1u << role))) { left += double(request.role[role].nbytes); }
             }
         }
-        host_lock.offer(left / learning.read_bytes_per_us, double(cache.stride) / 13600.0, cache.arena, cache.stride,
+        host_lock.offer(left / learning.read_bytes_per_us, double(cache.stride) / 13600.0, cache.arena, cache.offsets.data(),
             cache.entries.size(), [&](size_t i) { return cache.entries[i].resident; });
     }
     // sink_cache::before_discard: unlock entries [first, first + count) before their pages go, and unregister the
     // ones registered for in-place reads (else the device would keep the old pages and read stale bytes).
     void host_unlock(size_t first, size_t count) {
-        host_lock.unlock(first, count, cache.arena, cache.stride);
+        host_lock.unlock(first, count, cache.arena, cache.offsets.data());
         auto & imported = slot_imports.imported;
         for (size_t s = first; s < imported.size() && s - first < count; ++s) {
             if (!imported[s]) { continue; }
             imported[s] = 0;
-            if (vram.unregister_host(cache.arena + s * cache.stride)) { ++slot_imports.released; }
+            if (vram.unregister_host(cache.arena + cache.offsets[s])) { ++slot_imports.released; }
             else { ++slot_imports.failures; }
         }
     }
@@ -2390,7 +2404,7 @@ struct ssd_cpu_sink {
         ssd_vram_host_costs c = {};
         vram.host_api->costs2(vram.context, &c);
         slot_imports.enabled = host_gpu_enabled && c.in_place && c.in_place_only &&
-            cache.stride % cache.page_size == 0 && uintptr_t(cache.arena) % cache.page_size == 0;
+            cache.page_slots() && uintptr_t(cache.arena) % cache.page_size == 0;
         std::fprintf(stderr, "[ssd_host_import] reason=decided enabled=%d in_place=%d in_place_only=%d stride=%zu\n",
             int(slot_imports.enabled), int(c.in_place), int(c.in_place_only), cache.stride);
     }
@@ -2411,7 +2425,7 @@ struct ssd_cpu_sink {
             }
             const int entry = requests[size_t(t.request_index)].cache_hit;
             if (entry < 0 || size_t(entry) >= imported.size() || imported[size_t(entry)]) { continue; }
-            if (vram.register_host(cache.arena + size_t(entry) * cache.stride, cache.stride)) {
+            if (vram.register_host(cache.arena + cache.offsets[size_t(entry)], size_t(cache.slot_bytes(size_t(entry))))) {
                 imported[size_t(entry)] = 1;
                 slot_imports.pass.push_back(size_t(entry));
                 ++slot_imports.registered;
@@ -2430,7 +2444,7 @@ struct ssd_cpu_sink {
         for (size_t entry : slot_imports.pass) {
             if (entry >= imported.size() || !imported[entry]) { continue; }  // discarded since (host_unlock)
             imported[entry] = 0;
-            if (vram.unregister_host(cache.arena + entry * cache.stride)) { ++slot_imports.released; }
+            if (vram.unregister_host(cache.arena + cache.offsets[entry])) { ++slot_imports.released; }
             else { ++slot_imports.failures; }
         }
         slot_imports.pass.clear();
@@ -2452,7 +2466,7 @@ struct ssd_cpu_sink {
         if (cache.arena) { host_unlock(0, std::max(host_lock.snapshot().size(), slot_imports.imported.size())); }
         if (host_lock.decided) {
             std::lock_guard<std::mutex> lock(host_lock.mutex);
-            host_lock.report(stderr, "destroy", cache.stride);
+            host_lock.report(stderr, "destroy");
         }
         if (slot_imports.decided) {
             std::fprintf(stderr,
@@ -4654,8 +4668,15 @@ extern "C" bool ssd_cpu_sink_cache_configure(struct ssd_cpu_sink * sink, uint64_
             }
         }
         sink->vram.begin(0, 0, false, sink->cache);
-        const uint64_t reads[3] = { sink->reads[0], sink->reads[1], sink->reads[2] };
-        sink->cache.configure(budget, priority, n, quota, reads, sink->layout.experts);
+        // each configured layer's reads, in the order the cache takes its layers (the cache refuses layers without
+        // their order)
+        std::vector<uint64_t> reads(size_t(std::max(n, 0)) * SSD_EXPERT_ROLES + 1);
+        for (int i = 0; priority && i < n; ++i) {
+            const int index = sink->index_of(priority[i]);
+            std::copy_n(sink->layer_reads.begin() + std::ptrdiff_t(size_t(index) * SSD_EXPERT_ROLES), SSD_EXPERT_ROLES,
+                    reads.begin() + std::ptrdiff_t(size_t(i) * SSD_EXPERT_ROLES));
+        }
+        sink->cache.configure(budget, priority, n, quota, reads.data(), sink->layout.experts, true);
         return true;
     }
     catch (const std::exception & e) { sink_error(error, error_size, e.what()); return false; }

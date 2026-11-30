@@ -101,7 +101,9 @@ static void test_arena() {
     const size_t page = page_size(), slot = size_t(32) << 20, slots = 4, bytes = slot * slots;
     const size_t margin = slot / 8; // other allocations of this process during a step
     std::string why;
-    auto * arena = static_cast<unsigned char *>(arena_reserve(bytes, slot, &why));
+    std::vector<uint64_t> units(slots + 1);
+    for (size_t i = 0; i <= slots; ++i) { units[i] = uint64_t(i) * slot; }
+    auto * arena = static_cast<unsigned char *>(arena_reserve(bytes, units.data(), slots, &why));
     require(arena != nullptr, "arena_reserve: " + why);
     require(reinterpret_cast<uintptr_t>(arena) % page == 0, "the arena is page aligned");
     require(arena_no_hugepage(arena, bytes), "arena_no_hugepage");

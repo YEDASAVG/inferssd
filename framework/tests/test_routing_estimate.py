@@ -9,7 +9,7 @@ import pytest
 from inferssd.app import catalog
 from inferssd.machine.store import load
 from inferssd.strategy.estimate import decode_estimate
-from inferssd.strategy.inputs import RuntimeFacts
+from inferssd.strategy.inputs import Experts, Role, RuntimeFacts
 from inferssd.strategy.routing import cache_slot_bytes, hit_at_slots, rank_hit_curve
 
 
@@ -54,6 +54,33 @@ def test_estimate_is_invariant_to_checkpoint_identity():
             for k in ("dense_ms", "cpu_experts_ms", "gpu_experts_ms", "storage_ms")
         )
     )
+
+
+def _experts(down_formats):
+    q4 = (("Q4_K", 4, 36864),)
+    return Experts(
+        layers=4,
+        count=256,
+        used=8,
+        gate=Role("gate", q4, 256, 256),
+        up=Role("up", q4, 256, 256),
+        down=Role("down", down_formats, 256, 256),
+        expert_bytes=2 * 36864 + max(size for _, _, size in down_formats),
+        expert_read_bytes=2 * 40960 + 49152,
+        format_bytes=(("Q4_K", 4 * 256 * 3 * 36864),),
+    )
+
+
+def test_cache_slots_are_each_layer_size():
+    # Three layers with a Q4_K down and one with Q5_K: each cache gives each layer's slots
+    # that layer's size and each layer as many, so a slot is the mean over the layers, not
+    # the largest expert.
+    host, gpu = cache_slot_bytes(_experts((("Q4_K", 3, 36864), ("Q5_K", 1, 45056))))
+    assert gpu == (4 * 2 * 36864 + 3 * 36864 + 45056) // 4 < 2 * 36864 + 45056
+    assert host == (4 * 2 * 40960 + 3 * 40960 + 49152) // 4
+    # One type in every layer: the slot is the expert, each role rounded up to whole pages.
+    host, gpu = cache_slot_bytes(_experts((("Q4_K", 4, 36864 - 100),)))
+    assert gpu == 3 * 36864 and host == 3 * 40960
 
 
 def test_full_host_residency_requires_no_drive_benchmark():
