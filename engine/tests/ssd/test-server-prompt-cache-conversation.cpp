@@ -556,6 +556,31 @@ static void test_chat_request_reports_branch_points() {
     require(extended.at("prompt").get<std::string>().rfind(boundary + "tool>mcp__aaa::lookup</tool><tool>mcp__zzz__search</tool>", 0) == 0,
             "standalone and exec-declared MCP tools follow the complete public tool block");
 
+    // A new companion can opt into deterministic names within each group. Dropping an optional
+    // built-in or adding unrelated MCP servers leaves the exact rendered mandatory prefix unchanged.
+    json canonical = body;
+    canonical[SERVER_AGENT_PREFIX_APP] = "codex";
+    canonical[SERVER_CANONICAL_TOOL_ORDER] = true;
+    canonical["tools"] = json::array({tool("write"), tool("view_image"), tool("read")});
+    const auto canonical_stock = parse(canonical);
+    std::reverse(canonical["tools"].begin(), canonical["tools"].end());
+    require(parse(canonical).at("prompt") == canonical_stock.at("prompt"),
+            "reordering alone preserves the whole canonical tool render");
+    const auto required = system + "<tool>read</tool><tool>write</tool><";
+    const auto check_boundary = [&](const json & candidate) {
+        const auto found = points(candidate);
+        require(std::find(found.begin(), found.end(), required) != found.end(),
+                "preserve the exact checkpoint before the first optional tool");
+    };
+    check_boundary(canonical_stock);
+    canonical["tools"].erase(canonical["tools"].begin() + 1);
+    check_boundary(parse(canonical));
+    for (int i = 0; i < 16; ++i) {
+        const auto name = "mcp__user" + std::to_string(i) + "__query";
+        canonical["tools"].push_back(tool(name.c_str()));
+        check_boundary(parse(canonical));
+    }
+
     desktop.erase(SERVER_DESKTOP_PROFILE);
     require(parse(desktop).at("prompt").get<std::string>().rfind(system + "<tool>read</tool><tool>mcp__aaa::lookup</tool>", 0) == 0,
             "generic Code Mode retains the stock order without a matched Desktop profile");
