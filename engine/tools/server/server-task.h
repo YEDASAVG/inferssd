@@ -186,6 +186,13 @@ struct task_result_state {
         const common_chat_output_source * source = nullptr);
 };
 
+// The ordinary layout remains available until the inference queue has assigned a slot
+// and verified that the selected checkpoint can actually be loaded into its memory.
+struct server_native_prompt {
+    server_tokens tokens;
+    json body;
+};
+
 struct server_task {
     int id = -1; // to be filled by server_queue
 
@@ -208,6 +215,7 @@ struct server_task {
     // used by SERVER_TASK_TYPE_INFERENCE
     task_params   params;
     server_tokens tokens;
+    std::optional<server_native_prompt> native_prompt;
 
     // where the server keeps states of the prompt that later conversations start from (server_prompt_points): the
     // end of the leading system messages with the tools, which other conversations with the same setup share; when
