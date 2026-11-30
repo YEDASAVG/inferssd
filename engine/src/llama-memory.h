@@ -15,6 +15,11 @@ class llama_batch_allocr;
 class llama_io_write_i;
 class llama_io_read_i;
 
+// The saved state is valid, but the live cache cannot currently admit it.
+struct llama_state_capacity_error : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
 struct llama_memory_params {
     // kv cache
     ggml_type type_k;

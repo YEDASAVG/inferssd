@@ -49,6 +49,8 @@ LLAMA_API bool llama_ssd_prefill_phase(struct llama_context * ctx, bool active,
 // KV storage refused while importing saved states since the context was created. A cache can compare before and
 // after a failed read to distinguish a temporary resource limit from unusable file contents.
 LLAMA_API uint64_t llama_ssd_state_resource_refusals(const struct llama_context * ctx);
+// A single KV reader admits replacement rows before changing its destination.
+LLAMA_API bool llama_ssd_state_admits_before_replace(const struct llama_context * ctx);
 
 // Once the load's passes are done and before any request: the expert caches filled from the drive (the GPU tier's
 // empty slots and the RAM cache's), each routed layer's experts taken in their order, since no request has named one.

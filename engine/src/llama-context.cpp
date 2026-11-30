@@ -13,6 +13,7 @@
 #include "ggml-ssd/platform/file.h"
 #include "llama-io.h"
 #include "llama-memory.h"
+#include "llama-kv-cache.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-ext.h"
@@ -4334,7 +4335,12 @@ size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq
     GGML_UNUSED(seq_id);
 
     if (memory) {
-        memory->state_read(io, seq_id, flags);
+        try {
+            memory->state_read(io, seq_id, flags);
+        } catch (const llama_state_capacity_error &) {
+            ++n_state_resource_refusals;
+            throw;
+        }
     }
 
     return io.n_bytes();
@@ -4794,6 +4800,10 @@ double llama_ssd_sink_time_us(const llama_context * ctx) {
 
 uint64_t llama_ssd_state_resource_refusals(const llama_context * ctx) {
     return ctx->state_resource_refusals();
+}
+
+bool llama_ssd_state_admits_before_replace(const llama_context * ctx) {
+    return dynamic_cast<llama_kv_cache *>(ctx->get_memory()) != nullptr;
 }
 
 uint32_t llama_n_rs_seq(const llama_context * ctx) {

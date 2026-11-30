@@ -1122,6 +1122,7 @@ bool server_prompt_cache::load(
         }
         if (result == take_result::resource_refused) {
             refused.push_back(&*it_best);
+            continue;
         }
         llama_memory_seq_rm(llama_get_memory(ctx), id_slot, -1, -1);
         prompt.tokens.clear();
@@ -1159,9 +1160,38 @@ server_prompt_cache::take_result server_prompt_cache::take(
     SRV_WRN(" - found a better prompt%s%s: reuses %" PRId64 " tokens\n", checkpoint_best ? " checkpoint" : "",
             it_best->read_only ? " (prefix cache)" : "", n_tokens_best);
 
+    // A composite import, or a full import followed by a partial checkpoint, can have
+    // committed one component before a later component runs out of room. Protect
+    // occupied slots before issuing those reads. Cold imports and single KV reads
+    // need no rollback buffer. In a unified cache keep shared row ownership intact.
+    server_ssd_reservation rollback_budget;
+    server_state_bytes rollback;
+    const llama_seq_id backup_id = llama_n_seq_max(ctx) == 1 ? id_slot : -1;
+    if (prompt.n_tokens() && (checkpoint_best || !llama_ssd_state_admits_before_replace(ctx))) {
+        const size_t bytes = llama_state_seq_get_size_ext(ctx, backup_id, 0);
+        if (!bytes || !(rollback_budget = server_state_reserve(ctx, bytes))) {
+            return take_result::resource_refused;
+        }
+        try {
+            rollback.resize(bytes);
+        } catch (const std::bad_alloc &) {
+            return take_result::resource_refused;
+        }
+        if (llama_state_seq_get_data_ext(ctx, rollback.data(), bytes, backup_id, 0) != bytes) {
+            return take_result::resource_refused;
+        }
+    }
+
     const auto refusals = llama_ssd_state_resource_refusals(ctx);
     if (!server_prompt_restore(entry, checkpoint_best, file.get(), ctx, id_slot)) {
         if (llama_ssd_state_resource_refusals(ctx) != refusals) {
+            if (!rollback.empty()) {
+                if (llama_state_seq_set_data_ext(ctx, rollback.data(), rollback.size(), backup_id, 0) != rollback.size()) {
+                    throw std::runtime_error("failed to roll back a refused cache import");
+                }
+            } else if (!prompt.n_tokens()) {
+                llama_memory_seq_rm(llama_get_memory(ctx), id_slot, -1, -1);
+            }
             SRV_WRN("%s", "state memory refused; keeping the cached prompt for a later request\n");
             return take_result::resource_refused;
         }
