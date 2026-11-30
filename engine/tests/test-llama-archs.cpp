@@ -1238,7 +1238,7 @@ static int test_keep_at(const size_t seed, const ggml_log_level log_level) {
             bool grant = false;
             int calls = 0;
             size_t charged = 0;
-            mem->set_commit([&](size_t host, size_t device, const std::function<bool()> & allocate) {
+            mem->set_commit([&](size_t host, size_t device, bool, const std::function<bool()> & allocate) {
                 ++calls;
                 charged = host + device;
                 return grant && allocate();
