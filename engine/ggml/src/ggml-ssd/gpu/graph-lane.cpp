@@ -9,6 +9,7 @@
 #include "host/arbiter.h"
 #include "io/ring-types.h"
 #include "platform/memory.h"
+#include "telemetry/telemetry.h"
 
 #include <algorithm>
 #include <chrono>
@@ -61,6 +62,7 @@ struct lane_expert {
     void * stage_context;
     std::vector<int32_t> rows;  // its tokens, ascending; a token's duplicate routes are merged
     std::vector<float> weights;
+    std::vector<std::pair<size_t, float>> extra_weights; // some activations round each weighted route separately
 };
 
 // The chain's line from whole graphs: a graph of c experts and r rows takes c * fixed + r * route. Least squares over
@@ -83,6 +85,15 @@ struct lane {
     ggml_backend_dev_t device = nullptr;
     ggml_backend_t backend = nullptr;
     ssd::host::context_client * host = nullptr;
+    telemetry::writer * events = nullptr;
+    graph_times_fn graph_times = nullptr;
+    transformed_weight_alignment_fn transformed_weight_alignment = nullptr;
+    int32_t prepared_layer = -1;
+    struct measurements {
+        size_t graphs = 0, timed = 0, schedule_timed = 0, queue_timed = 0, cold = 0;
+        double submit = 0, wait = 0, active = 0, schedule = 0, queue = 0;
+        uint64_t reordered_weight_bytes = 0;
+    } measured;
     size_t tensor_alignment = 1;
     std::mutex imports_mutex;
     std::vector<imported_range> imports;
@@ -96,12 +107,20 @@ struct lane {
     bool format_known = false, usable = false;
     // Every format of the declared layout, with the device's answer, and each layer's (layer_format, by layer ID). A
     // pass's working memory holds copies of the largest expert of those it runs, whichever layer comes next.
-    struct known_format { ggml_type up, gate, down; bool usable; std::set<std::pair<int, size_t>> warmed = {}; };
+    struct known_format {
+        ggml_type up, gate, down;
+        bool usable, oai_bf16 = false;
+        uint32_t output_inner_roles = 0;
+        std::set<std::pair<int, size_t>> warmed = {};
+    };
     std::vector<known_format> formats;
     std::vector<int> layer_format;
+    int selected_format = -1;
+    bool has_oai_bf16 = false;
     size_t largest_expert = 0;
     bool pass_ready = false;  // this pass's working memory is there (reserve_pass): else every expert stays on the CPU
     int pass_tokens = 0;      // the tokens it was reserved for
+    int pass_graph_rows = 0;  // not all tokens share a single graph
     // One pass, from launch to finish.
     std::thread worker;
     std::vector<lane_expert> experts;
@@ -118,6 +137,7 @@ struct lane {
     batch_fit fit;
     double last_fixed_us = 0, last_route_us = 0;
     uint64_t total_experts = 0, total_routes = 0, copied_bytes = 0;
+    uint64_t copied_bytes_at_launch = 0;
 
     ~lane() {
         drain();
@@ -134,43 +154,74 @@ struct lane {
         work_bytes = 0; work_base = nullptr;
         pass_ready = false;
     }
+    void release_pass() {
+        release_work();
+        std::vector<float>().swap(accumulator);
+        std::vector<uint8_t>().swap(touched);
+    }
     size_t expert_bytes(ggml_type up, ggml_type gate, ggml_type down) const {
         return (ggml_row_size(up, latent) + ggml_row_size(gate, latent)) * hidden + ggml_row_size(down, hidden) * latent;
     }
-    size_t row_bytes() const { return (size_t(2) * latent + size_t(4) * hidden) * sizeof(float); }
+    size_t row_bytes() const {
+        // OAI-BF16 adds two explicit casts after the fused activation. The BF16 result takes half a float row.
+        return (size_t(2) * latent + size_t(has_oai_bf16 ? 5 : 4) * hidden) * sizeof(float);
+    }
     size_t work_needed(int rows) const {
         const size_t padding = batch_experts * tensors_per_expert * std::max<size_t>(tensor_alignment, 64);
         const size_t bytes = size_t(rows) * row_bytes() + batch_experts * largest_expert + padding;
         return (bytes + work_alignment - 1) & ~(work_alignment - 1);
     }
-    void reserve_work(int rows) {
-        const size_t needed = work_needed(rows);
-        if (work_bytes >= needed) { return; }
-        release_work();
-        // Room from the host budget, as the sink makes for its ring.
-        auto ticket = host ? host->take(needed, 0, ssd::host::requester::outside, false, ssd::host::allocation_class::tracked) :
-            ssd::result<ssd::host::allocation_ticket>{};
-        if (host && !ticket) { throw std::runtime_error(ticket.error); }
-        work = ssd::platform::aligned_alloc_bytes(work_alignment, needed);
-        if (!work) { throw std::runtime_error("the GPU lane cannot allocate its working memory"); }
-        if (host) { ticket.value.commit(); }
-        work_buffer = ggml_backend_dev_buffer_from_host_ptr(device, work, needed, needed);
-        if (!work_buffer) { throw std::runtime_error("the GPU cannot read the lane's working memory in place"); }
-        work_bytes = needed;
-        work_base = static_cast<char *>(ggml_backend_buffer_get_base(work_buffer));
-    }
     // Before a pass's reads, the one point where the host budget can make room: no layer holds a lease. Sized for every
     // format the device runs (the layer about to be prepared may be any of them). The lane is optional, so a refusal
     // leaves this pass to the CPU and fails nothing.
-    void reserve_pass(int tokens) {
+    void reserve_pass(int tokens, int max_graph_rows) {
         drain();
         pass_ready = false;
-        if (!format_known || !largest_expert) { return; }
+        if (!format_known || !largest_expert || tokens <= 0 || max_graph_rows <= 0 || max_graph_rows > tokens) { return; }
+        ssd::host::allocation_ticket ticket;
         try {
-            reserve_work(tokens);
+            const size_t needed = work_needed(max_graph_rows);
+            const bool replace_work = work_bytes < needed;
+            if (replace_work) { release_work(); }
+            const size_t values = size_t(tokens) * size_t(latent);
+            // Price the whole new allocations, including the old vectors that can coexist during reserve(). The
+            // work is released above, and one ticket holds both its replacement and the output growth until all
+            // of their pages are materialized and the backend has imported the work buffer.
+            const uint64_t growth = (replace_work ? uint64_t(needed) : 0) +
+                (values > accumulator.capacity() ? uint64_t(values) * sizeof(float) : 0) +
+                (size_t(tokens) > touched.capacity() ? uint64_t(tokens) : 0);
+            if (host && growth) {
+                auto grant = host->take(growth, 0, ssd::host::requester::outside, false,
+                    ssd::host::allocation_class::tracked);
+                if (!grant) { throw std::runtime_error(grant.error); }
+                ticket = std::move(grant.value);
+            }
+            if (replace_work) {
+                work = ssd::platform::aligned_alloc_bytes(work_alignment, needed);
+                if (!work) { throw std::runtime_error("the GPU lane cannot allocate its working memory"); }
+                // arena_populate also succeeds by touching pages individually (its false return is not an error).
+                (void) ssd::platform::arena_populate(work, needed);
+                work_buffer = ggml_backend_dev_buffer_from_host_ptr(device, work, needed, needed);
+                if (!work_buffer) { throw std::runtime_error("the GPU cannot read the lane's working memory in place"); }
+                work_base = static_cast<char *>(ggml_backend_buffer_get_base(work_buffer));
+                if (!work_base) { throw std::runtime_error("the GPU lane's work buffer has no base"); }
+                work_bytes = needed;
+            }
+            // reserve alone does not first-touch new pages. Value-initialize all of the new capacity now, not after
+            // the read ring starts, and keep the ticket pending until the import and both allocations succeed.
+            accumulator.reserve(values);
+            accumulator.resize(values);
+            touched.reserve(size_t(tokens));
+            touched.resize(size_t(tokens));
+            ticket.commit();
             pass_ready = true;
             pass_tokens = tokens;
+            pass_graph_rows = max_graph_rows;
         } catch (const std::exception & e) {
+            // Free any partially materialized work while its ticket is still held, including an imported handle,
+            // then cancel the admission. The sink sees transient_available()==false before starting its reads.
+            release_pass();
+            ticket.cancel();
             std::fprintf(stderr, "[graph_lane] this pass stays on the CPU: %s\n", e.what());
         }
     }
@@ -182,8 +233,9 @@ struct lane {
         if (format_known) { throw std::runtime_error("the GPU lane's expert layout is declared twice"); }
         latent = layout.latent; hidden = layout.hidden;
         for (int k = 0; k < layout.n_formats; ++k) {
-            const auto & f = layout.formats[k].role;
-            learn(ggml_type(f[SSD_EXPERT_UP].type), ggml_type(f[SSD_EXPERT_GATE].type), ggml_type(f[SSD_EXPERT_DOWN].type));
+            const auto & f = layout.formats[k];
+            learn(ggml_type(f.role[SSD_EXPERT_UP].type), ggml_type(f.role[SSD_EXPERT_GATE].type),
+                ggml_type(f.role[SSD_EXPERT_DOWN].type), f.output_inner_roles);
         }
         for (int i = 0; i < layout.n_layers; ++i) {
             const int32_t id = layout.layers[i].id;
@@ -197,13 +249,16 @@ struct lane {
     void select(int32_t layer) {
         const int k = layer >= 0 && size_t(layer) < layer_format.size() ? layer_format[size_t(layer)] : -1;
         if (k < 0) { throw std::runtime_error("the GPU lane has no expert format for layer " + std::to_string(layer)); }
+        prepared_layer = layer;
+        selected_format = k;
         const known_format & now = formats[size_t(k)];
         up_type = now.up; gate_type = now.gate; down_type = now.down; usable = now.usable;
     }
     // Whether the device can run a format at all, from its own answer about the chain's operations: the layout's
     // formats in their order.
-    void learn(ggml_type up_type_, ggml_type gate_type_, ggml_type down_type_) {
+    void learn(ggml_type up_type_, ggml_type gate_type_, ggml_type down_type_, uint32_t output_inner_roles) {
         known_format known = { up_type_, gate_type_, down_type_, false };
+        known.output_inner_roles = output_inner_roles;
         const auto whole = [&](ggml_type type, int columns) {
             return int(type) >= 0 && int(type) < int(GGML_TYPE_COUNT) && ggml_blck_size(type) > 0 && columns % ggml_blck_size(type) == 0;
         };
@@ -212,9 +267,14 @@ struct lane {
             ggml_init(params) : nullptr;
         if (ctx) {
             ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, latent, 2);
-            ggml_tensor * up = ggml_new_tensor_2d(ctx, up_type_, latent, hidden);
-            ggml_tensor * gate = ggml_new_tensor_2d(ctx, gate_type_, latent, hidden);
-            ggml_tensor * down = ggml_new_tensor_2d(ctx, down_type_, hidden, latent);
+            const auto weight = [&](ggml_type type, int columns, int rows, int role) {
+                if (!store::output_inner(output_inner_roles, role)) { return ggml_new_tensor_2d(ctx, type, columns, rows); }
+                ggml_tensor * raw = ggml_new_tensor_2d(ctx, type, rows, columns);
+                return ggml_cont(ctx, ggml_transpose(ctx, raw));
+            };
+            ggml_tensor * up = weight(up_type_, latent, hidden, SSD_EXPERT_UP);
+            ggml_tensor * gate = weight(gate_type_, latent, hidden, SSD_EXPERT_GATE);
+            ggml_tensor * down = weight(down_type_, hidden, latent, SSD_EXPERT_DOWN);
             ggml_tensor * u = ggml_mul_mat(ctx, up, x);
             ggml_tensor * g = ggml_mul_mat(ctx, gate, x);
             ggml_tensor * d = ggml_mul_mat(ctx, down, u);
@@ -223,10 +283,30 @@ struct lane {
                 ggml_scale(ctx, u, 2.0f), ggml_tanh(ctx, u), ggml_sigmoid(ctx, u) };
             known.usable = true;
             for (ggml_tensor * op : plain) { known.usable = known.usable && ggml_backend_dev_supports_op(device, op); }
+            for (ggml_tensor * op : { up, gate, down }) {
+                if (op->op == GGML_OP_CONT) { known.usable &= ggml_backend_dev_supports_op(device, op); }
+            }
+            if (known.usable && known.up == GGML_TYPE_BF16 && known.gate == GGML_TYPE_BF16 && known.down == GGML_TYPE_BF16) {
+                ggml_tensor * fused = ggml_swiglu_oai(ctx, g, u, 1.702f, 7.0f);
+                ggml_tensor * rounded = ggml_cast(ctx, fused, GGML_TYPE_BF16);
+                ggml_tensor * restored = ggml_cast(ctx, rounded, GGML_TYPE_F32);
+                known.oai_bf16 = ggml_backend_dev_supports_op(device, fused) &&
+                    ggml_backend_dev_supports_op(device, rounded) && ggml_backend_dev_supports_op(device, restored) &&
+                    ggml_backend_dev_supports_op(device, ggml_mul_mat(ctx, down, restored));
+                has_oai_bf16 |= known.oai_bf16;
+            }
             ggml_free(ctx);
         }
         formats.push_back(known);
-        if (known.usable) { largest_expert = std::max(largest_expert, expert_bytes(up_type_, gate_type_, down_type_)); }
+        if (known.usable) {
+            size_t bytes = expert_bytes(up_type_, gate_type_, down_type_);
+            // Imported raw data still needs a graph-owned reordered matrix. Also allow copied raw data when the ring
+            // offset is not device-aligned; the canonical case retains its existing single-copy upper bound.
+            if (store::output_inner(output_inner_roles, SSD_EXPERT_UP)) { bytes += ggml_row_size(up_type_, latent) * hidden; }
+            if (store::output_inner(output_inner_roles, SSD_EXPERT_GATE)) { bytes += ggml_row_size(gate_type_, latent) * hidden; }
+            if (store::output_inner(output_inner_roles, SSD_EXPERT_DOWN)) { bytes += ggml_row_size(down_type_, hidden) * latent; }
+            largest_expert = std::max(largest_expert, bytes);
+        }
     }
     // The fused operation where the device has it, else the same math from plain operations.
     ggml_tensor * activate(ggml_context * ctx, ggml_tensor * gate, ggml_tensor * up) const {
@@ -241,6 +321,10 @@ struct lane {
                 if (ggml_backend_dev_supports_op(device, fused)) { return fused; }
                 ggml_tensor * bounded = ggml_clamp(ctx, gate, -std::numeric_limits<float>::max(), limit);
                 return ggml_mul(ctx, ggml_silu(ctx, bounded), ggml_clamp(ctx, up, -limit, limit));
+            }
+            case SSD_VRAM_ACTIVATION_SWIGLU_OAI_BF16: {
+                ggml_tensor * activated = ggml_swiglu_oai(ctx, gate, up, 1.702f, activation.swiglu_limit);
+                return ggml_cast(ctx, ggml_cast(ctx, activated, GGML_TYPE_BF16), GGML_TYPE_F32);
             }
             case SSD_VRAM_ACTIVATION_SITU: {
                 const float beta = activation.situ_beta, linear = activation.situ_linear_beta;
@@ -262,24 +346,28 @@ struct lane {
     }
     // The range the device can read these bytes in, at an offset it allows (a copy of it); false: they need a copy.
     // The ranges are sorted by base and do not overlap: the read ring's buffers and the RAM cache's slots.
-    bool readable(const void * data, size_t bytes, imported_range & out) {
+    bool readable(const void * data, size_t bytes, size_t required_alignment, imported_range & out) {
         const char * pointer = static_cast<const char *>(data);
         std::lock_guard<std::mutex> lock(imports_mutex);
         auto after = std::upper_bound(imports.begin(), imports.end(), pointer,
             [](const char * p, const imported_range & r) { return p < r.base; });
         if (after == imports.begin()) { return false; }
         const imported_range & range = *(after - 1);
-        if (pointer + bytes > range.base + range.bytes || size_t(pointer - range.base) % tensor_alignment) {
+        const uintptr_t offset = reinterpret_cast<uintptr_t>(pointer) - reinterpret_cast<uintptr_t>(range.base);
+        if (offset > range.bytes || bytes > range.bytes - offset || offset % required_alignment) {
             return false;
         }
         out = range;
         return true;
     }
     // A weight matrix where it is, when the device can read it there; else a copy in working memory.
-    void place_weights(ggml_tensor * tensor, const void * data, ggml_tallocr & scratch) {
+    void place_weights(ggml_tensor * tensor, const void * data, bool transformed, ggml_tallocr & scratch) {
         const size_t bytes = ggml_nbytes(tensor);
         imported_range range = {};
-        if (readable(data, bytes, range)) {
+        const size_t alternative = transformed && transformed_weight_alignment ?
+            transformed_weight_alignment(backend, tensor->type) : 0;
+        const size_t required_alignment = alternative ? std::min(tensor_alignment, alternative) : tensor_alignment;
+        if (readable(data, bytes, required_alignment, range)) {
             const size_t offset = size_t(static_cast<const char *>(data) - range.base);
             if (ggml_backend_tensor_alloc(range.buffer, tensor,
                     static_cast<char *>(ggml_backend_buffer_get_base(range.buffer)) + offset) != GGML_STATUS_SUCCESS) {
@@ -304,15 +392,20 @@ struct lane {
         ggml_tallocr scratch = ggml_tallocr_new(work_buffer);
         std::vector<ggml_tensor *> inputs(count), outputs(count);
         uint64_t rows = 0;
+        const uint32_t storage = formats[size_t(selected_format)].output_inner_roles;
         for (size_t i = 0; i < count; ++i) {
             const lane_expert & expert = experts[first + i];
             rows += expert.rows.size();
-            ggml_tensor * up = ggml_new_tensor_2d(ctx, up_type, latent, hidden);
-            ggml_tensor * gate = ggml_new_tensor_2d(ctx, gate_type, latent, hidden);
-            ggml_tensor * down = ggml_new_tensor_2d(ctx, down_type, hidden, latent);
-            place_weights(up, expert.role[0], scratch);
-            place_weights(gate, expert.role[1], scratch);
-            place_weights(down, expert.role[2], scratch);
+            const auto weight = [&](ggml_type type, int columns, int rows, int role) {
+                const bool output_inner = store::output_inner(storage, role);
+                ggml_tensor * raw = ggml_new_tensor_2d(ctx, type, output_inner ? rows : columns, output_inner ? columns : rows);
+                place_weights(raw, expert.role[role], output_inner, scratch);
+                if (events && output_inner) { measured.reordered_weight_bytes += ggml_nbytes(raw); }
+                return output_inner ? ggml_cont(ctx, ggml_transpose(ctx, raw)) : raw;
+            };
+            ggml_tensor * up = weight(up_type, latent, hidden, SSD_EXPERT_UP);
+            ggml_tensor * gate = weight(gate_type, latent, hidden, SSD_EXPERT_GATE);
+            ggml_tensor * down = weight(down_type, hidden, latent, SSD_EXPERT_DOWN);
             inputs[i] = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, latent, int64_t(expert.rows.size()));
             ggml_tensor * u = ggml_mul_mat(ctx, up, inputs[i]);
             ggml_tensor * g = ggml_mul_mat(ctx, gate, inputs[i]);
@@ -329,23 +422,51 @@ struct lane {
             if (placed != GGML_STATUS_SUCCESS) { throw std::runtime_error("the GPU lane's working memory is too small"); }
         }
         const size_t row_size = size_t(latent) * sizeof(float);
+        const bool oai_bf16 = activation.kind == SSD_VRAM_ACTIVATION_SWIGLU_OAI_BF16;
         for (size_t i = 0; i < count; ++i) {
             char * to = host_of(inputs[i]);
             for (int32_t token : experts[first + i].rows) {
-                std::memcpy(to, input + size_t(token) * input_stride, row_size);
+                const char * from = input + size_t(token) * input_stride;
+                if (oai_bf16) {
+                    const auto * v = reinterpret_cast<const float *>(from);
+                    auto * w = reinterpret_cast<float *>(to);
+                    for (int c = 0; c < latent; ++c) { w[c] = ggml_bf16_to_fp32(ggml_fp32_to_bf16(v[c])); }
+                } else { std::memcpy(to, from, row_size); }
                 to += row_size;
             }
         }
         const double fill_us = elapsed_us(start);
         const auto compute_start = lane_clock::now();
-        if (ggml_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS) {
-            throw std::runtime_error("the GPU lane's graph failed");
+        ggml_status status;
+        double submit_us = 0, wait_us = 0;
+        if (events) {
+            status = ggml_backend_graph_compute_async(backend, graph);
+            const auto wait_start = lane_clock::now();
+            ggml_backend_synchronize(backend);
+            submit_us = std::chrono::duration<double, std::micro>(wait_start - compute_start).count();
+            wait_us = elapsed_us(wait_start);
+        } else {
+            status = ggml_backend_graph_compute(backend, graph);
         }
+        if (status != GGML_STATUS_SUCCESS) { throw std::runtime_error("the GPU lane's graph failed"); }
         const double compute_us = elapsed_us(compute_start);
+        if (events) {
+            ++measured.graphs;
+            measured.submit += submit_us;
+            measured.wait += wait_us;
+            double active = 0, schedule = -1, queue = -1;
+            if (graph_times && graph_times(backend, &active, &schedule, &queue)) {
+                ++measured.timed;
+                measured.active += active;
+                if (schedule >= 0) { ++measured.schedule_timed; measured.schedule += schedule; }
+                if (queue >= 0) { ++measured.queue_timed; measured.queue += queue; }
+            }
+        }
         const auto add_start = lane_clock::now();
         for (size_t i = 0; i < count; ++i) {
             const lane_expert & expert = experts[first + i];
             float * from = reinterpret_cast<float *>(host_of(outputs[i]));
+            size_t extra = 0;
             for (size_t row = 0; row < expert.rows.size(); ++row, from += latent) {
                 if (!post_norm.empty()) {
                     double sum = 0;
@@ -357,20 +478,31 @@ struct lane {
                 float * to = accumulator.data() + token * size_t(latent);
                 const float weight = expert.weights[row];
                 touched[token] = 1;
-                for (int c = 0; c < latent; ++c) { to[c] += from[c] * weight; }
+                if (oai_bf16) {
+                    const auto add_route = [&](float route_weight) {
+                        for (int c = 0; c < latent; ++c) {
+                            to[c] += ggml_bf16_to_fp32(ggml_fp32_to_bf16(from[c] * route_weight));
+                        }
+                    };
+                    add_route(weight);
+                    while (extra < expert.extra_weights.size() && expert.extra_weights[extra].first == row) {
+                        add_route(expert.extra_weights[extra++].second);
+                    }
+                } else {
+                    for (int c = 0; c < latent; ++c) { to[c] += from[c] * weight; }
+                }
             }
         }
         const double add_us = elapsed_us(add_start);
         // Pipeline compilation belongs to request time, not the steady per-route fit. The cached format's
         // dimensions, activation and exact row count each omit their first successful graph only.
-        auto & known = *std::find_if(formats.begin(), formats.end(), [&](const known_format & f) {
-            return f.up == up_type && f.gate == gate_type && f.down == down_type;
-        });
+        auto & known = formats[size_t(selected_format)];
         size_t new_shapes = 0;
         for (size_t i = 0; i < count; ++i) {
             // The graph succeeded; failed reads/graphs never mark a shape warm. Counts are bounded by the ubatch.
             new_shapes += known.warmed.emplace(activation.kind, experts[first + i].rows.size()).second;
         }
+        if (events && new_shapes) { ++measured.cold; }
         if (!new_shapes) {
             fit.add(double(count), double(rows), compute_us);
             for (size_t i = 0; i < count; ++i) {
@@ -392,7 +524,7 @@ struct lane {
     void run_pass() {
         const auto start = lane_clock::now();
         size_t next = 0;
-        const size_t row_limit = size_t(ntokens);
+        const size_t row_limit = size_t(std::min(ntokens, pass_graph_rows));
         while (next < experts.size()) {
             lane_expert & head = experts[next];
             const auto wait_start = lane_clock::now();
@@ -441,16 +573,24 @@ struct lane {
             drain();
             input = static_cast<const char *>(rows);
             input_stride = stride; ntokens = tokens; activation = options->activation;
+            const bool oai_bf16 = activation.kind == SSD_VRAM_ACTIVATION_SWIGLU_OAI_BF16;
+            if (oai_bf16 && (selected_format < 0 || !formats[size_t(selected_format)].oai_bf16 ||
+                    options->post_norm || !(activation.swiglu_limit > 0.0f) || !std::isfinite(activation.swiglu_limit))) {
+                throw std::runtime_error("the GPU lane cannot run this OAI SwiGLU BF16 chain");
+            }
             if (options->post_norm) { post_norm.assign(options->post_norm, options->post_norm + latent); post_norm_eps = options->post_norm_eps; }
             else { post_norm.clear(); }
-            failure.clear(); stats = {}; fit = {};
-            if (!pass_ready || work_bytes < work_needed(tokens)) { throw std::runtime_error("the GPU lane was given a pass it did not reserve"); }
+            failure.clear(); stats = {}; fit = {}; measured = {};
+            copied_bytes_at_launch = copied_bytes;
+            if (!pass_ready || tokens <= 0 || tokens > pass_tokens || work_bytes < work_needed(pass_graph_rows)) {
+                throw std::runtime_error("the GPU lane was given a pass it did not reserve");
+            }
             experts.clear();
             experts.reserve(size_t(transient_count));
             std::vector<int32_t> expert_of_request;
             for (int i = 0; i < transient_count; ++i) {
                 const auto & t = transient[i];
-                experts.push_back({ t.request_index, { t.role[0], t.role[1], t.role[2] }, t.stage, t.stage_context, {}, {} });
+                experts.push_back({ t.request_index, { t.role[0], t.role[1], t.role[2] }, t.stage, t.stage_context, {}, {}, {} });
                 if (size_t(t.request_index) >= expert_of_request.size()) { expert_of_request.resize(size_t(t.request_index) + 1, -1); }
                 expert_of_request[size_t(t.request_index)] = i;
             }
@@ -460,18 +600,58 @@ struct lane {
                     const int32_t request = route_request[route];
                     if (request < 0 || size_t(request) >= expert_of_request.size() || expert_of_request[size_t(request)] < 0) { continue; }
                     auto & expert = experts[size_t(expert_of_request[size_t(request)])];
-                    if (!expert.rows.empty() && expert.rows.back() == token) { expert.weights.back() += weights[route]; continue; }
+                    if (!expert.rows.empty() && expert.rows.back() == token) {
+                        if (oai_bf16) { expert.extra_weights.emplace_back(expert.rows.size() - 1, weights[route]); }
+                        else { expert.weights.back() += weights[route]; }
+                        continue;
+                    }
                     expert.rows.push_back(token);
                     expert.weights.push_back(weights[route]);
                 }
             }
-            accumulator.assign(size_t(tokens) * size_t(latent), 0.0f);
-            touched.assign(size_t(tokens), 0);
+            if (std::any_of(experts.begin(), experts.end(), [&](const lane_expert & e) { return e.rows.size() > size_t(pass_graph_rows); })) {
+                throw std::runtime_error("a GPU expert exceeds its announced graph row bound");
+            }
+            // reserve_pass materialized these buffers before any read; clear only the active prefix here.
+            std::fill_n(accumulator.begin(), size_t(tokens) * size_t(latent), 0.0f);
+            std::fill_n(touched.begin(), size_t(tokens), uint8_t(0));
             worker = std::thread([this] { run_pass(); });
             return 0;
         } catch (const std::exception & e) {
             report(error, error_size, e.what());
             return 1;
+        }
+    }
+    void publish_measurements() const noexcept {
+        if (!events || !measured.graphs) { return; }
+        try {
+            const auto complete = [&](size_t samples, double us) -> std::string {
+                return samples == measured.graphs ? std::to_string(us) : "null";
+            };
+            // Device time and host waits overlap; these fields are not a decomposition of worker wall time.
+            (void) events->event("ssd.gpu.graph_lane",
+                "{\"layer\":" + std::to_string(prepared_layer) +
+                ",\"graphs\":" + std::to_string(measured.graphs) +
+                ",\"timed_graphs\":" + std::to_string(measured.timed) +
+                ",\"cold_graphs\":" + std::to_string(measured.cold) +
+                ",\"experts\":" + std::to_string(stats.ssd_transient_experts) +
+                ",\"routes\":" + std::to_string(stats.ssd_transient_routes) +
+                ",\"output_inner_roles\":" + std::to_string(formats[size_t(selected_format)].output_inner_roles) +
+                ",\"host_weight_copy_bytes\":" + std::to_string(copied_bytes - copied_bytes_at_launch) +
+                ",\"gpu_weight_reorder_bytes\":" + std::to_string(measured.reordered_weight_bytes) +
+                ",\"graph_workspace_bytes\":" + std::to_string(work_bytes) +
+                ",\"graph_rows_bound\":" + std::to_string(pass_graph_rows) +
+                ",\"host_output_reserved_bytes\":" + std::to_string(accumulator.capacity() * sizeof(float) + touched.capacity()) +
+                ",\"host_submit_us\":" + std::to_string(measured.submit) +
+                ",\"host_wait_us\":" + std::to_string(measured.wait) +
+                ",\"ssd_ready_wait_us\":" + std::to_string(stats.read_wait_us) +
+                ",\"host_fill_add_us\":" + std::to_string(stats.engine_overhead_us) +
+                ",\"gpu_command_active_us\":" + complete(measured.timed, measured.active) +
+                ",\"driver_schedule_sum_us\":" + complete(measured.schedule_timed, measured.schedule) +
+                ",\"post_schedule_queue_sum_us\":" + complete(measured.queue_timed, measured.queue) +
+                ",\"complete\":" + (failure.empty() ? "true" : "false") + "}");
+        } catch (const std::exception &) {
+            // Observations must not change inference or the credit return path.
         }
     }
     int finish(float * output, size_t stride, ssd_vram_prefill_stats * out, char * error, size_t error_size) {
@@ -487,6 +667,7 @@ struct lane {
         }
         stats.output_add_us += elapsed_us(start);
         if (out) { *out = stats; }
+        publish_measurements();
         experts.clear();
         if (!failure.empty()) { report(error, error_size, failure.c_str()); return 1; }
         return 0;
@@ -525,10 +706,20 @@ void * create_lane(const settings::snapshot *, const runtime_services * services
         auto created = std::make_unique<lane>();
         created->device = device;
         created->host = services->host;
+        created->events = services->events;
         // Its own backend: the lane's worker runs while the context's graph waits for the sink.
         created->backend = ggml_backend_dev_init(device, nullptr);
         if (!created->backend) { throw std::runtime_error("the GPU lane cannot open its device"); }
         created->tensor_alignment = ggml_backend_get_alignment(created->backend);
+        const auto reg = ggml_backend_dev_backend_reg(device);
+        if (reg) {
+            if (created->events) {
+                created->graph_times = reinterpret_cast<graph_times_fn>(
+                    ggml_backend_reg_get_proc_address(reg, "ggml_backend_ssd_graph_times"));
+            }
+            created->transformed_weight_alignment = reinterpret_cast<transformed_weight_alignment_fn>(
+                ggml_backend_reg_get_proc_address(reg, "ggml_backend_ssd_transformed_weight_alignment"));
+        }
         return created.release();
     } catch (const std::exception & e) {
         report(error, error_size, e.what());
@@ -558,7 +749,7 @@ int prefill_prepare(void * context, const ssd_vram_request * requests, int count
 // The prepared layer's format runs here and its experts fit the pass's working memory; else the layer stays on the CPU.
 int prefill_transient_available(void * context) {
     const auto & l = *self(context);
-    return l.usable && l.pass_ready && l.work_bytes >= l.work_needed(l.pass_tokens);
+    return l.usable && l.pass_ready && l.work_bytes >= l.work_needed(l.pass_graph_rows);
 }
 int prefill_launch(void * context, const void * input, size_t stride, const int32_t * route_request, const float * weights, int nslots, int ntokens,
         const ssd_vram_prefill_transient * transient, int count, const ssd_vram_prefill_launch * options, char * error, size_t error_size) {
@@ -574,25 +765,29 @@ int prefill_admit_cold(void *, const ssd_vram_request *, const void *, const voi
     return 1;
 }
 void prefill_lane_info(void * context, ssd_vram_prefill_lane * out) {
+    const auto & l = *self(context);
     *out = {};
-    out->engine = self(context)->usable ? SSD_VRAM_PREFILL_ENGINE_BATCHED : SSD_VRAM_PREFILL_ENGINE_NONE;
+    out->engine = l.usable ? SSD_VRAM_PREFILL_ENGINE_BATCHED : SSD_VRAM_PREFILL_ENGINE_NONE;
     out->in_place = 1;
     out->post_norm = 1;
+    if (l.selected_format >= 0 && l.formats[size_t(l.selected_format)].oai_bf16) {
+        out->activation_caps = 1u << SSD_VRAM_ACTIVATION_SWIGLU_OAI_BF16;
+    }
 }
 // No slot table: nothing to seed.
 int prefill_seed_routes(void *, const int32_t *, int, char *, size_t) { return 0; }
 int prefill_seed_host(void *, int32_t, const void *, const void *, const void *, char *, size_t) { return 0; }
 int prefill_seed_wait(void *, int32_t, char *, size_t) { return 0; }
-const ssd_vram_prefill_api prefill_table = { 12, sizeof(ssd_vram_prefill_api), prefill_prepare, prefill_transient_available, prefill_launch,
+const ssd_vram_prefill_api prefill_table = { SSD_VRAM_PREFILL_API_VERSION, sizeof(ssd_vram_prefill_api), prefill_prepare, prefill_transient_available, prefill_launch,
     prefill_finish, tier_cancel, prefill_cold_active, prefill_admit_cold, prefill_lane_info,
     prefill_seed_routes, prefill_seed_host, prefill_seed_wait };
 
 int elastic_phase_complete(void * context, int decode, char *, size_t) {
-    if (decode) { self(context)->drain(); self(context)->release_work(); }
+    if (decode) { self(context)->drain(); self(context)->release_pass(); }
     return 0;
 }
-int elastic_reserve_accumulate(void * context, int tokens, char *, size_t) {
-    self(context)->reserve_pass(tokens);
+int elastic_reserve_accumulate(void * context, int tokens, int max_graph_rows, char *, size_t) {
+    self(context)->reserve_pass(tokens, max_graph_rows);
     return 0;
 }
 // The formats are the declared layout's: nothing to take at load.
@@ -606,7 +801,7 @@ int elastic_preload(void *, const ssd_vram_request *, const void *, const void *
 // The lane's working memory is optional (a pass it cannot have runs on the CPU, reserve_pass): nothing a pass cannot
 // run without, so nothing to hold with the prompt's graph.
 int elastic_reserve_pass(void *, int, char *, size_t) { return 0; }
-const ssd_vram_elastic_api elastic_table = { 8, sizeof(ssd_vram_elastic_api), elastic_phase_complete, elastic_reserve_accumulate,
+const ssd_vram_elastic_api elastic_table = { SSD_VRAM_ELASTIC_API_VERSION, sizeof(ssd_vram_elastic_api), elastic_phase_complete, elastic_reserve_accumulate,
     elastic_reserve, elastic_preload_slots, elastic_preload, elastic_reserve_pass };
 
 int host_available(void *) { return 0; }

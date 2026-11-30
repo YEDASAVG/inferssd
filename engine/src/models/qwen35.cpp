@@ -24,6 +24,14 @@ llm_build_qwen35::llm_build_qwen35(const llama_model & model, const llm_graph_pa
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
     for (int il = 0; il < n_layer; ++il) {
+        // The existing opt-in layer input export also supports this dense
+        // encoder (Preview's hidden_states[-3] is entry to layer 62).
+        if (size_t(il) < params.cparams.embeddings_layer_inp.size() &&
+                params.cparams.embeddings_layer_inp[il] &&
+                (inpL->type != GGML_TYPE_F32 || !ggml_is_contiguous(inpL))) {
+            throw std::runtime_error("Qwen3.5 layer input export requires contiguous F32");
+        }
+        res->t_layer_inp[il] = inpL;
         ggml_tensor * inpSA = inpL;
 
         cur = build_norm(inpL, model.layers[il].attn_norm, nullptr, LLM_NORM_RMS, il);

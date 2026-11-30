@@ -8,11 +8,14 @@
 //   4. the hidden rows quantized for the down type;
 //   5. down;
 //   6. per token: the post norm (multiply by its weights, RMS-normalize) when the layer has one, the routing weight,
-//      and the add into the accumulator row. A group's rows ascend strictly and groups run in order on one stream, so
-//      every row is written by one block at a time; nothing is atomic and the sum is deterministic.
+//      and the add into the accumulator row. Groups run on one stream; only a new row (or the first route of a
+//      duplicate run) writes that row in a chunk, so no atomic writes are needed.
+#include "../common.cuh"
+#include "../convert.cuh"
 #include "vram-compute-api.h"
 #include "vram-activation.cuh"
 #include "ggml.h"
+#include "ggml-ssd/store/expert-layout.h"
 
 #include "gpu-runtime.h"
 #include <algorithm>
@@ -30,10 +33,6 @@ using mm_supports_fn = bool (*)(int);
 using mm_create_fn = void * (*)(int);
 using mm_destroy_fn = void (*)(void *);
 using mm_release_fn = void (*)(void *);
-using mm_reserve_fn = bool (*)(void *, int, int64_t, int64_t, int64_t, cudaStream_t);
-using mm_operand_bytes_fn = size_t (*)(void *, int, int64_t, int64_t);
-using mm_quantize_fn = bool (*)(void *, int, const float *, const int32_t *, int64_t, int64_t, int64_t, void *, cudaStream_t);
-using mm_fn = bool (*)(void *, int, const void *, int64_t, int64_t, const void *, int64_t, float *, cudaStream_t);
 using mm_device_bytes_fn = size_t (*)(void *);
 
 void cuda_check(cudaError_t rc, const char * operation) {
@@ -61,6 +60,30 @@ __global__ void group_activate(const float * up, const float * gate, float * hid
 }
 
 constexpr int scatter_threads = 256;
+
+// Round each original routing slot before accumulation. Consecutive duplicates share
+// the writer block, even if a run spans two chunks (the same stream serializes them).
+// The BF16 result travels as F32 and the model owns the final output cast.
+__global__ void group_scatter_oai(const float * down, int latent, int columns, const int32_t * rows,
+        const float * weights, float * accumulator) {
+    const int first = int(blockIdx.x);
+    if (first && rows[first - 1] == rows[first]) {
+        return;
+    }
+    int last = first + 1;
+    while (last < columns && rows[last] == rows[first]) {
+        ++last;
+    }
+    float * out = accumulator + size_t(rows[first]) * latent;
+    for (int i = threadIdx.x; i < latent; i += blockDim.x) {
+        float value = out[i];
+        for (int route = first; route < last; ++route) {
+            const float weighted = down[size_t(route) * latent + i] * weights[route];
+            value += ggml_cuda_cast<float>(ggml_cuda_cast<nv_bfloat16>(weighted));
+        }
+        out[i] = value;
+    }
+}
 
 // One block per column (token) of the chunk: the post norm when there is one, the routing weight, the add into the
 // token's accumulator row.
@@ -101,21 +124,23 @@ struct group_engine {
     static constexpr int chunk = 256; // tokens of one expert per chain pass
     int device = -1, latent = 0, hidden = 0;
     // every format the engine serves (up, gate and down types), and the types of the layer begin_layer started
-    struct expert_types { int up, gate, down; };
+    struct expert_types {
+        int up, gate, down; uint32_t output_inner_roles;
+        bool raw(int role) const { return ssd::store::output_inner(output_inner_roles, role); }
+        bool split_gate() const { return up != gate || raw(SSD_EXPERT_UP) != raw(SSD_EXPERT_GATE); }
+    };
     std::vector<expert_types> formats;
     // "up/down", or "up/gate/down" where gate's type is not up's
     static std::string name(const expert_types & f) {
         std::string s = ggml_type_name(ggml_type(f.up));
         if (f.gate != f.up) { s += std::string("/") + ggml_type_name(ggml_type(f.gate)); }
-        return s + "/" + ggml_type_name(ggml_type(f.down));
+        s += std::string("/") + ggml_type_name(ggml_type(f.down));
+        if (f.output_inner_roles) { s += ":output-inner:" + std::to_string(f.output_inner_roles); }
+        return s;
     }
-    int up_type = 0, gate_type = 0, down_type = 0;
+    int format_in_use = 0;
     mm_destroy_fn mm_destroy = nullptr;
     mm_release_fn mm_release = nullptr;
-    mm_reserve_fn mm_reserve = nullptr;
-    mm_operand_bytes_fn mm_operand_bytes = nullptr;
-    mm_quantize_fn mm_quantize = nullptr;
-    mm_fn mm = nullptr;
     mm_device_bytes_fn mm_device_bytes = nullptr;
     void * mm_context = nullptr;
     cudaStream_t stream = nullptr;
@@ -147,7 +172,7 @@ struct group_engine {
     uint64_t layer_h2d = 0;
 
     group_engine(int device_, int latent_, int hidden_, int count, const int32_t * up_types, const int32_t * gate_types,
-            const int32_t * down_types) :
+            const int32_t * down_types, const uint32_t * output_inner_roles) :
         device(device_), latent(latent_), hidden(hidden_) {
         if (latent <= 0 || hidden <= 0 || latent > 16384 || hidden > 16384 || latent % 4 || hidden % 4) {
             throw std::runtime_error("unsupported grouped VRAM expert geometry");
@@ -160,23 +185,21 @@ struct group_engine {
             if (!valid(up_types[f]) || !valid(gate_types[f]) || !valid(down_types[f])) {
                 throw std::runtime_error("grouped VRAM engine formats");
             }
-            formats.push_back({ up_types[f], gate_types[f], down_types[f] });
+            const uint32_t raw = output_inner_roles ? output_inner_roles[f] : 0;
+            if (raw >= (1u << SSD_EXPERT_ROLES) || ((raw & (1u << SSD_EXPERT_UP)) && up_types[f] != GGML_TYPE_BF16) ||
+                    ((raw & (1u << SSD_EXPERT_GATE)) && gate_types[f] != GGML_TYPE_BF16) ||
+                    ((raw & (1u << SSD_EXPERT_DOWN)) && down_types[f] != GGML_TYPE_BF16)) {
+                throw std::runtime_error("grouped VRAM engine invalid expert storage orientation");
+            }
+            formats.push_back({ up_types[f], gate_types[f], down_types[f], raw });
         }
-        up_type = formats[0].up;
-        gate_type = formats[0].gate;
-        down_type = formats[0].down;
         const auto supports = ggml_cuda_moe_stream_mm_supports;
         const auto create = ggml_cuda_moe_stream_mm_create;
         mm_destroy = ggml_cuda_moe_stream_mm_destroy;
         mm_release = ggml_cuda_moe_stream_mm_release;
-        mm_reserve = ggml_cuda_moe_stream_mm_reserve;
-        mm_operand_bytes = ggml_cuda_moe_stream_mm_operand_bytes;
-        mm_quantize = ggml_cuda_moe_stream_mm_quantize;
-        mm = ggml_cuda_moe_stream_mm;
         mm_device_bytes = ggml_cuda_moe_stream_mm_device_bytes;
         try {
-            if (!supports || !create || !mm_destroy || !mm_release || !mm_reserve || !mm_operand_bytes || !mm_quantize || !mm ||
-                    !mm_device_bytes) {
+            if (!supports || !create || !mm_destroy || !mm_release || !mm_device_bytes) {
                 throw std::runtime_error("CUDA grouped expert products are missing from the SSD executor");
             }
             for (const auto & f : formats) {
@@ -215,21 +238,29 @@ struct group_engine {
         cudaFuncAttributes attributes = {};
         cuda_check(cudaFuncGetAttributes(&attributes, group_activate), "grouped activation kernel");
         cuda_check(cudaFuncGetAttributes(&attributes, group_scatter), "grouped scatter kernel");
+        if (std::any_of(formats.begin(), formats.end(), [](const auto & f) { return f.output_inner_roles != 0; })) {
+            cuda_check(cudaFuncGetAttributes(&attributes, group_scatter_oai), "grouped OAI scatter kernel");
+        }
         // up and gate: hidden rows of latent values; down: latent rows of hidden values. Every format's products (the
         // reservations add up; a gate of up's type shares up's), and operands as large as the largest format's.
         size_t up_operand_bytes = 0, gate_operand_bytes = 0, down_operand_bytes = 0;
         for (const auto & f : formats) {
-            if (!mm_reserve(mm_context, f.up, hidden, latent, chunk, stream) ||
-                    (f.gate != f.up && !mm_reserve(mm_context, f.gate, hidden, latent, chunk, stream)) ||
-                    !mm_reserve(mm_context, f.down, latent, hidden, chunk, stream)) {
+            const bool raw_up = f.raw(SSD_EXPERT_UP), raw_gate = f.raw(SSD_EXPERT_GATE), raw_down = f.raw(SSD_EXPERT_DOWN);
+            if (!ggml_cuda_moe_stream_mm_reserve_layout(mm_context, f.up, hidden, latent, chunk, stream, raw_up) ||
+                    (f.split_gate() && !ggml_cuda_moe_stream_mm_reserve_layout(mm_context, f.gate, hidden, latent,
+                        chunk, stream, raw_gate)) ||
+                    !ggml_cuda_moe_stream_mm_reserve_layout(mm_context, f.down, latent, hidden, chunk, stream, raw_down)) {
                 mm_release(mm_context);
                 throw std::runtime_error("CUDA grouped expert product reservation");
             }
-            up_operand_bytes = std::max(up_operand_bytes, mm_operand_bytes(mm_context, f.up, latent, chunk));
-            if (f.gate != f.up) {
-                gate_operand_bytes = std::max(gate_operand_bytes, mm_operand_bytes(mm_context, f.gate, latent, chunk));
+            up_operand_bytes = std::max(up_operand_bytes,
+                ggml_cuda_moe_stream_mm_operand_bytes_layout(mm_context, f.up, latent, chunk, raw_up));
+            if (f.split_gate()) {
+                gate_operand_bytes = std::max(gate_operand_bytes,
+                    ggml_cuda_moe_stream_mm_operand_bytes_layout(mm_context, f.gate, latent, chunk, raw_gate));
             }
-            down_operand_bytes = std::max(down_operand_bytes, mm_operand_bytes(mm_context, f.down, hidden, chunk));
+            down_operand_bytes = std::max(down_operand_bytes,
+                ggml_cuda_moe_stream_mm_operand_bytes_layout(mm_context, f.down, hidden, chunk, raw_down));
         }
         const size_t hidden_bytes = aligned(size_t(chunk) * hidden * sizeof(float));
         const size_t latent_bytes = aligned(size_t(chunk) * latent * sizeof(float));
@@ -357,7 +388,15 @@ struct group_engine {
             throw std::runtime_error("grouped VRAM engine layer format");
         }
         const auto & a = activation_->base;
-        if (a.kind == SSD_VRAM_ACTIVATION_SWIGLU_CLAMP) {
+        const bool oai = a.kind == SSD_VRAM_ACTIVATION_SWIGLU_OAI_BF16;
+        if (oai) {
+            // Initially advertise only the original all-BF16, output-inner contract. That
+            // forces the BF16 GEMM operand at any group width instead of the F32 vector operand.
+            if (formats[size_t(format)].output_inner_roles != ((1u << SSD_EXPERT_ROLES) - 1) || activation_->post_norm ||
+                    !std::isfinite(a.swiglu_limit) || a.swiglu_limit <= 0.0f) {
+                throw std::runtime_error("grouped VRAM engine invalid OAI BF16 format");
+            }
+        } else if (a.kind == SSD_VRAM_ACTIVATION_SWIGLU_CLAMP) {
             if (std::isnan(a.swiglu_limit) || a.swiglu_limit <= 1e-6f) {
                 throw std::runtime_error("grouped VRAM engine invalid SwiGLU clamp");
             }
@@ -380,7 +419,8 @@ struct group_engine {
                 throw std::runtime_error("grouped VRAM engine route groups");
             }
             for (int i = first_[g]; i < first_[g + 1]; ++i) {
-                if (routes[i].row < 0 || routes[i].row >= rows_ || (i > first_[g] && routes[i].row <= routes[i - 1].row) ||
+                if (routes[i].row < 0 || routes[i].row >= rows_ ||
+                        (i > first_[g] && (routes[i].row < routes[i - 1].row || (!oai && routes[i].row == routes[i - 1].row))) ||
                         !std::isfinite(routes[i].weight) || routes[i].weight < 0.0f) {
                     throw std::runtime_error("grouped VRAM engine route mapping");
                 }
@@ -389,14 +429,13 @@ struct group_engine {
         cuda_check(cudaSetDevice(device), "cudaSetDevice");
         // the staging below may still feed a layer that was not finished
         cuda_check(cudaStreamSynchronize(stream), "grouped engine drain");
-        up_type = formats[size_t(format)].up;
-        gate_type = formats[size_t(format)].gate;
-        down_type = formats[size_t(format)].down;
+        format_in_use = format;
         rows = rows_;
         groups = groups_;
         activation = *activation_;
         has_norm = activation_->post_norm != nullptr;
-        first.assign(first_, first_ + (groups_ ? groups_ + 1 : 0));
+        first.clear();
+        if (groups_) { first.assign(first_, first_ + groups_ + 1); }
         computed.clear();
         done_groups.assign(size_t(groups_), 0);
         while (events.size() < 2 * size_t(groups_)) {
@@ -444,27 +483,37 @@ struct group_engine {
         cudaEvent_t start = events[2 * slot], end = events[2 * slot + 1];
         cuda_check(cudaEventRecord(start, stream), "event");
         const auto & a = activation.base;
+        const auto & f = formats[size_t(format_in_use)];
+        const bool raw_up = f.raw(SSD_EXPERT_UP), raw_gate = f.raw(SSD_EXPERT_GATE), raw_down = f.raw(SSD_EXPERT_DOWN);
+        const bool own_gate = f.split_gate();
         for (int c = first[size_t(group)]; c < first[size_t(group) + 1]; c += chunk) {
             const int n = std::min(chunk, first[size_t(group) + 1] - c);
-            const bool own_gate = gate_type != up_type;
-            if (!mm_quantize(mm_context, up_type, input, route_rows + c, latent, latent, n, up_operand, stream) ||
-                    !mm(mm_context, up_type, w.up, hidden, latent, up_operand, n, up, stream) ||
-                    (own_gate && !mm_quantize(mm_context, gate_type, input, route_rows + c, latent, latent, n,
-                        gate_operand, stream)) ||
-                    !mm(mm_context, gate_type, w.gate, hidden, latent, own_gate ? gate_operand : up_operand, n, gate,
-                        stream)) {
+            if (!ggml_cuda_moe_stream_mm_quantize_layout(mm_context, f.up, input, route_rows + c, latent, latent,
+                        n, up_operand, stream, raw_up) ||
+                    !ggml_cuda_moe_stream_mm_layout(mm_context, f.up, w.up, hidden, latent, up_operand, n, up, stream, raw_up) ||
+                    (own_gate && !ggml_cuda_moe_stream_mm_quantize_layout(mm_context, f.gate, input, route_rows + c,
+                        latent, latent, n, gate_operand, stream, raw_gate)) ||
+                    !ggml_cuda_moe_stream_mm_layout(mm_context, f.gate, w.gate, hidden, latent,
+                        own_gate ? gate_operand : up_operand, n, gate, stream, raw_gate)) {
                 throw std::runtime_error("grouped VRAM engine up/gate launch failed");
             }
             const int elements = n * hidden;
             group_activate<<<(elements + 255) / 256, 256, 0, stream>>>(up, gate, act, elements,
                 a.kind, a.situ_beta, a.situ_linear_beta, a.swiglu_limit);
             cuda_check(cudaGetLastError(), "grouped activation launch");
-            if (!mm_quantize(mm_context, down_type, act, nullptr, hidden, hidden, n, down_operand, stream) ||
-                    !mm(mm_context, down_type, w.down, latent, hidden, down_operand, n, down, stream)) {
+            if (!ggml_cuda_moe_stream_mm_quantize_layout(mm_context, f.down, act, nullptr, hidden, hidden,
+                        n, down_operand, stream, raw_down) ||
+                    !ggml_cuda_moe_stream_mm_layout(mm_context, f.down, w.down, latent, hidden, down_operand, n, down,
+                        stream, raw_down)) {
                 throw std::runtime_error("grouped VRAM engine down launch failed");
             }
-            group_scatter<<<n, scatter_threads, 0, stream>>>(down, latent, route_rows + c, route_weights + c,
-                has_norm ? norm : nullptr, activation.post_norm_eps, accumulator);
+            if (a.kind == SSD_VRAM_ACTIVATION_SWIGLU_OAI_BF16) {
+                group_scatter_oai<<<n, scatter_threads, 0, stream>>>(down, latent, n, route_rows + c,
+                    route_weights + c, accumulator);
+            } else {
+                group_scatter<<<n, scatter_threads, 0, stream>>>(down, latent, route_rows + c, route_weights + c,
+                    has_norm ? norm : nullptr, activation.post_norm_eps, accumulator);
+            }
             cuda_check(cudaGetLastError(), "grouped scatter launch");
         }
         cuda_check(cudaEventRecord(end, stream), "event");
@@ -546,9 +595,9 @@ int fail(const std::exception & e, char * error, size_t error_size) {
 }
 
 void * create(int device, int latent, int hidden, int formats, const int32_t * up_types, const int32_t * gate_types,
-        const int32_t * down_types, char * error, size_t error_size) {
+        const int32_t * down_types, const uint32_t * output_inner_roles, char * error, size_t error_size) {
     try {
-        return new group_engine(device, latent, hidden, formats, up_types, gate_types, down_types);
+        return new group_engine(device, latent, hidden, formats, up_types, gate_types, down_types, output_inner_roles);
     } catch (const std::exception & e) {
         fail(e, error, error_size);
         return nullptr;
@@ -616,7 +665,7 @@ size_t host_bytes(void * context) { return context ? static_cast<group_engine *>
 
 extern "C" const vram_group_compute_api * ssd_vram_group_compute_get_api() {
     static const vram_group_compute_api api = {
-        4, sizeof(vram_group_compute_api), create, destroy, reserve, release, input_rows, begin_layer, compute,
+        5, sizeof(vram_group_compute_api), create, destroy, reserve, release, input_rows, begin_layer, compute,
         finish_layer, geometry, device_bytes, host_bytes
     };
     return &api;

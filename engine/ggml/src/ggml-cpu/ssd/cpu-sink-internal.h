@@ -38,10 +38,14 @@ struct ssd_cpu_expert_kernels {
     size_t row_bytes[SSD_EXPERT_ROLES];               // a weight row of each role
     size_t input_row_bytes, hidden_row_bytes;         // a quantized latent row, a quantized hidden row
     bool mxfp4;                                       // every role is MXFP4
+    bool bf16;                                        // every role is BF16
+    uint32_t output_inner_roles;                      // raw layout, normalized in the grouped CPU scratch
 };
 // The sink's expert layout, and the kernels of routed layer `layer`'s format (null for any other layer).
 const ssd_expert_layout & ssd_cpu_sink_layout(const struct ssd_cpu_sink * sink) noexcept;
 const ssd_cpu_expert_kernels * ssd_cpu_sink_kernels(const struct ssd_cpu_sink * sink, int32_t layer) noexcept;
+bool ssd_cpu_sink_reserve_routed_accumulator(struct ssd_cpu_sink * sink, int tokens, int max_graph_rows,
+        char * error, size_t error_size);
 
 using ssd_cpu_sink_parallel_fn = void (*)(void * userdata, int ith, int nth);
 using ssd_cpu_sink_consumer_fn = void (*)(void * userdata, size_t expert,

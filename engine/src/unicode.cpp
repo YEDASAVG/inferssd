@@ -917,6 +917,43 @@ static std::vector<size_t> unicode_regex_split_custom_newlines(const std::string
     return bpe_offsets;
 }
 
+// MAGI-2 Preview prepends a tokenizers Split(behavior=isolated) to Qwen3.5.
+// The original raw regex uses both \u and \U escapes. Reference tokenizers
+// 0.22.2 recognizes the seven ranges below, including ASCII 0..U and NOT
+// supplementary Han. Preserve observed reference behavior rather than silently
+// interpreting the supplementary escape differently in the host regex engine.
+static std::vector<size_t> unicode_regex_split_custom_magi2_qwen35(const std::string & text, const std::vector<size_t> & offsets) {
+    const auto cpts = unicode_cpts_from_utf8(text);
+    const auto matches = [](uint32_t cpt) {
+        return (cpt >= 0x0030 && cpt <= 0x0055) ||
+               (cpt >= 0x1100 && cpt <= 0x11ff) ||
+               (cpt >= 0x2e80 && cpt <= 0xa4cf) ||
+               (cpt >= 0xa840 && cpt <= 0xd7af) ||
+               (cpt >= 0xf900 && cpt <= 0xfaff) ||
+               (cpt >= 0xfe30 && cpt <= 0xfe4f) ||
+               (cpt >= 0xff65 && cpt <= 0xffdc);
+    };
+    std::vector<size_t> bpe_offsets;
+    size_t start = 0;
+    for (size_t n : offsets) {
+        const size_t end = start + n;
+        assert(end <= cpts.size());
+        for (size_t i = start; i < end;) {
+            const size_t run_start = i++;
+            if (!matches(cpts[run_start])) {
+                while (i < end && !matches(cpts[i])) {
+                    ++i;
+                }
+            }
+            bpe_offsets.push_back(i - run_start);
+        }
+        start = end;
+    }
+    // Preserve the empty-input sentinel so this marker never falls through
+    // to std::regex; subsequent Qwen splitting still uses the normal path.
+    return bpe_offsets.empty() ? offsets : bpe_offsets;
+}
+
 static std::vector<size_t> unicode_regex_split_custom(const std::string & text, const std::string & regex_expr, const std::vector<size_t> & offsets) {
     std::vector<size_t> bpe_offsets;
 
@@ -929,6 +966,8 @@ static std::vector<size_t> unicode_regex_split_custom(const std::string & text, 
     } else if (
            regex_expr == "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+") {
         bpe_offsets = unicode_regex_split_custom_qwen2(text, offsets);
+    } else if (regex_expr == "__magi2_qwen35_isolated_split__") {
+        bpe_offsets = unicode_regex_split_custom_magi2_qwen35(text, offsets);
     } else if (regex_expr == "\\p{Han}+") {
         // K2's first pattern - handle all K2 patterns together
         bpe_offsets = unicode_regex_split_custom_kimi_k2(text, offsets);

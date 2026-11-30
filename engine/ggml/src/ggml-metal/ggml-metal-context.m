@@ -11,6 +11,8 @@
 
 #import <Metal/Metal.h>
 
+#include <math.h>
+
 #undef MIN
 #undef MAX
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
@@ -292,6 +294,52 @@ void ggml_metal_synchronize(ggml_metal_t ctx) {
 
         [ctx->cmd_bufs_ext removeAllObjects];
     }
+}
+
+bool ggml_metal_graph_times(ggml_metal_t ctx, double * active, double * scheduled, double * queued) {
+    if (ctx->has_error || ctx->cmd_buf_last) { return false; }
+    struct interval { double begin, end; } intervals[GGML_METAL_MAX_COMMAND_BUFFERS + 1];
+    int n = 0;
+    double scheduler = 0, after_scheduler = 0;
+    bool has_scheduler = true, has_queue = true;
+    const int last = ctx->n_cb;
+    for (int i = 0; i <= last; ++i) {
+        // The ordinary Metal encoder also allocates empty command buffers.
+        if ((i == last && !ctx->n_nodes_0) ||
+                (i < last && i * ctx->n_nodes_per_cb >= ctx->n_nodes_1)) { continue; }
+        id<MTLCommandBuffer> buf = ctx->cmd_bufs[i].obj;
+        if (!buf || buf.status != MTLCommandBufferStatusCompleted) { return false; }
+        const double first = buf.GPUStartTime, final = buf.GPUEndTime;
+        if (!isfinite(first) || !isfinite(final) || first <= 0 || final <= first) { return false; }
+        const double k_first = buf.kernelStartTime, k_final = buf.kernelEndTime;
+        if (isfinite(k_first) && isfinite(k_final) && k_first > 0 && k_final >= k_first) {
+            scheduler += k_final - k_first;
+            if (first >= k_final) { after_scheduler += first - k_final; }
+            else { has_queue = false; }
+        } else {
+            has_scheduler = has_queue = false;
+        }
+        // Union overlapping device intervals, rather than counting a busy interval twice.
+        int j = n++;
+        while (j > 0 && intervals[j - 1].begin > first) {
+            intervals[j] = intervals[j - 1];
+            --j;
+        }
+        intervals[j] = (struct interval) { first, final };
+    }
+    if (!n) { return false; }
+    double begin = intervals[0].begin, end = intervals[0].end, occupied = 0;
+    for (int i = 1; i < n; ++i) {
+        if (intervals[i].begin > end) {
+            occupied += end - begin;
+            begin = intervals[i].begin;
+        }
+        end = MAX(end, intervals[i].end);
+    }
+    *active = 1e6 * (occupied + end - begin);
+    *scheduled = has_scheduler ? 1e6 * scheduler : -1;
+    *queued = has_queue ? 1e6 * after_scheduler : -1;
+    return true;
 }
 
 static struct ggml_metal_buffer_id ggml_metal_get_buffer_id(const struct ggml_tensor * t) {

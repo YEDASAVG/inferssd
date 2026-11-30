@@ -8,6 +8,11 @@ static __device__ __forceinline__ float ssd_vram_activate(float up, float gate, 
     if (kind == SSD_VRAM_ACTIVATION_SWIGLU) {
         return gate / (1.0f + expf(-gate)) * up;
     }
+    if (kind == SSD_VRAM_ACTIVATION_SWIGLU_OAI_BF16) {
+        const float g = fminf(gate, swiglu_limit);
+        const float u = fminf(fmaxf(up, -swiglu_limit), swiglu_limit);
+        return g / (1.0f + expf(-1.702f * g)) * (1.0f + u);
+    }
     if (kind == SSD_VRAM_ACTIVATION_SWIGLU_CLAMP) {
         const float g = fminf(gate, swiglu_limit);
         const float u = fminf(fmaxf(up, -swiglu_limit), swiglu_limit);

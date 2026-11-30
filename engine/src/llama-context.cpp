@@ -6,6 +6,7 @@
 #include "llama-impl.h"
 #include "llama-batch.h"
 #include "ssd/cpu-runtime.h"
+#include "ssd/compute-graph.h"
 #include "ssd/model-adapter.h"
 #include "ssd/host-gather.h"
 #include "ssd/dense-homes.h"
@@ -19,7 +20,6 @@
 #include "llama.h"
 
 #include <algorithm>
-#include <atomic>
 #include <cctype>
 #include <cerrno>
 #include <cinttypes>
@@ -36,12 +36,6 @@
 //
 // llama_context
 //
-
-namespace {
-
-static std::atomic<uint64_t> ssd_cpu_sink_context_epoch { 1 };
-
-}
 
 llama_context::llama_context(
         const llama_model & model,
@@ -357,7 +351,7 @@ llama_context::llama_context(
                 // the routed layers (up, gate and down experts each) and their expert layout, described once here
                 using layers = std::vector<ssd::store::expert_layout::routed_layer>;
                 std::vector<std::pair<const ssd::runtime_services *, layers>> groups;
-                const auto epoch = ssd_cpu_sink_context_epoch.fetch_add(1, std::memory_order_relaxed);
+                const auto epoch = llama_ssd_next_context_epoch();
                 for (uint32_t il = 0; il < model.hparams.n_layer_all(); ++il) {
                     const auto & layer = model.layers[il];
                     if (layer.ffn_up_exps && layer.ffn_gate_exps && layer.ffn_down_exps) {
@@ -3410,20 +3404,12 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
         if (admitted) { admitted(); }
         return ggml_backend_sched_reserve(sched.get(), graph);
     }
-    ggml_backend_sched_set_auto_reserve(sched.get(), false);
-    ggml_backend_sched_set_host_prefault(sched.get(), llama_host_page_size());
-    // The existing size probe may release an undersized buffer. Invalidate
-    // learning before that known free, including another context's interval.
-    for (auto * backend : backend_ptrs) {
-        if (ggml_backend_sched_get_buffer_size(sched.get(), backend)) {
-            host_note_memory_change();
-            break;
-        }
+    std::vector<size_t> required;
+    if (!llama_ssd_prepare_compute_graph(sched.get(), graph, required, [&] { host_note_memory_change(); })) {
+        return false;
     }
-    std::vector<size_t> required(backend_ptrs.size(), 0);
     // A GPU backend refuses an op whose tensors outgrow what its kernels address. Where the op writes into that GPU's
     // own buffer (a state cache), it cannot move: the scheduler cannot place the graph, and the graph is refused here.
-    if (!ggml_backend_sched_prepare_graph(sched.get(), graph, required.data())) { return false; }
     // Elsewhere the scheduler runs such an op on the CPU: for a long prompt in one ubatch, minutes a layer. So a
     // prompt's graph runs on the GPU what the decode graph runs there; one that would not is refused as well. A graph
     // refused either way is one that gets no memory: the batch is split again (prefill_refit) into ubatches whose ops
@@ -3467,58 +3453,9 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
         ggml_backend_sched_reset(sched.get());
         return false;
     }
-    uint64_t host_bytes = 0, device_bytes = 0;
-    std::map<ggml_backend_dev_t, uint64_t> shared_bytes; // the growth on each device that shares the host's memory
-    for (size_t i = 0; i < backend_ptrs.size(); ++i) {
-        // Query AFTER the probe: it can have released chunks even when the
-        // replacement's total bytes fit inside the previous aggregate size.
-        if (required[i] > ggml_backend_sched_get_buffer_size(sched.get(), backend_ptrs[i])) {
-            const bool host = ggml_backend_buft_is_host(backend_buft[i]);
-            auto & bytes = host ? host_bytes : device_bytes;
-            if (required[i] > UINT64_MAX - bytes) {
-                ggml_backend_sched_reset(sched.get());
-                return false;
-            }
-            bytes += required[i];
-            ggml_backend_dev_t dev = ggml_backend_get_device(backend_ptrs[i]);
-            if (!host && dev && ssd::gpu::shares_host_memory(dev)) {
-                shared_bytes[dev] += required[i];
-            }
-        }
-    }
     const uint64_t pages = prefill ? llama_host_gather_bytes(graph, llama_host_page_size(),
         [&](const ggml_tensor * tensor) { return model.file_mapped(tensor); }) : UINT64_MAX;
-    auto room = cpu_sink_runtime->primary().take_room(host_bytes, device_bytes, pages);
-    if (!room) {
-        const auto & observed = room.value.observation();
-        LLAMA_LOG_ERROR("%s: host budget refused the graph's %.1f MiB on the host and %.1f MiB on devices (%.1f MiB short "
-                "of the limits, %.1f MiB left in the envelope): %s\n", __func__, host_bytes/1048576.0,
-                device_bytes/1048576.0, observed.limits_shortage/1048576.0, observed.cgroup_surplus/1048576.0,
-                room.error.c_str());
-        ggml_backend_sched_reset(sched.get());
-        return false;
-    }
-    // A device that shares the host's memory has a limit of its own beside the host's: Metal keeps at most its
-    // recommended working set resident, and past it a command buffer fails when it runs, though the allocation went
-    // through. So the graph's growth on such a device fits what the device reports free, once the host's room is taken
-    // (where the GPU tier is on unified memory, it has given back its blocks by then); a graph that does not is
-    // refused as one that gets no memory. A discrete device's allocation fails by itself when the device is full.
-    for (const auto & [dev, bytes] : shared_bytes) {
-        size_t free = 0, total = 0;
-        ggml_backend_dev_memory(dev, &free, &total);
-        if (total > 0 && bytes > free) {
-            LLAMA_LOG_ERROR("%s: %s refused: the graph needs %.1f MiB more of it, %.1f of %.1f MiB are free\n",
-                __func__, ggml_backend_dev_name(dev), bytes / 1048576.0, free / 1048576.0, total / 1048576.0);
-            ggml_backend_sched_reset(sched.get());
-            return false;
-        }
-    }
-    // the room is taken, the pages the graph gathers among it: what reads them may start
-    if (admitted) { admitted(); }
-    if (!ggml_backend_sched_reserve_prepared(sched.get(), graph)) { return false; }
-    // New host COMPUTE chunks have already been touched by the allocator.
-    room.value.commit();
-    return true;
+    return llama_ssd_reserve_prepared_compute_graph(sched.get(), graph, required, cpu_sink_runtime->primary(), pages, admitted);
 }
 
 ggml_cgraph * llama_context::graph_reserve(

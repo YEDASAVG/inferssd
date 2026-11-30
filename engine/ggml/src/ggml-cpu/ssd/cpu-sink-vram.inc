@@ -1,7 +1,8 @@
 // Included after sink_cache. Private, default-off GPU tier adapter.
 static_assert(int(SSD_VRAM_ACTIVATION_SITU) == int(SSD_CPU_SINK_ACTIVATION_SITU) &&
     int(SSD_VRAM_ACTIVATION_SWIGLU_CLAMP) == int(SSD_CPU_SINK_ACTIVATION_SWIGLU_CLAMP) &&
-    int(SSD_VRAM_ACTIVATION_SWIGLU) == int(SSD_CPU_SINK_ACTIVATION_SWIGLU),
+    int(SSD_VRAM_ACTIVATION_SWIGLU) == int(SSD_CPU_SINK_ACTIVATION_SWIGLU) &&
+    int(SSD_VRAM_ACTIVATION_SWIGLU_OAI_BF16) == int(SSD_CPU_SINK_ACTIVATION_SWIGLU_OAI_BF16),
     "VRAM tier and CPU sink activation kinds must match");
 struct sink_vram {
     const ssd_vram_tier_api * api = nullptr;
@@ -120,7 +121,7 @@ struct sink_vram {
         }
         if (prefill_enabled) {
             prefill_api = configuration.gpu.prefill;
-            if (!prefill_api || prefill_api->version != 12 || prefill_api->size != sizeof(*prefill_api) ||
+            if (!prefill_api || prefill_api->version != SSD_VRAM_PREFILL_API_VERSION || prefill_api->size != sizeof(*prefill_api) ||
                     !prefill_api->prepare || !prefill_api->transient_available || !prefill_api->launch ||
                     !prefill_api->finish || !prefill_api->cancel || !prefill_api->cold_admission_active ||
                     !prefill_api->admit_cold || !prefill_api->lane || !prefill_api->seed_routes ||
@@ -131,7 +132,7 @@ struct sink_vram {
         }
         if (configuration.gpu.elastic) {
             elastic = configuration.gpu.elastic;
-            if (!elastic || elastic->version != 8 || elastic->size != sizeof(*elastic) ||
+            if (!elastic || elastic->version != SSD_VRAM_ELASTIC_API_VERSION || elastic->size != sizeof(*elastic) ||
                     !elastic->phase_complete || !elastic->reserve_accumulate || !elastic->reserve ||
                     !elastic->preload_slots || !elastic->preload || !elastic->reserve_pass) {
                 throw std::runtime_error("GPU tier elastic lifecycle ABI mismatch");
@@ -258,10 +259,10 @@ struct sink_vram {
         have_token = decode;
     }
     // A pass's engine buffers, announced before its reads (none without the GPU's grouped prefill).
-    void reserve_accumulate(int tokens) {
+    void reserve_accumulate(int tokens, int max_graph_rows) {
         if (!context || !elastic || !prefill_enabled) { return; }
         char error[512] = {};
-        check(elastic->reserve_accumulate(context, tokens, error, sizeof(error)), error);
+        check(elastic->reserve_accumulate(context, tokens, max_graph_rows, error, sizeof(error)), error);
     }
     // The working memory a pass of `tokens` tokens cannot run without, held at that size while its prompt graph is
     // reserved (ssd_vram_elastic_api reserve_pass).
@@ -447,7 +448,7 @@ struct sink_vram {
     }
     // The layer's grouped prefill on the tier: every format the tier has a lane for (its decode arena may wait for the
     // first decode token).
-    int prepare_prefill(std::vector<sink_request> & source, int32_t layer, bool post_norm) {
+    int prepare_prefill(std::vector<sink_request> & source, int32_t layer, const ssd_cpu_sink_activation & activation) {
         hits = 0;
         prefill_plan.valid = false;
         learning.cpu_fit = {};
@@ -479,9 +480,12 @@ struct sink_vram {
         check(prefill_api->prepare(context, requests.data(), int(requests.size()), slots.data(), error, sizeof(error)), error);
         prefill_lane = {};
         prefill_api->lane(context, &prefill_lane);
-        if (prefill_lane.engine == SSD_VRAM_PREFILL_ENGINE_NONE || (post_norm && !prefill_lane.post_norm)) {
+        const bool unsupported_activation = activation.kind == SSD_CPU_SINK_ACTIVATION_SWIGLU_OAI_BF16 &&
+            !(prefill_lane.activation_caps & (1u << SSD_VRAM_ACTIVATION_SWIGLU_OAI_BF16));
+        if (prefill_lane.engine == SSD_VRAM_PREFILL_ENGINE_NONE || (activation.post_exp_norm && !prefill_lane.post_norm) ||
+                unsupported_activation) {
             // the tier pinned the layer's residents only where it has a lane: give them back
-            if (std::any_of(slots.begin(), slots.end(), [](int slot) { return slot >= 0; })) {
+            if (unsupported_activation || std::any_of(slots.begin(), slots.end(), [](int slot) { return slot >= 0; })) {
                 check(prefill_api->cancel(context, error, sizeof(error)), error);
             }
             std::fill(slots.begin(), slots.end(), -1);

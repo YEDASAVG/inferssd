@@ -77,6 +77,9 @@ enum ssd_vram_activation_kind {
     SSD_VRAM_ACTIVATION_SITU         = 0, // same values as ssd_cpu_sink_activation_kind
     SSD_VRAM_ACTIVATION_SWIGLU_CLAMP = 1,
     SSD_VRAM_ACTIVATION_SWIGLU       = 2,
+    // Explicit opt-in for the graph lane. BF16 inputs, weights, gated hidden and each separately weighted route.
+    // The host output remains an F32 accumulator; the calling graph owns the final model dtype and cast.
+    SSD_VRAM_ACTIVATION_SWIGLU_OAI_BF16 = 3,
 };
 struct ssd_vram_activation {
     int32_t kind;
@@ -171,6 +174,7 @@ struct ssd_vram_prefill_lane {
     // the batched engine's transfers and device memory (the receipt [ssd_vram_prefill_engine]): over the link per
     // route and per input row each way; reserved: fixed, and per row
     uint64_t route_bytes, token_bytes, output_bytes, fixed_bytes, bytes_per_token;
+    uint32_t activation_caps;  // bit per enum ssd_vram_activation_kind for additional opt-in activation contracts
 };
 // A pass's launch options (version 7): the activation, the optional per-expert post norm (latent weights, copied by
 // launch), and whether the batched engine reads this pass's streamed transients in place (the caller's cost table
@@ -196,8 +200,9 @@ struct ssd_vram_prefill_launch {
 // Cold seeds start with zero decode heat and are therefore the
 // first victims unless decode reuses them; the path never evicts an existing
 // decode resident.
+#define SSD_VRAM_PREFILL_API_VERSION 13
 struct ssd_vram_prefill_api {
-    uint32_t version, size;   // 12
+    uint32_t version, size;   // SSD_VRAM_PREFILL_API_VERSION
     // requests contains the distinct expert union for one routed layer. slots receives
     // -1 for CPU work or an opaque resident slot for GPU work.
     int (*prepare)(void * context, const struct ssd_vram_request * requests, int count, int * slots,
@@ -269,11 +274,14 @@ struct ssd_vram_deferred_api {
 // allocator recovery. phase_complete(false) disarms after a successful prefill
 // reserve; phase_complete(true) runs only after the decode graph is reserved
 // and grows best-effort into currently free device memory.
+#define SSD_VRAM_ELASTIC_API_VERSION 9
 struct ssd_vram_elastic_api {
-    uint32_t version, size;   // 8 (the pass's working memory with the prompt graph)
+    uint32_t version, size;   // SSD_VRAM_ELASTIC_API_VERSION
     int (*phase_complete)(void * context, int decode, char * error, size_t error_size);
     // Reserve the actual grouped-prefill accumulator before starting streamed I/O.
-    int (*reserve_accumulate)(void * context, int tokens, char * error, size_t error_size);
+    // max_graph_rows bounds the deduplicated rows in any one graph of the shared expert-ring capacity. Providers
+    // whose working memory scales with total input tokens may ignore it. No read or GPU job has started yet.
+    int (*reserve_accumulate)(void * context, int tokens, int max_graph_rows, char * error, size_t error_size);
     // At load, after the context reserved its worst-case graph and the RAM cache published its demand: on unified
     // memory the tier takes its storage and grows into what the host-memory ledger leaves, so that no request waits
     // for the page population; the next decode adopts it. A discrete GPU keeps its arena where it is and returns.

@@ -31,7 +31,7 @@ struct llama_ssd_cpu_sink_node {
     float situ_beta;
     float situ_linear_beta;
     // SITU nodes keep the K3 entries (run, grouped prefill).
-    // Other activations are decode-only through ssd_cpu_sink_run_activation.
+    // Grouped nodes use the same dispatcher for every accepted activation.
     ssd_cpu_sink_activation activation = { SSD_CPU_SINK_ACTIVATION_SITU, 0.0f, 0.0f, 0.0f };
     int layer; // a routed layer of the runtime's expert layout
     bool post_exp_norm = false;
@@ -635,3 +635,84 @@ inline void llama_ssd_cpu_sink_compute(ggml_tensor * dst, int ith, int nth, void
     }
 }
 
+// The single graph interface for an already routed expert group. Model adapters supply tensor rows and routing
+// metadata but cannot choose another I/O, scheduler, lifetime or placement implementation. No expert payload tensor
+// reaches the graph or its scheduler: they are resolved and leased by the model's native prefill/decode runtime.
+inline ggml_tensor * llama_ssd_expert_graph_node(
+        ggml_context * ctx, ggml_backend_sched_t scheduler, ggml_backend_t cpu,
+        std::vector<std::unique_ptr<llama_ssd_cpu_sink_node>> & owned, llama_ssd_cpu_sink_runtime & runtime,
+        int32_t layer, bool grouped, const ssd_cpu_sink_activation & activation,
+        ggml_tensor * input, ggml_tensor * ids, ggml_tensor * weights, ggml_tensor * norm = nullptr,
+        ggml_tensor * hint = nullptr) {
+    const int64_t latent = runtime.layout.abi()->latent;
+    if (!input || !ids || !weights || input->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32 ||
+            weights->type != GGML_TYPE_F32 || input->ne[0] != latent || ggml_nelements(input) % latent) {
+        throw std::runtime_error("invalid SSD expert graph input layout");
+    }
+    const int64_t rows = ggml_nelements(input) / latent;
+    if (rows < 1 || rows > std::numeric_limits<int>::max() || ggml_nelements(ids) != ggml_nelements(weights) ||
+            ggml_nelements(ids) % rows || (!grouped && activation.kind == SSD_CPU_SINK_ACTIVATION_SWIGLU_OAI_BF16)) {
+        throw std::runtime_error("invalid SSD expert graph route layout or phase");
+    }
+    auto node = std::make_unique<llama_ssd_cpu_sink_node>();
+    node->cpu_reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(cpu));
+    node->runtime = &runtime;
+    node->layer = layer;
+    node->prefill = grouped;
+    node->situ_beta = activation.situ_beta;
+    node->situ_linear_beta = activation.situ_linear_beta;
+    node->activation = activation;
+    node->activation.post_exp_norm = nullptr;  // borrowed from the graph tensor only when its node executes
+    node->post_exp_norm = norm != nullptr;
+    node->post_exp_norm_eps = activation.post_exp_norm_eps;
+    ggml_tensor * args[] = {ggml_cont(ctx, input), ggml_cont(ctx, ids), ggml_cont(ctx, weights),
+        norm ? ggml_cont(ctx, norm) : nullptr, hint ? ggml_cont(ctx, hint) : nullptr};
+    ggml_tensor * result = ggml_custom_4d(ctx, GGML_TYPE_F32, latent, rows, 1, 1,
+        args, hint ? 5 : norm ? 4 : 3, llama_ssd_cpu_sink_compute, GGML_N_TASKS_MAX, node.get());
+    owned.emplace_back(std::move(node));
+    ggml_backend_sched_set_tensor_backend(scheduler, result, cpu);
+    return result;
+}
+
+// Convert head-local IDs with layout [slots, heads, model_rows, 1] to the sink's flat expert namespace. The
+// destination is still token-major, with (model_row, head) as one row. Invalid IDs remain skipped, not other heads.
+inline ggml_tensor * llama_ssd_flatten_head_expert_ids(ggml_context * ctx, ggml_tensor * local, int32_t per_head) {
+    if (!local || local->type != GGML_TYPE_I32 || local->ne[0] < 1 || local->ne[0] > 16 ||
+            local->ne[1] < 1 || local->ne[2] < 1 || local->ne[3] != 1 || per_head < 1 ||
+            local->ne[1] > 65536 / per_head || local->ne[2] > std::numeric_limits<int>::max() / local->ne[1]) {
+        throw std::runtime_error("invalid SSD head-local expert route shape");
+    }
+    const auto heads = local->ne[1], rows = local->ne[2];
+    auto * ids = ggml_cast(ctx, local, GGML_TYPE_F32);
+    // Both local IDs and the entire flattened namespace are small enough for exact F32 integer arithmetic.
+    auto * offsets = ggml_arange(ctx, 0.0f, float(heads), 1.0f);
+    offsets = ggml_reshape_3d(ctx, ggml_scale(ctx, offsets, float(per_head)), 1, heads, 1);
+    auto * mask = ggml_mul(ctx, ggml_step(ctx, ggml_scale_bias(ctx, ids, 1.0f, 0.5f)),
+        ggml_step(ctx, ggml_scale_bias(ctx, ids, -1.0f, float(per_head) - 0.5f)));
+    auto * flat = ggml_add(ctx, ids, ggml_repeat(ctx, offsets, ids));
+    flat = ggml_add(ctx, ggml_mul(ctx, flat, mask), ggml_scale_bias(ctx, mask, 1.0f, -1.0f));
+    return ggml_reshape_2d(ctx, ggml_cast(ctx, flat, GGML_TYPE_I32), local->ne[0], heads * rows);
+}
+
+// A model can own head-local routing or routing weights without developing a new executor. Its [latent, heads,
+// model_rows, 1] tensor and route tensors are flattened only across independent rows; all device/SSD leases are held
+// by the same native grouped expert node as text models. The adapter still chooses any final output dtype.
+inline ggml_tensor * llama_ssd_multihead_expert_graph_node(
+        ggml_context * ctx, ggml_backend_sched_t scheduler, ggml_backend_t cpu,
+        std::vector<std::unique_ptr<llama_ssd_cpu_sink_node>> & owned, llama_ssd_cpu_sink_runtime & runtime,
+        int32_t layer, const ssd_cpu_sink_activation & activation, int32_t per_head,
+        ggml_tensor * input, ggml_tensor * local, ggml_tensor * weights) {
+    const auto & layout = *runtime.layout.abi();
+    if (!input || !local || !weights || (input->type != GGML_TYPE_F32 && input->type != GGML_TYPE_BF16) ||
+            weights->type != GGML_TYPE_F32 || input->ne[0] != layout.latent || !ggml_are_same_shape(local, weights) ||
+            input->ne[1] != local->ne[1] || input->ne[2] != local->ne[2] || input->ne[3] != 1 ||
+            per_head <= 0 || per_head > layout.experts || input->ne[1] != layout.experts / per_head ||
+            layout.experts % per_head) {
+        throw std::runtime_error("invalid SSD multihead expert tensor or layout");
+    }
+    auto * ids = llama_ssd_flatten_head_expert_ids(ctx, local, per_head);
+    auto * x = input->type == GGML_TYPE_F32 ? input : ggml_cast(ctx, input, GGML_TYPE_F32);
+    auto * output = llama_ssd_expert_graph_node(ctx, scheduler, cpu, owned, runtime, layer, true, activation,
+        x, ids, weights);
+    return ggml_reshape_3d(ctx, output, input->ne[0], input->ne[1], input->ne[2]);
+}

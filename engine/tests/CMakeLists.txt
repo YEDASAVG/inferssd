@@ -133,6 +133,25 @@ add_test(NAME q2_0 COMMAND test-q2_0)
 set_property(TEST q2_0 PROPERTY LABELS unit)
 inferssd_ci_test(test-q2_0 q2_0)
 
+add_executable(test-diffusion-sampling test-diffusion-sampling.cpp
+    ../src/llama-diffusion-sampling.cpp ../src/models/magi2-preview-pipeline.cpp)
+target_compile_features(test-diffusion-sampling PRIVATE cxx_std_17)
+target_include_directories(test-diffusion-sampling PRIVATE ../src)
+target_link_libraries(test-diffusion-sampling PRIVATE ggml-cpu ggml-base)
+add_test(NAME diffusion_sampling COMMAND test-diffusion-sampling)
+set_property(TEST diffusion_sampling PROPERTY LABELS unit)
+inferssd_ci_test(test-diffusion-sampling diffusion_sampling)
+
+add_executable(test-magi2-preview-adapters test-magi2-preview-adapters.cpp
+    ../src/llama-diffusion-sampling.cpp ../src/models/magi2-preview-pipeline.cpp
+    ../src/models/magi2-preview-adapters.cpp)
+target_compile_features(test-magi2-preview-adapters PRIVATE cxx_std_17)
+target_include_directories(test-magi2-preview-adapters PRIVATE ../src)
+target_link_libraries(test-magi2-preview-adapters PRIVATE ggml-cpu ggml-base)
+add_test(NAME magi2_preview_adapters COMMAND test-magi2-preview-adapters)
+set_property(TEST magi2_preview_adapters PROPERTY LABELS unit)
+inferssd_ci_test(test-magi2-preview-adapters magi2_preview_adapters)
+
 # The queries answered before the parser loads backends (common_params_answer_query): the real parser, compiled here with
 # its backend loader turned into a tripwire, so the test needs no GPU. The parser's --license reads LICENSES, which
 # llama-common does not export from its DLL on Windows, so the test compiles its own copy.
@@ -257,6 +276,17 @@ add_test(NAME graph_lane COMMAND test-graph-lane)
 # Hosted Linux and Windows runners have no GPU for the lane; the test passes there without running it.
 if (APPLE)
     inferssd_ci_test(test-graph-lane graph_lane)
+endif()
+
+# The very same graph-lane reserve path with a CPU host-pointer import; no GPU or reads are needed.
+if (TARGET ggml-cpu)
+    add_executable(test-graph-lane-reserve ssd/test-graph-lane-reserve.cpp ../ggml/src/ggml-ssd/gpu/graph-lane.cpp)
+    target_compile_features(test-graph-lane-reserve PRIVATE cxx_std_17)
+    target_include_directories(test-graph-lane-reserve PRIVATE ../ggml/src)
+    target_link_libraries(test-graph-lane-reserve PRIVATE ggml-cpu ggml-ssd)
+    add_test(NAME graph_lane_reserve COMMAND test-graph-lane-reserve)
+    set_property(TEST graph_lane_reserve PROPERTY LABELS unit)
+    inferssd_ci_test(test-graph-lane-reserve graph_lane_reserve)
 endif()
 
 add_executable(test-ssd-gpu-contract ssd/test-ssd-gpu-contract.cpp)
@@ -429,7 +459,26 @@ if (TARGET ggml-ssd-host)
     inferssd_ci_test(test-ssd-cache-lease test-ssd-cache-lease)
 endif()
 
-# Linux only: the fixed-route oracle (GNU C) and the CUDA VRAM tier fixtures.
+# The GPU backend's grouped expert products and prefill engine against the CPU.
+# On Windows ggml-cuda.dll does not export these internal symbols: use a static
+# test build instead of exporting production internals. Both tests need an
+# owned GPU; run them explicitly, not in hosted ctest.
+if (TARGET ggml-cpu AND TARGET ssd-vram-tier
+        AND (CMAKE_SYSTEM_NAME STREQUAL "Linux" OR (WIN32 AND NOT BUILD_SHARED_LIBS AND NOT GGML_BACKEND_DL)))
+    add_executable(test-ssd-vram-mm ssd/test-ssd-vram-mm.cpp)
+    target_compile_features(test-ssd-vram-mm PRIVATE cxx_std_17)
+    target_include_directories(test-ssd-vram-mm PRIVATE ../ggml/src/ggml-cuda/ssd)
+    target_link_libraries(test-ssd-vram-mm PRIVATE ggml-cpu ggml-base ssd-vram-tier-gpu)
+    add_executable(test-ssd-vram-group ssd/test-ssd-vram-group.cpp)
+    target_compile_features(test-ssd-vram-group PRIVATE cxx_std_17)
+    target_include_directories(test-ssd-vram-group PRIVATE ../ggml/src ../ggml/src/ggml-cpu
+        ../ggml/src/ggml-cuda/ssd ../vendor)
+    target_link_libraries(test-ssd-vram-group PRIVATE ggml-ssd-host ggml-ssd-settings ggml-cpu ggml-base
+        ssd-vram-tier-gpu Threads::Threads ${CMAKE_DL_LIBS})
+    add_dependencies(test-ssd-vram-group ssd-vram-tier)
+endif()
+
+# Linux only: the fixed-route oracle (GNU C) and the remaining CUDA VRAM tier fixtures.
 if (TARGET ggml-cpu AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_executable(test-ssd-cpu-fixed-route ssd/test-cpu-fixed-route.cpp ssd/oracle/routed-math.c)
     target_compile_features(test-ssd-cpu-fixed-route PRIVATE cxx_std_17 c_std_11)
@@ -485,18 +534,6 @@ if (TARGET ggml-cpu AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
         target_link_libraries(test-ssd-vram-generic PRIVATE ggml-ssd-host ggml-cpu ggml-base ssd-vram-tier-gpu
             Threads::Threads ${CMAKE_DL_LIBS})
         add_dependencies(test-ssd-vram-generic ssd-vram-tier)
-        # The GPU backend's grouped-expert products against ggml's CPU MUL_MAT (owned GPU; not in ctest).
-        add_executable(test-ssd-vram-mm ssd/test-ssd-vram-mm.cpp)
-        target_compile_features(test-ssd-vram-mm PRIVATE cxx_std_17)
-        target_include_directories(test-ssd-vram-mm PRIVATE ../ggml/src/ggml-cuda/ssd)
-        target_link_libraries(test-ssd-vram-mm PRIVATE ggml-cpu ggml-base ssd-vram-tier-gpu)
-        # The tier's grouped prefill engine against the CPU lane, and its timing mode (owned GPU; not in ctest).
-        add_executable(test-ssd-vram-group ssd/test-ssd-vram-group.cpp)
-        target_compile_features(test-ssd-vram-group PRIVATE cxx_std_17)
-        target_include_directories(test-ssd-vram-group PRIVATE ../ggml/src ../ggml/src/ggml-cpu
-            ../ggml/src/ggml-cuda/ssd ../vendor)
-        target_link_libraries(test-ssd-vram-group PRIVATE ggml-ssd-host ggml-cpu ggml-base ssd-vram-tier-gpu Threads::Threads ${CMAKE_DL_LIBS})
-        add_dependencies(test-ssd-vram-group ssd-vram-tier)
         # Linux shared-library interposition keeps the cuBLAS failure fixture local to this executable.
         # Like the other CUDA fixtures, run explicitly on an owned GPU, not in hosted CPU ctest.
         if (BUILD_SHARED_LIBS)
@@ -724,12 +761,12 @@ if (TARGET ggml-cpu)
         add_executable(test-ssd-cpu-prefill-graph ssd/test-ssd-cpu-prefill-graph.cpp)
         target_compile_features(test-ssd-cpu-prefill-graph PRIVATE cxx_std_17)
         target_include_directories(test-ssd-cpu-prefill-graph PRIVATE ../src ../ggml/src ../ggml/src/ggml-cpu)
-        target_link_libraries(test-ssd-cpu-prefill-graph PRIVATE llama ggml-cpu)
+        target_link_libraries(test-ssd-cpu-prefill-graph PRIVATE llama ggml-cpu ggml-ssd-c0-store ggml-ssd-host)
         add_test(NAME ssd_cpu_prefill_graph COMMAND test-ssd-cpu-prefill-graph)
     endif()
     add_executable(test-ssd-cpu-prefill ssd/test-ssd-cpu-prefill.cpp)
     target_include_directories(test-ssd-cpu-prefill PRIVATE ../ggml/src ../ggml/src/ggml-cpu)
-    target_link_libraries(test-ssd-cpu-prefill PRIVATE ggml-ssd-host ggml-cpu ggml-base Threads::Threads)
+    target_link_libraries(test-ssd-cpu-prefill PRIVATE ggml-ssd-host ggml-ssd-settings ggml-ssd-c0-store ggml-cpu ggml-base ggml Threads::Threads)
     add_test(NAME ssd_cpu_prefill COMMAND test-ssd-cpu-prefill)
     # A manual x86 kernel benchmark; not on Windows, where ggml-cpu.dll does not export the kernels it calls.
     if (CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64" AND NOT WIN32)
@@ -954,6 +991,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_test(test-llama-archs NAME test-kv-cache-grow ARGS --kv-grow -s 42)
     llama_test(test-llama-archs NAME test-dsv41-engram-layouts ARGS --engram-layouts -s 42)
     llama_test(test-llama-archs NAME test-llama-archs-dense-ssd ARGS --dense-ssd -s 42)
+    llama_test(test-llama-archs NAME test-qwen35-layer62-export ARGS --qwen35-layer-export -s 42)
     # On the hosted macOS runner's paravirtual GPU it aborts on a MUL_MAT the Metal backend does not encode.
     if (NOT APPLE)
         inferssd_ci_test(test-llama-archs test-kv-cache-grow test-dsv41-engram-layouts test-llama-archs-dense-ssd)
@@ -1199,3 +1237,104 @@ if(TARGET ggml-ssd-c0-store AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     # The fixed extraction reference is test-only and never a production input.
     add_subdirectory(ssd/fixtures/c0-store ${CMAKE_CURRENT_BINARY_DIR}/ssd-store)
 endif()
+
+# Native MAGI-2 Stable Audio decoder graph primitives; GPU runs explicitly select a device.
+add_executable(test-magi2-audio-output
+    ssd/test-magi2-audio-output.cpp ../src/models/magi2-audio-output.cpp)
+target_compile_features(test-magi2-audio-output PRIVATE cxx_std_17)
+target_link_libraries(test-magi2-audio-output PRIVATE ggml ggml-cpu)
+add_test(NAME magi2_audio_output COMMAND test-magi2-audio-output)
+set_property(TEST magi2_audio_output PROPERTY LABELS unit)
+inferssd_ci_test(test-magi2-audio-output magi2_audio_output)
+
+add_executable(test-magi2-audio-pcm
+    ssd/test-magi2-audio-pcm.cpp ../src/models/magi2-audio-pcm.cpp)
+target_compile_features(test-magi2-audio-pcm PRIVATE cxx_std_17)
+add_test(NAME magi2_audio_pcm COMMAND test-magi2-audio-pcm)
+set_property(TEST magi2_audio_pcm PROPERTY LABELS unit)
+inferssd_ci_test(test-magi2-audio-pcm magi2_audio_pcm)
+
+if (LLAMA_SSD_STORE AND TARGET ggml-ssd-c0-store)
+    # Metadata topology is ordinary CI; real checkpoint execution is opt-in.
+    add_executable(test-magi2-audio-runtime ssd/test-magi2-audio-runtime.cpp
+        ../src/llama-impl.cpp ../src/models/magi2-audio-runtime.cpp
+        ../src/models/magi2-audio-decoder.cpp ../src/models/magi2-audio-source.cpp
+        ../src/models/magi2-audio-output.cpp ../src/models/magi2-audio-pcm.cpp)
+    target_compile_features(test-magi2-audio-runtime PRIVATE cxx_std_17)
+    target_compile_definitions(test-magi2-audio-runtime PRIVATE LLAMA_SSD_STORE=1)
+    target_include_directories(test-magi2-audio-runtime PRIVATE ../src ../include ../ggml/src ../ggml/src/ggml-cpu)
+    target_link_libraries(test-magi2-audio-runtime PRIVATE ggml ggml-cpu ggml-ssd ggml-ssd-c0-store ggml-ssd-host)
+    add_test(NAME magi2_audio_topology COMMAND test-magi2-audio-runtime)
+    set_property(TEST magi2_audio_topology PROPERTY LABELS unit)
+    inferssd_ci_test(test-magi2-audio-runtime magi2_audio_topology)
+endif()
+
+if (TARGET ggml-ssd-c0-store)
+    add_executable(test-magi2-turbo-output
+        ssd/test-magi2-turbo-output.cpp ../src/models/magi2-turbo-output.cpp)
+    target_compile_features(test-magi2-turbo-output PRIVATE cxx_std_17)
+    target_include_directories(test-magi2-turbo-output PRIVATE ../ggml/src)
+    target_link_libraries(test-magi2-turbo-output PRIVATE ggml ggml-cpu ggml-ssd-c0-store)
+    add_test(NAME magi2_turbo_output COMMAND test-magi2-turbo-output)
+    set_property(TEST magi2_turbo_output PROPERTY LABELS unit)
+    inferssd_ci_test(test-magi2-turbo-output magi2_turbo_output)
+
+    add_executable(test-magi2-turbo-decoder
+        ssd/test-magi2-turbo-decoder.cpp ../src/models/magi2-turbo-decoder.cpp
+        ../src/models/magi2-turbo-output.cpp ../src/models/magi2-turbo-windows.cpp)
+    target_compile_features(test-magi2-turbo-decoder PRIVATE cxx_std_17)
+    target_include_directories(test-magi2-turbo-decoder PRIVATE ../ggml/src)
+    target_link_libraries(test-magi2-turbo-decoder PRIVATE ggml ggml-cpu)
+    add_test(NAME magi2_turbo_decoder COMMAND test-magi2-turbo-decoder)
+    set_property(TEST magi2_turbo_decoder PROPERTY LABELS unit)
+    inferssd_ci_test(test-magi2-turbo-decoder magi2_turbo_decoder)
+
+    add_executable(test-magi2-turbo-windows
+        ssd/test-magi2-turbo-windows.cpp ../src/models/magi2-turbo-windows.cpp)
+    target_compile_features(test-magi2-turbo-windows PRIVATE cxx_std_17)
+    target_link_libraries(test-magi2-turbo-windows PRIVATE ggml ggml-cpu)
+    add_test(NAME magi2_turbo_windows COMMAND test-magi2-turbo-windows)
+    set_property(TEST magi2_turbo_windows PROPERTY LABELS unit)
+    inferssd_ci_test(test-magi2-turbo-windows magi2_turbo_windows)
+
+    # Real weights and native SSD admission, explicitly opt-in rather than CI.
+    if (LLAMA_SSD_STORE)
+        add_executable(test-magi2-turbo-runtime ssd/test-magi2-turbo-runtime.cpp ../src/llama-impl.cpp
+            ../src/models/magi2-turbo-runtime.cpp ../src/models/magi2-turbo-decoder.cpp
+            ../src/models/magi2-turbo-output.cpp ../src/models/magi2-turbo-windows.cpp)
+        target_compile_features(test-magi2-turbo-runtime PRIVATE cxx_std_17)
+        target_compile_definitions(test-magi2-turbo-runtime PRIVATE LLAMA_SSD_STORE=1)
+        target_include_directories(test-magi2-turbo-runtime PRIVATE ../src ../include ../ggml/src ../ggml/src/ggml-cpu)
+        target_link_libraries(test-magi2-turbo-runtime PRIVATE ggml ggml-cpu ggml-ssd ggml-ssd-c0-store ggml-ssd-host)
+    endif()
+endif()
+
+# Test the MAGI-2 model graph fragment directly against the native CPU backend.
+# Compile the same source as the llama model library (no private symbols exported).
+add_executable(test-magi2-attention
+    ssd/test-magi2-attention.cpp ../src/models/magi2-attention.cpp ../src/models/magi2-dense.cpp ../src/models/magi2-mhc.cpp)
+target_compile_features(test-magi2-attention PRIVATE cxx_std_17)
+target_link_libraries(test-magi2-attention PRIVATE ggml ggml-cpu)
+add_test(NAME magi2_attention COMMAND test-magi2-attention)
+
+if (LLAMA_SSD_STORE)
+    # The denoiser smoke always uses the public entry in production libllama.
+    # Extra internal source/schema assertions do not cross a Windows DLL.
+    add_executable(test-magi2-preview-model ssd/test-magi2-preview-model.cpp
+        ../examples/gguf-hash/deps/sha256/sha256.c)
+    target_compile_features(test-magi2-preview-model PRIVATE cxx_std_17)
+    target_include_directories(test-magi2-preview-model PRIVATE ../examples/gguf-hash/deps ../examples/gguf-hash/deps/sha256 ../vendor)
+    target_link_libraries(test-magi2-preview-model PRIVATE llama)
+    if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
+        target_compile_definitions(test-magi2-preview-model PRIVATE LLAMA_MAGI2_TEST_SCHEMA=1)
+        target_include_directories(test-magi2-preview-model PRIVATE ../src ../ggml/src ../ggml/src/ggml-cpu)
+        target_link_libraries(test-magi2-preview-model PRIVATE ggml-ssd ggml-ssd-c0-store)
+    endif()
+    add_test(NAME magi2_preview_model COMMAND test-magi2-preview-model)
+endif()
+
+# Opt-in parity with local Qwen3.5 vocabulary-only GGUF (no model weights).
+add_executable(test-magi2-preview-conditioning ssd/test-magi2-preview-conditioning.cpp)
+target_compile_features(test-magi2-preview-conditioning PRIVATE cxx_std_17)
+target_include_directories(test-magi2-preview-conditioning PRIVATE ../src)
+target_link_libraries(test-magi2-preview-conditioning PRIVATE llama)

@@ -42,7 +42,7 @@ struct vram_group_activation {
     float post_norm_eps;
 };
 // One route of a layer: the input row of its token and its routing weight. A group's routes are one expert's; their
-// rows ascend strictly (duplicate routes of a token are merged, their weights summed).
+// rows ascend. OAI BF16 preserves duplicate weights for individual rounding; other modes require unique rows.
 struct vram_group_route { int32_t row; float weight; };
 struct vram_group_geometry {
     uint64_t route_bytes;     // per route: the route list, host to device and in device memory
@@ -63,11 +63,13 @@ struct vram_group_layer_stats {
                                 // whatever the stream waited for between them: the copies they were ready after)
 };
 struct vram_group_compute_api {
-    uint32_t version, size;   // 4
+    uint32_t version, size;   // 5
     // An engine for `formats` expert formats of one geometry: format f has up of up_types[f], gate of gate_types[f]
-    // and down of down_types[f]. A reserve covers every one of them; each layer names its format at begin_layer.
+    // and down of down_types[f]. output_inner_roles[f] follows ssd_expert_format (null means all legacy).
+    // A reserve covers every one of them; each layer names its format at begin_layer.
     void * (*create)(int device, int latent, int hidden, int formats, const int32_t * up_types,
-                     const int32_t * gate_types, const int32_t * down_types, char * error, size_t error_size);
+                     const int32_t * gate_types, const int32_t * down_types, const uint32_t * output_inner_roles,
+                     char * error, size_t error_size);
     void (*destroy)(void *);
     // Buffers for passes of up to `rows` input rows and `routes` routes a layer (device and page-locked host memory,
     // the products' own reservations). Grows only; release frees all of it. A pass reserves once, before its first
