@@ -4335,10 +4335,14 @@ size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq
     GGML_UNUSED(seq_id);
 
     if (memory) {
+        const auto refusals = n_state_resource_refusals;
         try {
             memory->state_read(io, seq_id, flags);
         } catch (const llama_state_capacity_error &) {
-            ++n_state_resource_refusals;
+            // Device budget refusals are already counted by the commit callback.
+            if (n_state_resource_refusals == refusals) {
+                ++n_state_resource_refusals;
+            }
             throw;
         }
     }
