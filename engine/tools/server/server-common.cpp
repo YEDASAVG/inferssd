@@ -1139,7 +1139,15 @@ std::string server_turn_memory_restore(Messages & messages, const std::string & 
             (!msg.contains("content") || msg.at("content").is_null() || msg.at("content").is_string());
         const auto found = generated ? memory.by_key.find(turn_memory_key(source + context.str(), message_turn_key(msg)))
                                      : memory.by_key.end();
-        context.add(msg);
+        if (!source.empty() && json_value(msg, "role", std::string()) == "system") {
+            // Billing metadata is stripped during rendering and may rotate between turns.
+            // Keep the client-visible identifiers in the rest of the Desktop conversation.
+            json system = json::array({ msg });
+            server_strip_anthropic_billing_header(system);
+            context.add(system.front());
+        } else {
+            context.add(msg);
+        }
         if (found == memory.by_key.end()) {
             continue;
         }

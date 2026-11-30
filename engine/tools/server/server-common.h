@@ -320,7 +320,7 @@ json oaicompat_completion_params_parse(const json & body);
 // the request's "turn_context" (set by oaicompat_chat_params_parse): the turn is found after the same messages.
 void server_turn_memory_record(const common_chat_msg & msg, const std::string & context);
 
-// A local Responses conversation is keyed on the client's messages before either prompt layout rewrites them.
+// A local Desktop Responses conversation shares its client-visible history across prompt layouts.
 inline constexpr char SERVER_SOURCE_HISTORY[] = "__inferssd_source_turns";
 void server_restore_source_turns(json & body, std::vector<json> & messages);
 

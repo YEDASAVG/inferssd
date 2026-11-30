@@ -379,8 +379,15 @@ void move_scheduled_task_directory(json & req, std::string & tail) {
 }  // namespace
 
 json server_agent_native_request(const json & request, bool anthropic, bool declared_tools_only) {
-    return anthropic ? server_chat_convert_anthropic_to_oai(request) :
-                       server_chat_convert_responses_to_chatcmpl(request, {}, declared_tools_only);
+    auto result = anthropic ? server_chat_convert_anthropic_to_oai(request) :
+                              server_chat_convert_responses_to_chatcmpl(request, {}, declared_tools_only);
+    // Both Codex CLI layouts use the client-visible history. Keep declared-only conversion
+    // on the native fallback as well, including one chosen by the scheduler after tokenization.
+    if (!anthropic && server_identifier_env::current().windows && !result.contains(SERVER_SOURCE_HISTORY) &&
+            app_of(request, false) == "codex") {
+        server_restore_source_turns(result, result.at("messages").get_ref<json::array_t &>());
+    }
+    return result;
 }
 
 json server_agent_request(json req, bool anthropic, const std::string & directory, server_agent_profile_options * options) {
