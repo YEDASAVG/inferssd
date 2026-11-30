@@ -8,7 +8,8 @@
 // profile the result is exactly the regular Responses or Messages conversion.
 nlohmann::ordered_json server_agent_request(nlohmann::ordered_json request,
                                             bool                   anthropic,
-                                            const std::string &    directory);
+                                            const std::string &    directory,
+                                            bool *                 verify_desktop_stock = nullptr);
 
 json server_agent_chat_params(const json & request, bool anthropic, const std::string & directory,
                               const server_chat_params & opt, std::vector<raw_buffer> & files, bool & profiled,

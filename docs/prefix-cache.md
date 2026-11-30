@@ -127,6 +127,15 @@ version. Only a whole-field match replaces it with the canonical instruction pas
 last so adding one preserves the references of existing packs. Ordinary inputs need at least three quarters of the
 canonical instruction bytes to match reviewed passages at line boundaries.
 
+To preserve the original system text of several Desktop versions, use one
+`instructions_stock` passage per complete, reviewed Responses `instructions`
+string in a single companion. This format replaces all `instructions` and
+`instructions_alias` passages. Keep the original whitespace, including line endings.
+The producer and server select by exact whole-field equality. The selected text opens the public
+system turn verbatim, followed by the glossary for the active developer context. A customized
+stock string takes the native path. Generate a separate checkpoint for each stock and reasoning
+variant, passing independent producer and verification requests with the same stock and tool layout.
+
 Build the glossary and the producing request from public client defaults. Keep user skills, paths, permissions and
 private tool declarations out of the producing request. Use the same glossary during generation and serving. On Windows, run the one-shot producer with the same model and template settings as serving:
 
