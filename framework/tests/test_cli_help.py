@@ -12,7 +12,7 @@ def test_help_lists_every_command(capsys):
     with pytest.raises(SystemExit) as error:
         main(["--help"])
     text = " ".join(capsys.readouterr().out.split())
-    assert error.value.code == 0 and "{cli,serve,profile}" in text
+    assert error.value.code == 0 and "{cli,serve,profile,magi2-preview}" in text
     for line in ("chat in the terminal", "start the OpenAI-compatible API", "measure this machine"):
         assert line in text
 

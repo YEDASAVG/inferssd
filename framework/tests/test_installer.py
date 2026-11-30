@@ -214,7 +214,10 @@ def test_windows_installer_builds_the_preset_the_framework_looks_in():
     assert '"cmake --preset $preset$vulkan || exit /b 1"' in text
     assert '"cmake --build build-$preset --parallel $jobs --target $targets || exit /b 1"' in text
     # The same targets as the POSIX installer, the GPU memory probe only with CUDA.
-    assert "$targets = 'inferssd-server inferssd-cpuprobe inferssd-ssdprobe'" in text
+    assert (
+        "$targets = 'inferssd-server inferssd-cpuprobe inferssd-ssdprobe inferssd-magi2-preview'"
+        in text
+    )
     assert "$targets += ' inferssd-memprobe'" in text
     for name in ("INFERSSD_HOME", "INFERSSD_BIN_DIR", "INFERSSD_REF", "INFERSSD_JOBS"):
         assert name in text and name in INSTALLER.read_text()
