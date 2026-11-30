@@ -288,6 +288,10 @@ struct server_task {
         }
     }
 
+    static int completion_count(const json & data) {
+        return json_value(data, "n_cmpl", json_value(data, "n", 1));
+    }
+
     static task_params params_from_json_cmpl(
         const llama_vocab * vocab,
         const common_params & params_base,
@@ -392,6 +396,17 @@ struct server_task_result {
     }
     virtual json to_json() = 0;
     virtual ~server_task_result() = default;
+};
+
+// The queue chose the ordinary prompt after the reader was created. Replace the
+// decoder state before any visible slot-start, partial, or final result.
+struct server_task_result_layout : server_task_result {
+    task_result_state state;
+    explicit server_task_result_layout(const server_task & task) : state(task.create_state()) {
+        id = task.id;
+        index = task.index;
+    }
+    json to_json() override { GGML_ABORT("internal layout result"); }
 };
 
 // using shared_ptr for polymorphism of server_task_result
