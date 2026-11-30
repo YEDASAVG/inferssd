@@ -324,6 +324,36 @@ void llama_dsv4_comp_state::state_read(llama_io_read_i & io, llama_seq_id seq_id
     }
 }
 
+void llama_kv_cache_dsv4::state_check(llama_state_format_reader & io, llama_state_seq_flags flags) const {
+    io.write(&DSV4_STATE_MAGIC, sizeof(DSV4_STATE_MAGIC));
+    io.write(&DSV4_STATE_VERSION, sizeof(DSV4_STATE_VERSION));
+    const uint32_t mode = (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) ? DSV4_STATE_MODE_PARTIAL : DSV4_STATE_MODE_FULL;
+    io.write(&mode, sizeof(mode));
+    kv_raw->state_check(io, flags);
+    if (mode == DSV4_STATE_MODE_FULL) {
+        for (const auto * kv : { kv_csa.get(), kv_hca.get(), kv_lid.get() }) {
+            const uint32_t version = io.next_u32();
+            const uint32_t rows = io.next_u32();
+            if ((version != 1 && version != DSV4_K_CACHE_STATE_VER) || rows > kv->get_size_max() ||
+                (version == 1 && rows < kv->get_size())) {
+                throw std::runtime_error("incompatible compressed K-cache state");
+            }
+            const uint32_t streams = 1;
+            const auto layers = kv->get_layer_ids();
+            const uint32_t count = layers.size();
+            io.write(&streams, sizeof(streams));
+            io.write(&count, sizeof(count));
+            for (uint32_t il : layers) {
+                io.write(&il, sizeof(il));
+                dsv4_state_write_tensor_streams(io, kv->get_k_storage(il), kv->get_size_max(), rows, 0, streams);
+            }
+        }
+    }
+    for (const auto * compressor : { csa_state.get(), hca_state.get(), lid_state.get() }) {
+        compressor->state_write(io, 0, flags, { 0 });
+    }
+}
+
 void llama_kv_cache_dsv4::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
     state_write_until(io, seq_id, flags, seq_id >= 0 ? kv_raw->seq_pos_max(seq_id) : -1);
 }

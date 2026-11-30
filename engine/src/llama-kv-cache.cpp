@@ -2379,6 +2379,23 @@ ggml_cgraph * llama_kv_cache::build_graph_shift(llm_graph_result * res, llama_co
     return gf;
 }
 
+void llama_kv_cache::state_check(llama_state_format_reader & io, llama_state_seq_flags flags) const {
+    GGML_UNUSED(flags);
+    io.write(&n_stream, sizeof(n_stream));
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        const uint32_t cells = io.next_u32();
+        if (cells == 0) {
+            continue;
+        }
+        if (cells > get_size_max()) {
+            throw std::runtime_error("too many cells in sequence state");
+        }
+        io.cells(cells, 1, has_cell_ext() ? sizeof(llama_kv_cell_ext) : 0);
+        // One logical range has the same byte layout as the writer's possibly fragmented ranges.
+        state_write_data(io, { s, { { 0, cells } } });
+    }
+}
+
 void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
     state_write_range(io, seq_id, flags, std::numeric_limits<llama_pos>::min(), std::numeric_limits<llama_pos>::max());
 }

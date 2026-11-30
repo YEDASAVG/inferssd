@@ -149,6 +149,13 @@ struct server_prompt {
     // Empty for the base model. No key means the slot's state cannot be shared.
     std::optional<std::string> adapter_key = std::string();
     std::optional<ssd::platform::file_identity> prefix_identity;
+    // Checked section offsets belong to this file version and this server context.
+    struct format_checks {
+        const llama_context * ctx = nullptr;
+        std::optional<ssd::platform::file_identity> file;
+        std::unordered_map<size_t, bool> sections;
+    };
+    format_checks checked;
 
     size_t size() const {
         size_t res = file.empty() ? data.size() : file_data_size;
@@ -176,6 +183,7 @@ struct server_prompt {
             read_only,
             adapter_key,
             prefix_identity,
+            {},
         };
     }
 };
@@ -361,7 +369,8 @@ struct server_prompt_cache {
 
     // Read-only estimate for a new base-model request. Use the same admitted
     // entries and rollback/checkpoint rules as the subsequent slot restore.
-    size_t reusable_tokens(const server_tokens & tokens, common_context_seq_rm_type seq_rm_type);
+    size_t reusable_tokens(const server_prompt & slot, const server_tokens & tokens, int64_t slot_reuse,
+                           common_context_seq_rm_type seq_rm_type, llama_context * ctx);
 
     std::list<server_prompt> states; // least recently used first
 
@@ -453,7 +462,7 @@ private:
     // the cached prompt that lets the slot skip the most of tokens_new, if more than n_reuse_slot (end() if none),
     // with the checkpoint it starts from (nullptr for its whole state) and the tokens it lets the slot skip
     std::list<server_prompt>::iterator best_to_load(const server_prompt & prompt, const server_tokens & tokens_new,
-                                                    int64_t n_reuse_slot, common_context_seq_rm_type seq_rm_type,
+                                                    int64_t n_reuse_slot, common_context_seq_rm_type seq_rm_type, llama_context * ctx,
                                                     const server_prompt_checkpoint ** checkpoint, int64_t * n_tokens);
     enum class take_result { restored, stale_index, restore_failed };
     // A stale index has not changed the sequence. A failed restore may have overwritten it.
