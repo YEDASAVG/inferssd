@@ -590,8 +590,15 @@ static void test_desktop_profile() {
     req["instructions"] = aliased.back().text;
     auto canonical = req;
     canonical["instructions"] = base;
-    require(server_chat_convert_responses_to_chatcmpl(req, aliased) == server_chat_convert_responses_to_chatcmpl(canonical, aliased),
-            "known stock alias canonicalized before layout");
+    const auto layout_for = [&](const json & original) {
+        auto converted = server_chat_convert_responses_to_chatcmpl(original, aliased);
+        const auto ordinary = server_chat_convert_responses_to_chatcmpl(original);
+        require(converted.at(SERVER_SOURCE_HISTORY) == ordinary.at(SERVER_SOURCE_HISTORY),
+                "each client version retains its conversation identity across layouts");
+        converted.erase(SERVER_SOURCE_HISTORY); // the client-side history key is never rendered
+        return converted;
+    };
+    require(layout_for(req) == layout_for(canonical), "known stock alias canonicalized before layout");
     req["instructions"] = aliased.back().text + " My custom instructions.";
     require(server_chat_convert_responses_to_chatcmpl(req, aliased) == server_chat_convert_responses_to_chatcmpl(req),
             "customized alias preserved");
