@@ -105,6 +105,16 @@ def legacy_prefixes(engine: str) -> frozenset[tuple[int, str]]:
     return frozenset(entries)
 
 
+def tool_layout_options(path: Path, profile: dict, app: str) -> dict:
+    options = {}
+    for field in ("canonical_tool_order", "portable_tool_paths"):
+        if field in profile:
+            if type(profile[field]) is not bool or (field == "portable_tool_paths" and app != "claude-desktop"):
+                fail(f"{path}: invalid {field} for {app}")
+            options[field] = profile[field]
+    return options
+
+
 def desktop_profile(path: Path, item: dict) -> dict:
     """A reviewed public glossary, shared by both reasoning variants of the Windows Desktop pack."""
     if item["os"] != "windows" or item["app"] != "chatgpt-desktop" or path.stat().st_size > 512 * 1024:
@@ -135,7 +145,7 @@ def desktop_profile(path: Path, item: dict) -> dict:
             fail(f"{path}: invalid Desktop passage length")
     if not any(p["field"] == "instructions" for p in passages):
         fail(f"{path}: missing Desktop instructions")
-    return {"version": 1, "passages": passages}
+    return {"version": 1, "passages": passages, **tool_layout_options(path, profile, item["app"])}
 
 
 AGENT_PROFILE_APPS = {"codex", "claude-code", "claude-desktop"}
@@ -156,7 +166,8 @@ def agent_profile(path: Path, item: dict) -> dict:
             if (not isinstance(text, str) or not 32 <= len(text.encode()) <= 65536 or "[WiCi#" in text
                     or re.search(r"(?i)[A-Z]:[\\/]Users[\\/]|<environment_context>|<workspace_roots>", text)):
                 fail(f"{path}: invalid public passage")
-    return {k: doc[k] for k in ("version", "app", "base", "context")}
+    return {**{k: doc[k] for k in ("version", "app", "base", "context")},
+            **tool_layout_options(path, doc, item["app"])}
 
 
 def version_key(version: str) -> tuple[int, ...]:
