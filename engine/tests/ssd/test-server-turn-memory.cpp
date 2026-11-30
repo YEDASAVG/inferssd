@@ -5,9 +5,11 @@
 // turn, found by the messages before it, and never another turn's. Runs the server's own request steps on a fixture
 // template; no model is loaded.
 #include "server-common.h"
+#include "server-chat.h"
 #include "chat.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -86,6 +88,12 @@ static std::string think(const std::string & reasoning) { return "<think>" + rea
 
 int main() {
     try {
+        // The identifier environment can be selected on other test hosts too.
+#ifdef _WIN32
+        _putenv_s("INFERSSD_IDENTIFIERS_OS", "windows");
+#else
+        setenv("INFERSSD_IDENTIFIERS_OS", "windows", 1);
+#endif
         const fixture f;
         const std::string a1 = "The user wants the notes.";
         const std::string a2 = "I should check the notes again.";
@@ -130,6 +138,33 @@ int main() {
         // a turn after other messages than it was generated after is not that turn
         prompt = f.prompt(conversation(A, {sent_read(nullptr, "todo.md"), sent_read(nullptr)}));
         require(count(prompt, think(a2)) == 0, "a turn was found after other messages:\n" + prompt);
+
+        // Desktop rewrites leading instructions, but an assistant tool turn is
+        // still the same client-visible turn when a pinned slot or budget changes layouts.
+        const std::string base = "Follow these public desktop instructions for the shared test workspace.";
+        json raw = {{"instructions", base}, {"input", json::array({
+            {{"role","developer"},{"content","<app-context>\n# Codex desktop context\n</app-context>"}},
+            {{"role","user"},{"content","Read the notes in this workspace."}}})}};
+        const std::vector<server_desktop_passage> profile = {{"instructions", base, ""}};
+        auto parse = [&](const json & request, bool profiled) {
+            auto body = server_chat_convert_responses_to_chatcmpl(request, profiled ? profile : std::vector<server_desktop_passage>{});
+            std::vector<raw_buffer> files;
+            return oaicompat_chat_params_parse(body, f.opt, files);
+        };
+        const auto profiled = parse(raw, true);
+        require(profiled.at("prompt") != parse(raw, false).at("prompt"), "both Desktop layouts must be exercised");
+        common_chat_msg read;
+        read.role = "assistant";
+        read.reasoning_content = "Open the public notes after checking their name.";
+        read.tool_calls.push_back({"read_file", "{\"path\":\"notes.txt\"}", "call_fixture"});
+        server_turn_memory_record(read, profiled.at("turn_context").get<std::string>());
+        raw["input"].push_back({{"type","function_call"},{"name","read_file"},{"arguments","{ \"path\": \"notes.txt\" }"},{"call_id","call_fixture"}});
+        raw["input"].push_back({{"type","function_call_output"},{"call_id","call_fixture"},{"output","Done"}});
+        require(parse(raw, false).at("prompt").get<std::string>().find(think(read.reasoning_content)) != std::string::npos,
+                "ordinary tool continuation lost the profiled reasoning");
+        raw["input"][1]["content"] = "Read the notes in a different workspace.";
+        require(parse(raw, true).at("prompt").get<std::string>().find(read.reasoning_content) == std::string::npos,
+                "a distinct conversation recovered the generated reasoning");
 
         // A conversation still going on keeps its turns however many others come: each request restores them.
         // Others' turns of 1 MiB of reasoning, 80 of them (more than the memory keeps), and conversation A between.

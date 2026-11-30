@@ -13,6 +13,7 @@ struct llama_ubatch;
 class llama_batch_allocr;
 
 class llama_io_write_i;
+class llama_state_format_reader;
 class llama_io_read_i;
 
 struct llama_memory_params {
@@ -207,6 +208,9 @@ struct llama_memory_i {
     //
     // state write/read
     //
+
+    // Read only the native layout fields; never reserve cells, decode, or transfer tensors.
+    virtual void state_check(llama_state_format_reader & io, llama_state_seq_flags flags) const = 0;
 
     virtual void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const = 0;
     virtual void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) = 0;

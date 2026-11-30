@@ -5254,6 +5254,19 @@ size_t llama_state_seq_fwrite_at(llama_context * ctx, FILE * fp, llama_seq_id se
     return ctx->state_seq_fwrite_at(seq_id, fp, flags, n_tokens);
 }
 
+bool llama_state_seq_file_compatible(const llama_context * ctx, FILE * fp, size_t size, llama_state_seq_flags flags) {
+    if (!ctx || !ctx->get_memory() || !fp || !size) {
+        return false;
+    }
+    try {
+        llama_state_format_reader io(fp, size);
+        ctx->get_memory()->state_check(io, flags);
+        return io.n_bytes() == size;
+    } catch (const std::exception &) {
+        return false;
+    }
+}
+
 size_t llama_state_seq_fread_ext(llama_context * ctx, FILE * fp, llama_seq_id seq_id, llama_state_seq_flags flags) {
     ctx->synchronize();
 

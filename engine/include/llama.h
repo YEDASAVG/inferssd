@@ -962,6 +962,11 @@ extern "C" {
            llama_state_seq_flags   flags,
                          int32_t   n_tokens);
 
+    // Compare the native state at the current file position with this context. The
+    // caller supplies a validated section length. Only format metadata is read.
+    LLAMA_API bool llama_state_seq_file_compatible(
+            const struct llama_context * ctx, FILE * fp, size_t size, llama_state_seq_flags flags);
+
     LLAMA_API size_t llama_state_seq_fread_ext(
             struct llama_context * ctx,
                             FILE * fp,

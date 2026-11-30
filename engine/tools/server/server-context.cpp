@@ -950,12 +950,12 @@ public:
     // usage events for the host, or nullptr when INFERSSD_USAGE_DIR is unset
     const std::shared_ptr<server_usage_log> usage_log = server_usage_log::from_environment();
 
-    // A route holds an awake request while consulting the index. Wake can replace both cache and slots.
+    // Verify a freshly produced pack as it would be restored into a cold base-model slot.
     size_t reusable_tokens(const server_tokens & tokens) const {
         if (!prompt_cache || slots.empty() || !adapter_identities.empty()) {
             return 0;
         }
-        return prompt_cache->reusable_tokens(tokens, slots.front().cache_seq_rm_type);
+        return prompt_cache->reusable_tokens(server_prompt{}, tokens, 0, slots.front().cache_seq_rm_type, ctx);
     }
 
     // only after the main loop has stopped: the running tasks' counts go to their records, then every open
@@ -1590,7 +1590,7 @@ private:
     // The prompt takes the slot's cached token ids where its text continues them (server_tokens_reuse_text): a
     // follow-up whose history renders the previous reply back into other tokens then extends the slot's prompt
     // instead of parting from it inside the reply and prefilling the reply again.
-    void reuse_cached_text(const server_slot & slot, server_task & task) {
+    void reuse_cached_text(const server_slot & slot, server_task & task, bool report = true) {
         if (task.type != SERVER_TASK_TYPE_COMPLETION || !task.params.cache_prompt || task.tokens.has_mtmd ||
                 slot.prompt.tokens.has_mtmd || slot.prompt.tokens.empty()) {
             return;
@@ -1620,8 +1620,10 @@ private:
         } else if (task.n_conversation_prefix > int64_t(n_before)) {
             task.n_conversation_prefix = 0; // ends inside the replaced text: unknown
         }
-        SLT_INF(slot, "prompt text continues the cached tokens: shared %zu -> %zu of %zu cached tokens, prompt %zu -> %zu tokens\n",
-                n_before, n_after, slot.prompt.tokens.size(), task.tokens.size(), tokens.size());
+        if (report) {
+            SLT_INF(slot, "prompt text continues the cached tokens: shared %zu -> %zu of %zu cached tokens, prompt %zu -> %zu tokens\n",
+                    n_before, n_after, slot.prompt.tokens.size(), task.tokens.size(), tokens.size());
+        }
         task.tokens = server_tokens(tokens, false);
     }
 
@@ -1653,26 +1655,57 @@ private:
         return tokens.size() - cached;
     }
 
-    // Only the inference queue inspects live slots, for both count_tokens and generation.
-    bool prefers_native_layout(const server_task & task, const server_task_lora & task_lora, size_t & native_remaining) {
-        const auto & ordinary = task.native_prompt->tokens;
-        native_remaining = ordinary.size() - reusable_tokens(ordinary);
-        size_t expanded_remaining = task.tokens.size() - reusable_tokens(task.tokens);
-        for (auto & available : slots) {
-            if (!available.is_processing() && available.prompt_lora_can_reuse(task_lora)) {
-                drop_lost_kept_checkpoints(available);
-                native_remaining = std::min(native_remaining, remaining_prefill(available, ordinary));
-                expanded_remaining = std::min(expanded_remaining, remaining_prefill(available, task.tokens));
-            }
+    struct layout_cost {
+        size_t input;
+        size_t remaining;
+    };
+
+    layout_cost cost_of_layout(const server_tokens & candidate, const server_task_lora & task_lora) {
+        bool save;
+        auto * slot = rank_slot(candidate, task_lora, save, false);
+        if (!slot) {
+            return {candidate.size(), candidate.size()};
         }
-        return task.id_slot >= 0 || !task_lora.key || !task_lora.key->empty() ||
-                expanded_remaining == task.tokens.size() || expanded_remaining >= native_remaining;
+        const bool matching = slot->prompt_lora_can_reuse(task_lora);
+        server_task preview(SERVER_TASK_TYPE_COMPLETION);
+        const server_tokens * tokens = &candidate;
+        if (matching && task_lora.reuse_text && slot->prompt.tokens.get_common_prefix(candidate) < slot->prompt.tokens.size()) {
+            // Matching rendered text may retokenize a continuation using the cached reply's
+            // token boundaries. This only changes the preview, never the live slot.
+            preview.tokens = candidate.clone();
+            reuse_cached_text(*slot, preview, false);
+            tokens = &preview.tokens;
+        }
+        drop_lost_kept_checkpoints(*slot);
+        const size_t live = matching ? slot->prompt_reuse(*tokens) : 0;
+        size_t cached = live;
+        if (task_lora.key && consult_prompt_cache(*slot, *tokens, task_lora, save)) {
+            server_prompt empty;
+            empty.adapter_key = task_lora.key;
+            cached = std::max(live, prompt_cache->reusable_tokens(matching ? slot->prompt : empty, *tokens,
+                                                                  live, slot->cache_seq_rm_type, ctx));
+        }
+        return {tokens->size(), tokens->size() - std::min(cached, tokens->size() - 1)};
     }
 
-    server_slot * get_available_slot(server_task & task, const server_task_lora & task_lora) {
+    bool prefers_native_layout(const server_task & task, const server_task_lora & task_lora,
+                               size_t & native_remaining, size_t & input_count) {
+        const auto ordinary = cost_of_layout(task.native_prompt->tokens, task_lora);
+        native_remaining = ordinary.remaining;
+        if (task.id_slot >= 0 || !task_lora.key || !task_lora.key->empty()) {
+            input_count = ordinary.input;
+            return true;
+        }
+        const auto expanded = cost_of_layout(task.tokens, task_lora);
+        const bool native = expanded.remaining == expanded.input || expanded.remaining >= ordinary.remaining;
+        input_count = native ? ordinary.input : expanded.input;
+        return native;
+    }
+
+    server_slot * rank_slot(const server_tokens & candidate, const server_task_lora & task_lora, bool & save, bool report) {
         server_slot * ret = nullptr;
 
-        bool update_cache = false;
+        save = false;
 
         // find the slot that has at least n% prompt similarity
         if (ret == nullptr && slot_prompt_similarity != 0.0f) {
@@ -1692,7 +1725,7 @@ private:
                 }
 
                 // fraction of the Longest Common Prefix length with respect to the input prompt length
-                const float sim_cur = float(tokens.get_common_prefix(task.tokens)) / task.tokens.size();
+                const float sim_cur = float(tokens.get_common_prefix(candidate)) / candidate.size();
 
                 // select the current slot if the criteria match
                 if (sim_cur > sim_best && sim_cur > slot_prompt_similarity) {
@@ -1703,15 +1736,17 @@ private:
             }
 
             if (ret != nullptr) {
-                const float f_keep = (sim_best*task.tokens.size()) / ret->prompt.tokens.size();
+                const float f_keep = (sim_best*candidate.size()) / ret->prompt.tokens.size();
 
-                SLT_INF(*ret, "selected slot by LCP similarity, sim_best = %.3f (> %.3f thold), f_keep = %.3f\n",
-                        sim_best, slot_prompt_similarity, f_keep);
+                if (report) {
+                    SLT_INF(*ret, "selected slot by LCP similarity, sim_best = %.3f (> %.3f thold), f_keep = %.3f\n",
+                            sim_best, slot_prompt_similarity, f_keep);
+                }
 
                 // if we are about to lose the existing context, save it in the prompt cache
                 if (server_prompt_save_before_switch(f_keep, ret->cache_seq_rm_type,
-                        ret->prompt.tokens.get_common_prefix(task.tokens), ret->prompt.tokens.size())) {
-                    update_cache = true;
+                        ret->prompt.tokens.get_common_prefix(candidate), ret->prompt.tokens.size())) {
+                    save = true;
                 }
             }
         }
@@ -1734,12 +1769,26 @@ private:
             }
 
             if (ret != nullptr) {
-                SLT_INF(*ret, "selected slot by LRU, t_last = %" PRId64 "\n", t_last);
-
-                update_cache = true;
+                if (report) {
+                    SLT_INF(*ret, "selected slot by LRU, t_last = %" PRId64 "\n", t_last);
+                }
+                save = true;
             }
         }
 
+        return ret;
+    }
+
+    bool consult_prompt_cache(const server_slot & slot, const server_tokens & candidate,
+                              const server_task_lora & task_lora, bool save) const {
+        const bool needs_checkpoint = slot.cache_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL &&
+                slot.prompt.tokens.get_common_prefix(candidate) < slot.prompt.tokens.size();
+        return prompt_cache && (save || (task_lora.key && (!slot.prompt_lora_can_reuse(task_lora) || needs_checkpoint)));
+    }
+
+    server_slot * get_available_slot(server_task & task, const server_task_lora & task_lora) {
+        bool update_cache;
+        auto * ret = rank_slot(task.tokens, task_lora, update_cache, true);
         if (ret) {
             const bool matching_adapter = ret->prompt_lora_can_reuse(task_lora);
             if (matching_adapter && task_lora.reuse_text) {
@@ -1767,11 +1816,8 @@ private:
             // to its end or one of its checkpoints, so a cached prompt (a shared prefix, an earlier conversation) may
             // do better even when the slot's prompt is similar: look whenever the new prompt does not just extend the
             // slot's.
-            const bool look = cache_task && task_lora.key && matching_adapter && ret->cache_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL &&
-                tokens.get_common_prefix(task.tokens) < tokens.size();
             const bool adapter_change = cache_task && task_lora.key && !matching_adapter;
-
-            if (update_cache || look || adapter_change) {
+            if (cache_task && consult_prompt_cache(*ret, task.tokens, task_lora, update_cache)) {
                 SRV_WRN("%s", "updating prompt cache\n");
 
                 const int64_t t_start = ggml_time_us();
@@ -2795,8 +2841,15 @@ private:
                         break;
                     }
 
-                    size_t native_remaining = 0;
-                    if (task.native_prompt && prefers_native_layout(task, task_lora, native_remaining)) {
+                    // A busy slot may hold the best prefix. Keep both layouts until this
+                    // request can acquire a slot and compare it against the disk index.
+                    if (task.native_prompt && std::none_of(slots.begin(), slots.end(),
+                            [](const server_slot & available) { return !available.is_processing(); })) {
+                        queue_tasks.defer(std::move(task));
+                        break;
+                    }
+                    size_t native_remaining = 0, input_count = 0;
+                    if (task.native_prompt && prefers_native_layout(task, task_lora, native_remaining, input_count)) {
                         use_native_prompt(task);
                     }
                     server_slot * slot = id_slot != -1 ? get_slot_by_id(id_slot) : get_available_slot(task, task_lora);
@@ -2880,8 +2933,7 @@ private:
                         size_t native_remaining;
                         auto count = std::make_unique<server_task_result_count_layout>();
                         count->id = task.id;
-                        count->n_tokens = prefers_native_layout(task, task_lora, native_remaining)
-                                ? task.native_prompt->tokens.size() : task.tokens.size();
+                        prefers_native_layout(task, task_lora, native_remaining, count->n_tokens);
                         queue_results.send(std::move(count));
                     }
                 } break;

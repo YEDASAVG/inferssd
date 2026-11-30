@@ -4,6 +4,7 @@ import base64
 import json
 import requests
 import shutil
+import struct
 import subprocess
 import time
 
@@ -160,6 +161,32 @@ def test_windows_agent_profile_context_limit(tmp_path, monkeypatch):
     warm = usage()
     assert warm["input_tokens"] + warm["cache_read_input_tokens"] == original
     assert warm["cache_read_input_tokens"] >= original - 1
+
+    # A partial live match keeps enough of the slot that generation skips the
+    # disk lookup. Use the producer's real token IDs to warm that exact prefix.
+    server.stop()
+    server.start()
+    with next(staging.glob("*.prompt")).open("rb") as checkpoint:
+        _, _, fingerprint_size = struct.unpack("<III", checkpoint.read(12))
+        checkpoint.seek(fingerprint_size, 1)
+        token_count, = struct.unpack("<I", checkpoint.read(4))
+        keep = min(token_count, expanded // 4)
+        tokens = list(struct.unpack(f"<{keep}i", checkpoint.read(4 * keep)))
+    primed = server.make_request("POST", "/completion", data={"prompt": tokens, "n_predict": 1, "id_slot": 0})
+    assert primed.status_code == 200, primed.body
+    assert count() == count() == original
+    partial = usage()
+    assert partial["input_tokens"] + partial["cache_read_input_tokens"] == original
+    assert 0 < partial["cache_read_input_tokens"] < original - 1
+
+    # Counting must reject an incompatible K tensor without attempting a restore.
+    server.stop()
+    monkeypatch.setenv("LLAMA_ARG_CACHE_TYPE_K", "f32")
+    server.start()
+    assert count() == count() == original
+    cold = usage()
+    assert cold["input_tokens"] == original
+    assert cold["cache_read_input_tokens"] == 0
 
     request["max_tokens"] = server.n_ctx - expanded + 1
     assert count() == original

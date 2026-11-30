@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "server-context.h"
+#include "inferssd/prompt-cache.h"
 #include "gguf.h"
 
 #include <algorithm>
@@ -220,6 +221,30 @@ static void save_completed_prefix(const common_params & params, std::optional<fl
     require(has_prompt_file(cache), "the completed prefix was not saved on slot reuse");
 }
 
+static void test_cold_state_format(common_params params) {
+    params.prefix_cache = params.cache_disk;
+    params.cache_disk.clear();
+    params.cache_ram_mib = 4;
+    const server_tokens tokens(make_prompt(3 + 'y'), false);
+    for (const auto key_type : { GGML_TYPE_F16, GGML_TYPE_F32 }) {
+        params.cache_type_k = key_type;
+        server_run run(params);
+        llama_context * ctx = run.server.get_llama_context();
+        char desc[256];
+        llama_model_desc(llama_get_model(ctx), desc, sizeof(desc));
+        server_prompt_cache index(0, 0);
+        index.use_prefix_dir(params.prefix_cache, "prefix-cache 1|" + server_model_files_identity({ params.model.path }) + "|" + desc);
+        const size_t expected = key_type == GGML_TYPE_F16 ? prefix_tokens : 0;
+        require(!index.states.empty(), "the saved native state must be present for both cache types");
+        for (int pass = 0; pass < 2; ++pass) {
+            require(index.reusable_tokens(server_prompt{}, tokens, 0, COMMON_CONTEXT_SEQ_RM_TYPE_PART, ctx) == expected,
+                    "cold admission must exclude incompatible serialized K types");
+            require(llama_memory_seq_pos_max(llama_get_memory(ctx), 0) < 0, "counting must leave the cold slot empty");
+        }
+        require_completion(first_token(run.server), expected, base_token, "generation must agree with cold admission");
+    }
+}
+
 static void test_import_replacement(common_params params, const fs::path & work) {
     fs::path source;
     for (const auto & item : fs::directory_iterator(params.cache_disk)) {
@@ -418,6 +443,7 @@ static void test_restart(const fs::path & work) {
     save_completed_prefix(params);
     require_completion(first_token(params), prefix_tokens, base_token,
             "restart did not restore the exact shared prefix for a different suffix");
+    test_cold_state_format(params);
     test_import_replacement(params, work);
 
     const fs::path adapter = work / "adapter.gguf";
