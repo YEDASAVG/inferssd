@@ -1323,6 +1323,7 @@ static std::vector<size_t> server_order_tools(json & tools, const std::vector<st
             kind = versioned_app;
         } else if (canonical && ((app == "codex" && name == "view_image") ||
                           (app == "claude-code" && name == "ScheduleWakeup") ||
+                          (app == "claude-desktop" && server == "mcp__scheduled-tasks") ||
                           (app == "chatgpt-desktop" && server_tool_mcp_server(name) == "mcp__cua_repl"))) {
             kind = optional_app;
         }
