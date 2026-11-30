@@ -4716,13 +4716,22 @@ server_routes::server_routes(const common_params & params, server_context & ctx_
 
 int server_context::build_desktop_prefix(common_params params) {
     try {
+        const bool native = !params.build_native_prefix.empty();
+        if (native == !params.build_desktop_prefix.empty() || (native && params.verify_prefix_with.empty())) {
+            throw std::invalid_argument("choose one offline layout; --build-native-prefix requires --verify-prefix-with");
+        }
         const auto destination = std::filesystem::u8path(params.cache_disk);
-        if (params.cache_disk.empty() || params.prefix_cache.empty() ||
+        if (params.cache_disk.empty() || (!native && params.prefix_cache.empty()) ||
                 (std::filesystem::exists(destination) && !std::filesystem::is_empty(destination))) {
             throw std::invalid_argument("specify --prefix-cache and an empty staging directory with --cache-disk");
         }
-        std::ifstream input(std::filesystem::u8path(params.build_desktop_prefix));
-        const auto request = json::parse(input);
+        const auto read_fixture = [](const std::string & path) {
+            std::ifstream input(std::filesystem::u8path(path), std::ios::binary);
+            if (!input) { throw std::invalid_argument("could not read offline prefix fixture: " + path); }
+            return json::parse(input);
+        };
+        const auto request = read_fixture(native ? params.build_native_prefix : params.build_desktop_prefix);
+        const bool anthropic = request.contains("messages");
         const auto profile_directory = params.prefix_cache;
         params.prefix_cache.clear(); // seed from scratch
         params.sleep_idle_seconds = -1;
@@ -4733,22 +4742,58 @@ int server_context::build_desktop_prefix(common_params params) {
         if (!impl->prompt_cache || !impl->prompt_cache->on_disk()) {
             throw std::runtime_error("producer needs a writable disk cache");
         }
-        std::vector<raw_buffer> files;
-        bool profiled = false;
-        const auto data = server_agent_chat_params(request, request.contains("messages"), profile_directory,
-                                                  impl->chat_params, files, profiled);
-        if (!profiled) {
-            throw std::invalid_argument("fixture did not match a supported Windows prefix profile");
+        const auto render = [&](const json & fixture) {
+            if (fixture.contains("messages") != anthropic) {
+                throw std::invalid_argument("use the same protocol for both offline fixtures");
+            }
+            std::vector<raw_buffer> files;
+            json data;
+            if (native) {
+                auto body = anthropic ? server_chat_convert_anthropic_to_oai(fixture) :
+                                        server_chat_convert_responses_to_chatcmpl(fixture);
+                data = oaicompat_chat_params_parse(body, impl->chat_params, files);
+            } else {
+                bool profiled = false;
+                data = server_agent_chat_params(fixture, anthropic, profile_directory, impl->chat_params, files, profiled);
+                if (!profiled) { throw std::invalid_argument("fixture did not match a supported Windows prefix profile"); }
+            }
+            auto ids = tokenize_chat_prompt(impl->vocab, data);
+            auto boundaries = server_prompt_points_of(impl->vocab, data, ids);
+            if (!files.empty() || !boundaries.n_shared || size_t(boundaries.n_shared) > ids.size()) {
+                throw std::invalid_argument("fixture needs a text-only shared system turn");
+            }
+            return std::make_pair(std::move(ids), std::move(boundaries));
+        };
+        auto [tokens, points] = render(request);
+        if (!params.verify_prefix_with.empty()) {
+            const auto verification = read_fixture(params.verify_prefix_with);
+            if (verification == request) {
+                throw std::invalid_argument("supply separate, independently scrubbed producer fixtures");
+            }
+            const auto [other, bounds] = render(verification);
+            const int64_t common = std::mismatch(tokens.begin(), tokens.end(), other.begin(), other.end()).first - tokens.begin();
+            const auto safe_end = [](const server_prompt_points & p, int64_t n) {
+                return n == p.n_shared || std::binary_search(p.branch.begin(), p.branch.end(), n);
+            };
+            int64_t shared = 0;
+            for (const int64_t n : points.branch) {
+                if (n <= points.n_shared && n <= bounds.n_shared && n <= common && safe_end(bounds, n)) {
+                    shared = std::max(shared, n);
+                }
+            }
+            if (points.n_shared <= bounds.n_shared && points.n_shared <= common && safe_end(bounds, points.n_shared)) {
+                shared = points.n_shared;
+            }
+            if (shared < 64) {
+                throw std::invalid_argument("fixtures do not share a restorable system or tool-group boundary");
+            }
+            points.n_shared = shared;
         }
-        const auto tokens = tokenize_chat_prompt(impl->vocab, data);
-        auto points = server_prompt_points_of(impl->vocab, data, tokens);
-        if (!files.empty() || !points.n_shared || points.n_shared >= impl->get_slot_n_ctx()) {
-            throw std::invalid_argument("fixture needs a text-only shared turn that fits the slot");
-        }
-
-        // Submit exactly the public turn. The private suffix and sampled token are never decoded.
-        // Keep tool-group checkpoints inside that turn, including on recurrent/sliding-window models.
         const size_t shared = points.n_shared;
+        if (shared >= size_t(impl->get_slot_n_ctx())) {
+            throw std::invalid_argument("public prefix does not fit the slot");
+        }
+        // Submit only the system or tool-group prefix. Neither fixture's user turn is evaluated.
         points.n_context = 0;
         points.context_branch.clear();
         points.branch.erase(std::lower_bound(points.branch.begin(), points.branch.end(), points.n_shared), points.branch.end());

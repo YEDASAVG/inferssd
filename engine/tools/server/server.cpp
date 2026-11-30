@@ -121,7 +121,7 @@ int main(int argc, char ** argv) {
         return status;
     }
 
-    if (!params.build_desktop_prefix.empty()) {
+    if (!params.build_desktop_prefix.empty() || !params.build_native_prefix.empty() || !params.verify_prefix_with.empty()) {
         return ctx_server.build_desktop_prefix(params);
     }
 

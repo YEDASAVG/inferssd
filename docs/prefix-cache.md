@@ -139,7 +139,18 @@ when producing the pack. The offline prefill stops at tool-group boundaries, and
 states travel inside the shared prefix file so that adding tools can restore an earlier boundary.
 
 The fixture may be a Codex or Desktop Responses request or a Claude Messages request.
-The producer opens no HTTP listener and prefills only the public system turn. Inspect the staged checkpoint tokens before
+
+For the ordinary layout selected under a tight output budget, use the production template and a pair of
+reviewed fixtures from different user environments, with only public tool definitions and stock instructions:
+
+    inferssd-server -m MODEL.gguf --cache-disk EMPTY_STAGING_DIR --build-native-prefix public-A.json --verify-prefix-with public-B.json
+
+The profiled producer also accepts `--verify-prefix-with`. Both requests are rendered and tokenized. The producer
+keeps the last common system or tool-group boundary before their first difference and before either user turn.
+Use distinct homes, permissions and plugin catalogs. Identical private content in both fixtures can pass this
+comparison, so each fixture still requires publisher review.
+
+It opens no HTTP listener and prefills only the public system turn. Inspect the staged checkpoint tokens before
 publishing. Serving compares the remaining prefill for both layouts against the active cache. An explicit reply
 budget must fit, and an uncapped reply keeps at least the ordinary layout's available space. Changing the rendered glossary requires new checkpoints.
 
