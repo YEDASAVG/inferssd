@@ -1340,9 +1340,14 @@ int main(int argc, char ** argv) {
     ggml_time_init();
     fixture_inputs inputs;
     try {
+        if (argc == 2 && std::strcmp(argv[1], "--ordered-bf16-pairs") == 0) {
 #ifdef SSD_ORDERED_BF16_NEON_PAIR
-        if (argc == 1) { test_ordered_bf16_pairs(); }
+            test_ordered_bf16_pairs();
+            return 0;
+#else
+            throw test_resources::unavailable("ordered BF16 pair requires Apple arm64 without fast math");
 #endif
+        }
         if (argc == 2 && std::string(argv[1]) == "--nvfp4") {
             test_resources::cpu_participants(1, 1);
             test_resources::io_ring();
@@ -1378,7 +1383,7 @@ int main(int argc, char ** argv) {
             else if (arg == "--cache-lifecycle") { cache_lifecycle = true; }
             else if (arg == "--cache-retention") { cache_retention = true; }
             else if (arg == "--cache-prefill-read") { cache_prefill_read = true; }
-            else { throw std::runtime_error("usage: test-ssd-cpu-prefill [--cache-lifecycle] [--threads N --ring-experts N] [--fixture KEY=VALUE] [--real-pack FILE --fixture-prefix PREFIX --start-token N --tokens 1..64 --mode grouped|per-token|both --warmup N --repeats N --jsonl FILE] or --checkpoint-expert-manifest FILE --checkpoint-expert-prefix PREFIX [--checkpoint-expert-layer ID] [--checkpoint-expert-full-preview-layout] [--checkpoint-expert-telemetry FILE]"); }
+            else { throw std::runtime_error("usage: test-ssd-cpu-prefill [--ordered-bf16-pairs] [--cache-lifecycle] [--threads N --ring-experts N] [--fixture KEY=VALUE] [--real-pack FILE --fixture-prefix PREFIX --start-token N --tokens 1..64 --mode grouped|per-token|both --warmup N --repeats N --jsonl FILE] or --checkpoint-expert-manifest FILE --checkpoint-expert-prefix PREFIX [--checkpoint-expert-layer ID] [--checkpoint-expert-full-preview-layout] [--checkpoint-expert-telemetry FILE]"); }
         }
         require(o.threads >= 2 && o.threads <= 128 && o.ring >= 1 && o.ring <= 32 &&
                 o.repeats >= 1 && o.repeats <= 1000 && o.warmup >= 0 && o.warmup <= 1000, "invalid thread/ring/repeat count");
