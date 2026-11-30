@@ -17,6 +17,7 @@ using for_each_parameter = void (*)(const json &,
 struct services { render apply; for_each functions; for_each_parameter parameters; };
 // Build an optional variant of the loaded GGUF tool template. Other callers retain the native template.
 std::unique_ptr<common_chat_template> windows_agent_tool_template(const common_chat_template & native);
+json compact_parameter_schema(const json & schema);
 void configure_muse_caps(common_chat_template *, common_chat_template *);
 // Template variables that keep a sent assistant message rendering the same whatever follows it; set before the
 // launch's and the request's own kwargs, which override them.

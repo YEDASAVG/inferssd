@@ -1434,6 +1434,8 @@ json oaicompat_chat_params_parse(
     body.erase(SERVER_DESKTOP_PROFILE);
     const bool canonical_order = !app.empty() && json_value(body, SERVER_CANONICAL_TOOL_ORDER, false);
     body.erase(SERVER_CANONICAL_TOOL_ORDER);
+    const bool compact_schemas = canonical_order && json_value(body, SERVER_COMPACT_TOOL_SCHEMAS, false);
+    body.erase(SERVER_COMPACT_TOOL_SCHEMAS);
     const auto tool_groups = has_tools ? server_order_tools(tools, custom_tools, app, canonical_order) : std::vector<size_t>{};
     auto stream = json_value(body, "stream", false);
     auto tool_choice = json_value(body, "tool_choice", std::string("auto"));
@@ -1555,6 +1557,7 @@ json oaicompat_chat_params_parse(
 
     common_chat_templates_inputs inputs;
     inputs.windows_agent_layout  = canonical_order;
+    inputs.compact_tool_schemas  = compact_schemas;
     inputs.messages              = common_chat_msgs_parse_oaicompat(messages);
     inputs.tools                 = common_chat_tools_parse_oaicompat(tools);
     inputs.tool_choice           = common_chat_tool_choice_parse_oaicompat(tool_choice);

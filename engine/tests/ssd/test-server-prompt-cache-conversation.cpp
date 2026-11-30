@@ -11,6 +11,7 @@
 #include <fstream>
 #include <chrono>
 #include "server-common.h"
+#include "inferssd/chat-templates.h"
 #include "server-task.h"
 #include "inferssd/identifiers.h"
 #include "server-prompt-cache-fixture.h"
@@ -763,6 +764,25 @@ static void test_chatgpt_detail_modes_share_the_context() {
             "and part where the data starts: " + prompt_prose.substr(at_prose));
 }
 
+static void test_compact_schema_display() {
+    using inferssd::chat::compact_parameter_schema;
+    const json schema = {
+        {"type", "object"}, {"$schema", "https://json-schema.org/draft/2020-12/schema"},
+        {"properties", {{"level", {{"type", "number"}, {"minimum", 0}}}, {"name", {{"type", "string"}, {"description", "Display name"}}}}},
+        {"required", {"name"}}, {"additionalProperties", false},
+    };
+    const auto display = compact_parameter_schema(schema);
+    require(display == json::array({"object", {{"level", schema["properties"]["level"]},
+            {"!name", json::array({"string", "Display name"})}}, {{"additionalProperties", false}, {"$D", true}}}),
+            "the shorthand keeps every property constraint, dialect, description and required name");
+    auto tricky = schema;
+    tricky["properties"]["!name"] = true;
+    require(compact_parameter_schema(tricky) == tricky, "literal ! keys keep their ordinary JSON Schema spelling");
+    tricky = schema;
+    tricky["required"] = {"unlisted"};
+    require(compact_parameter_schema(tricky) == tricky, "required keys without a listed property remain exact");
+}
+
 static void test_profile_tool_layout(const std::filesystem::path & directory, const json & codex, const json & chatgpt,
                                      const json & cli, const json & desktop) {
     for (const char * file : {"windows-codex-prefix.json", "windows-desktop-profile.json",
@@ -876,6 +896,22 @@ static void test_profile_tool_layout(const std::filesystem::path & directory, co
             require(reply.tool_calls.size() == 1 && reply.tool_calls[0].name == "mcp__records__read_15_batch" &&
                     json::parse(reply.tool_calls[0].arguments).at("records").at(0).at("type") == "delta",
                     std::string(name) + " dispatches the native call with its nested argument");
+            auto compact_req = server_agent_request(req, anthropic, directory.u8string());
+            compact_req[SERVER_COMPACT_TOOL_SCHEMAS] = true;
+            std::vector<raw_buffer> files;
+            const auto compact = oaicompat_chat_params_parse(compact_req, opt, files);
+            const auto & displayed = compact.at("prompt").get_ref<const std::string &>();
+            if (parser.format == COMMON_CHAT_FORMAT_PEG_GEMMA4) {
+                const auto legend = displayed.find("a string denotes a type-only schema");
+                const auto encoded_schema = inferssd::chat::compact_parameter_schema(schema).dump();
+                require(legend < displayed.find("ReadRecords") && displayed.find(encoded_schema) != std::string::npos,
+                        "Gemma renders the field legend and complete schema in shorthand");
+            } else {
+                require(displayed == prompt, "Qwen uses its native JSON tool schema with this companion flag");
+            }
+            require(compact.at("chat_parser") == full.at("chat_parser") &&
+                    json_value(compact, "grammar", std::string()) == json_value(full, "grammar", std::string()),
+                    "display-only schema shorthand preserves the native tool-call parser and grammar");
         }
     }
 }
@@ -1039,6 +1075,7 @@ static void test_windows_agent_profiles() {
 }
 
 int main() {
+    test_compact_schema_display();
     try {
         test_windows_agent_profiles();
         test_supersedes();

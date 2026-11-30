@@ -2266,6 +2266,12 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
         tmpls->windows_agent_tools : tmpls->template_tool_use;
     const auto & tmpl = params.tools.is_array() && tool_tmpl ? *tool_tmpl : *tmpls->template_default;
     const auto & src        = tmpl.source();
+    if (inputs.compact_tool_schemas && &tmpl == tmpls->windows_agent_tools.get() &&
+        src.find("tool_data.compact_schema") != std::string::npos) {
+        for (auto & tool : params.tools) {
+            tool["compact_schema"] = inferssd::chat::compact_parameter_schema(tool.at("function").at("parameters"));
+        }
+    }
     const auto & caps       = tmpl.original_caps();
     params.messages         = render_message_to_json(inputs.messages, tmpl.original_caps());
     params.tool_choice      = inputs.tool_choice;

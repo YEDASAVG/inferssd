@@ -5,10 +5,66 @@
 #include "../json-schema-to-grammar.h"
 #include "../log.h"
 #include <algorithm>
+#include <set>
 #include <string>
 #include <vector>
 
 namespace inferssd { namespace chat {
+// Compact only unambiguous shapes. Keep the original schema for validators and grammar builders.
+json compact_parameter_schema(const json & schema) {
+    if (!schema.is_object() || !schema.contains("type") || !schema.at("type").is_string()) {
+        return schema;
+    }
+    const auto & type = schema.at("type");
+    if (schema.size() == 1) {
+        return type;
+    }
+    if (schema.size() == 2 && schema.contains("description") && schema.at("description").is_string()) {
+        return json::array({type, schema.at("description")});
+    }
+    if (type != "object" || !schema.contains("properties") || !schema.at("properties").is_object()) {
+        return schema;
+    }
+    const auto & properties = schema.at("properties");
+    std::set<std::string> required;
+    if (schema.contains("required")) {
+        if (!schema.at("required").is_array()) {
+            return schema;
+        }
+        for (const auto & name : schema.at("required")) {
+            if (!name.is_string() || !properties.contains(name.get_ref<const std::string &>()) ||
+                !required.insert(name.get<std::string>()).second) {
+                return schema;
+            }
+        }
+    }
+    json fields = json::object();
+    for (const auto & [key, value] : properties.items()) {
+        if (!key.empty() && key.front() == '!') {
+            return schema;
+        }
+        fields[required.count(key) ? "!" + key : key] = compact_parameter_schema(value);
+    }
+    json other = schema;
+    other.erase("type");
+    other.erase("properties");
+    if (!required.empty()) {
+        other.erase("required");
+    }
+    if (other.contains("$D")) {
+        return schema;
+    }
+    if (other.contains("$schema") && other.at("$schema") == "https://json-schema.org/draft/2020-12/schema") {
+        other.erase("$schema");
+        other["$D"] = true;
+    }
+    json result = json::array({"object", std::move(fields)});
+    if (!other.empty()) {
+        result.push_back(std::move(other));
+    }
+    return result;
+}
+
 std::unique_ptr<common_chat_template> windows_agent_tool_template(const common_chat_template & native) {
     std::string src = native.source();
     // Qwen3.6 merges the public glossary and the private context *after* all declarations.
@@ -65,7 +121,18 @@ std::unique_ptr<common_chat_template> windows_agent_tool_template(const common_c
         if (at == std::string::npos || src.find("'<|tool_call>call:'") == std::string::npos) {
             return nullptr;
         }
-        src.replace(at, params.size(), "{%- if params is defined -%},parameters:{{- params | tojson(separators=[',', ':']) -}}{%- endif -%}");
+        const std::string loop = "{%- for tool in tools %}";
+        const bool can_show_legend = src.find(loop) != std::string::npos;
+        const std::string parameters = can_show_legend ?
+            "(tool_data.compact_schema if tool_data.compact_schema is defined else params)" : "params";
+        src.replace(at, params.size(), "{%- if params is defined -%},parameters:{{- " + parameters +
+                                       " | tojson(separators=[',', ':']) -}}{%- endif -%}");
+        if (can_show_legend) {
+            src.insert(src.find(loop),
+                "{%- if tools[0].compact_schema is defined -%}{{- 'Tool parameters: a string denotes a type-only schema. "
+                "[type,description] adds a description. [object,property map,other keywords?] denotes an object; "
+                "! marks required properties, $D denotes the 2020-12 JSON Schema dialect. Other schemas use ordinary JSON Schema.\n' -}}{%- endif -%}");
+        }
     }
     return std::make_unique<common_chat_template>(src, native.bos_token(), native.eos_token());
 }
