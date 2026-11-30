@@ -765,10 +765,32 @@ static void test_windows_agent_profiles() {
     invalid["version"] = 1.0;
     std::ofstream(dir / "windows-codex-prefix.json") << invalid.dump();
     const auto request = make_request(skill, perms);
-    require(server_agent_request(request, false, dir.u8string()) == server_chat_convert_responses_to_chatcmpl(request),
+    const auto native = server_agent_request(request, false, {});
+    require(server_agent_request(request, false, dir.u8string()) == native,
             "a non-integer profile version uses the native layout");
     std::ofstream(dir / "windows-codex-prefix.json") << profile.dump();
     const auto a = server_agent_request(make_request(skill,perms),false,dir.u8string());
+    require(a.at(SERVER_SOURCE_HISTORY) == native.at(SERVER_SOURCE_HISTORY),
+            "the native and profiled Codex CLI paths share the same client-visible history");
+    common_chat_msg read;
+    read.role = "assistant";
+    read.reasoning_content = "Check the requested file first.";
+    read.tool_calls.push_back({"inspect", "{ \"file\": \"notes.md\" }", "cli-history"});
+    const auto & key = a.at(SERVER_SOURCE_HISTORY).get_binary();
+    server_turn_memory_record(read, std::string(key.begin(), key.end()));
+    auto continuation = request;
+    continuation["input"].push_back({{"type","function_call"},{"name","inspect"},{"arguments","{\"file\":\"notes.md\"}"},{"call_id","cli-history"}});
+    continuation["input"].push_back({{"type","function_call_output"},{"call_id","cli-history"},{"output","done"}});
+    for (const auto & directory : {std::string(), dir.u8string()}) {
+        const auto converted = server_agent_request(continuation, false, directory);
+        const auto & turns = converted.at("messages");
+        const auto assistant = std::find_if(turns.begin(), turns.end(), [](const auto & turn) {
+            return turn.value("role", "") == "assistant";
+        });
+        require(assistant != turns.end() && assistant->value("reasoning_content", "") == read.reasoning_content &&
+                assistant->at("tool_calls")[0].at("function").at("arguments") == read.tool_calls[0].arguments,
+                "Codex CLI restores the generated tool turn with and without its pack");
+    }
     const auto b = server_agent_request(make_request(private_skill,perms),false,dir.u8string());
     require(a.value(SERVER_AGENT_PREFIX_APP,std::string())=="codex" && a["messages"][0]==b["messages"][0],
             "the stock passages are shared across users");

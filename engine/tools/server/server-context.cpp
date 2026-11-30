@@ -4496,7 +4496,7 @@ json server_routes::select_agent_layout(const json & raw, bool anthropic, bool c
             return false;
         }
         server_tokens expanded(tokenize_chat_prompt(ctx_server.vocab, candidate), false);
-        auto native = anthropic ? server_chat_convert_anthropic_to_oai(raw) : server_chat_convert_responses_to_chatcmpl(raw);
+        auto native = server_agent_request(raw, anthropic, {});
         std::vector<raw_buffer> native_files;
         auto preview = native;
         const auto plain_data = oaicompat_chat_params_parse(preview, meta->chat_params, native_files, false);

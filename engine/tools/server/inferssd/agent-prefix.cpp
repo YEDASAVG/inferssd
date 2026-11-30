@@ -330,14 +330,21 @@ void normalize_claude_tool_search(json & req) {
 }  // namespace
 
 json server_agent_request(json req, bool anthropic, const std::string & directory) {
-    const auto convert = [&](const json & body) {
-        return anthropic ? server_chat_convert_anthropic_to_oai(body) : server_chat_convert_responses_to_chatcmpl(body);
-    };
     req.erase(SERVER_AGENT_PREFIX_APP);
-    if (directory.empty() || !server_identifier_env::current().windows) {
+    const bool windows = server_identifier_env::current().windows;
+    const auto app = windows ? app_of(req, anthropic) : std::string();
+    const auto convert = [&](const json & body) {
+        auto result = anthropic ? server_chat_convert_anthropic_to_oai(body) : server_chat_convert_responses_to_chatcmpl(body);
+        // Codex CLI has two layouts as well. Its native, profiled and fallback
+        // paths all use the same client-visible turns, even without an installed pack.
+        if (app == "codex" && !result.contains(SERVER_SOURCE_HISTORY)) {
+            server_restore_source_turns(result, result.at("messages").get_ref<json::array_t &>());
+        }
+        return result;
+    };
+    if (directory.empty() || !windows) {
         return convert(req);
     }
-    const auto app = app_of(req, anthropic);
     if (app.empty()) {
         if (!anthropic) {
             auto doc = read_profile_json(directory, "windows-desktop-profile.json");
@@ -473,7 +480,6 @@ json server_agent_chat_params(const json & request, bool anthropic, const std::s
     }
     profiled = false;
     files.clear();
-    auto original = anthropic ? server_chat_convert_anthropic_to_oai(request) :
-                                server_chat_convert_responses_to_chatcmpl(request);
+    auto original = server_agent_request(request, anthropic, {});
     return oaicompat_chat_params_parse(original, opt, files);
 }
