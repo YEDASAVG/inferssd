@@ -1653,6 +1653,22 @@ private:
         return tokens.size() - cached;
     }
 
+    // Only the inference queue inspects live slots, for both count_tokens and generation.
+    bool prefers_native_layout(const server_task & task, const server_task_lora & task_lora, size_t & native_remaining) {
+        const auto & ordinary = task.native_prompt->tokens;
+        native_remaining = ordinary.size() - reusable_tokens(ordinary);
+        size_t expanded_remaining = task.tokens.size() - reusable_tokens(task.tokens);
+        for (auto & available : slots) {
+            if (!available.is_processing() && available.prompt_lora_can_reuse(task_lora)) {
+                drop_lost_kept_checkpoints(available);
+                native_remaining = std::min(native_remaining, remaining_prefill(available, ordinary));
+                expanded_remaining = std::min(expanded_remaining, remaining_prefill(available, task.tokens));
+            }
+        }
+        return task.id_slot >= 0 || !task_lora.key || !task_lora.key->empty() ||
+                expanded_remaining == task.tokens.size() || expanded_remaining >= native_remaining;
+    }
+
     server_slot * get_available_slot(server_task & task, const server_task_lora & task_lora) {
         server_slot * ret = nullptr;
 
@@ -2787,21 +2803,8 @@ private:
                         break;
                     }
                     size_t native_remaining = 0;
-                    if (task.native_prompt) {
-                        const auto & ordinary = task.native_prompt->tokens;
-                        native_remaining = ordinary.size() - reusable_tokens(ordinary);
-                        size_t expanded_remaining = task.tokens.size() - reusable_tokens(task.tokens);
-                        for (auto & available : slots) {
-                            if (!available.is_processing() && available.prompt_lora_can_reuse(task_lora)) {
-                                drop_lost_kept_checkpoints(available);
-                                native_remaining = std::min(native_remaining, remaining_prefill(available, ordinary));
-                                expanded_remaining = std::min(expanded_remaining, remaining_prefill(available, task.tokens));
-                            }
-                        }
-                        if (id_slot >= 0 || !task_lora.key || !task_lora.key->empty() ||
-                                expanded_remaining == task.tokens.size() || expanded_remaining >= native_remaining) {
-                            use_native_prompt(task);
-                        }
+                    if (task.native_prompt && prefers_native_layout(task, task_lora, native_remaining)) {
+                        use_native_prompt(task);
                     }
                     server_slot * slot = id_slot != -1 ? get_slot_by_id(id_slot) : get_available_slot(task, task_lora);
                     if (slot && !slot->is_processing() && task.native_prompt) {
@@ -2875,6 +2878,19 @@ private:
             case SERVER_TASK_TYPE_NEXT_RESPONSE:
                 {
                     // do nothing
+                } break;
+            case SERVER_TASK_TYPE_COUNT_LAYOUT:
+                {
+                    GGML_ASSERT(task.native_prompt);
+                    server_task_lora task_lora;
+                    if (resolve_task_lora(task, task_lora)) {
+                        size_t native_remaining;
+                        auto count = std::make_unique<server_task_result_count_layout>();
+                        count->id = task.id;
+                        count->n_tokens = prefers_native_layout(task, task_lora, native_remaining)
+                                ? task.native_prompt->tokens.size() : task.tokens.size();
+                        queue_results.send(std::move(count));
+                    }
                 } break;
             case SERVER_TASK_TYPE_METRICS:
                 {
@@ -4451,14 +4467,6 @@ json server_routes::select_agent_layout(const json & raw, bool anthropic, bool c
         if (needs_room && plain.size() < expanded.size()) {
             return false;
         }
-        // A count-only request does not enqueue inference. Generation keeps both
-        // candidates until the scheduler can compare the live slots as well.
-        if (count_only) {
-            const auto hit = ctx_server.reusable_tokens(expanded);
-            if (!hit || expanded.size() - hit >= plain.size() - ctx_server.reusable_tokens(plain)) {
-                return false;
-            }
-        }
         native_prompt.emplace(server_native_prompt{std::move(plain), std::move(native)});
         prepared.emplace(std::move(expanded));
         return true;
@@ -5317,8 +5325,22 @@ void server_routes::init_routes() {
         std::optional<server_tokens> prepared;
         std::optional<server_native_prompt> native_prompt;
         const auto parsed = select_agent_layout(json::parse(req.body), true, true, files, prepared, native_prompt);
-        const auto count = prepared ? prepared->size() : tokenize_chat_prompt(ctx_server.vocab, parsed).size();
-        res->ok({{"input_tokens", count}});
+        if (!native_prompt) {
+            res->ok({{"input_tokens", tokenize_chat_prompt(ctx_server.vocab, parsed).size()}});
+            return res;
+        }
+        server_task task(SERVER_TASK_TYPE_COUNT_LAYOUT);
+        task.id = res->rd.get_new_id();
+        task.tokens = std::move(*prepared);
+        task.native_prompt = std::move(native_prompt);
+        res->rd.post_task(std::move(task));
+        if (auto result = res->rd.next(req.should_stop)) {
+            if (result->is_error()) {
+                res->error(result->to_json());
+            } else {
+                res->ok(result->to_json());
+            }
+        }
         return res;
     };
 

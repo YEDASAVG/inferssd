@@ -19,6 +19,7 @@ using json = nlohmann::ordered_json;
 
 enum server_task_type {
     SERVER_TASK_TYPE_COMPLETION,
+    SERVER_TASK_TYPE_COUNT_LAYOUT,
     SERVER_TASK_TYPE_EMBEDDING,
     SERVER_TASK_TYPE_RERANK,
     SERVER_TASK_TYPE_INFILL,
@@ -616,6 +617,11 @@ struct server_task_result_error : server_task_result {
     }
 
     virtual json to_json() override;
+};
+
+struct server_task_result_count_layout : server_task_result {
+    size_t n_tokens = 0;
+    json to_json() override { return {{"input_tokens", n_tokens}}; }
 };
 
 struct server_task_result_metrics : server_task_result {
