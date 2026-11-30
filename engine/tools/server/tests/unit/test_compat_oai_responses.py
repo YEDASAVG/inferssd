@@ -77,7 +77,8 @@ def test_responses_stream_with_openai_library():
             assert gathered_text == r.response.output_text
             assert match_regex("(Suddenly)+", r.response.output_text)
 
-def test_windows_desktop_checkpoint_after_wake(tmp_path, monkeypatch):
+@pytest.mark.parametrize("app", ["chatgpt-desktop", "codex"])
+def test_windows_desktop_checkpoint_after_wake(tmp_path, monkeypatch, app):
     monkeypatch.setenv("LLAMA_CACHE", os.environ.get("LLAMA_CACHE", "tmp"))
     monkeypatch.setenv("INFERSSD_IDENTIFIERS_OS", "windows")
     monkeypatch.setenv("LLAMA_ARG_PREFIX_CACHE", str(tmp_path))
@@ -85,6 +86,11 @@ def test_windows_desktop_checkpoint_after_wake(tmp_path, monkeypatch):
     request = {"instructions": base, "input": [
         {"role": "developer", "content": "<app-context>\\n# Codex desktop context\\n</app-context>"},
         {"role": "user", "content": "hi"}], "temperature": 0}
+    if app == "codex":
+        base = "You are a coding agent running in the Codex CLI. Use the shared instructions."
+        request = {"instructions": base, "input": [{"role": "user", "content": "hi"}], "temperature": 0}
+        server.jinja = True
+        server.chat_template = "{% for m in messages %}{{ m.role }}: {{ m.content }}\n{% endfor %}"
     server.n_ctx = 512
     server.n_slots = 1
     server.n_predict = -1
@@ -101,6 +107,9 @@ def test_windows_desktop_checkpoint_after_wake(tmp_path, monkeypatch):
     profile = tmp_path / "windows-desktop-profile.json"
     passages = [{"field": "instructions", "text": base}]
     profile.write_text(json.dumps({"version": 1, "passages": passages}))
+    if app == "codex":
+        profile = tmp_path / "windows-codex-prefix.json"
+        profile.write_text(json.dumps({"version": 1, "app": app, "base": [base], "context": []}))
     assert usage(max_output_tokens=1)["input_tokens"] == ordinary["input_tokens"]  # no pack
     server.stop()
 
@@ -134,5 +143,8 @@ def test_windows_desktop_checkpoint_after_wake(tmp_path, monkeypatch):
 
     passages.extend({"field": "skills_instructions", "text": f"- skill-{i}: " + "Inspect the example data. " * 8}
                     for i in range(64))
-    profile.write_text(json.dumps({"version": 1, "passages": passages}))
+    if app == "codex":
+        profile.write_text(json.dumps({"version": 1, "app": app, "base": [base], "context": [passages[-1]["text"]] * 64}))
+    else:
+        profile.write_text(json.dumps({"version": 1, "passages": passages}))
     assert usage(max_output_tokens=1)["input_tokens"] == ordinary["input_tokens"]

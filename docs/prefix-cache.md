@@ -132,7 +132,7 @@ private tool declarations out of the producing request. Use the same glossary du
 
     inferssd-server -m MODEL.gguf --prefix-cache GLOSSARY_DIR --cache-disk EMPTY_STAGING_DIR --build-desktop-prefix public-responses.json
 
-It opens no HTTP listener and prefills only the public system turn. Inspect the staged checkpoint tokens before
+The fixture may be a Codex or Desktop Responses request or a Claude Messages request. The producer opens no HTTP listener and prefills only the public system turn. Inspect the staged checkpoint tokens before
 publishing. Serving compares the remaining prefill for both layouts against the active cache. An explicit reply
 budget must fit, and an uncapped reply keeps at least the ordinary layout's available space. Changing the rendered glossary requires new checkpoints.
 

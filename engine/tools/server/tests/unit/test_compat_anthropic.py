@@ -3,6 +3,9 @@ import pytest
 import base64
 import json
 import requests
+import shutil
+import subprocess
+import time
 
 from utils import *
 
@@ -93,45 +96,65 @@ def test_anthropic_messages_with_system():
     assert len(res.body["content"]) > 0
 
 
-@pytest.mark.parametrize("build_profile", [False, True])
-def test_windows_agent_profile_context_limit(tmp_path, monkeypatch, build_profile):
-    monkeypatch.setenv("INFERSSD_BUILD_PREFIX_PROFILE", "1" if build_profile else "0")
+def test_windows_agent_profile_context_limit(tmp_path, monkeypatch):
     monkeypatch.setenv("INFERSSD_IDENTIFIERS_OS", "windows")
     monkeypatch.setenv("LLAMA_ARG_PREFIX_CACHE", str(tmp_path))
     base = "Use the shared instructions for this coding project."
-    request = {"model": "test", "max_tokens": 1, "system": [
+    request = {"model": "test", "system": [
         {"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."},
         {"type": "text", "text": base}],
         "messages": [{"role": "user", "content": "hi"}]}
     server.n_ctx = 512
     server.n_slots = 1
     server.jinja = True
+    server.sleep_idle_seconds = 1
     server.chat_template = "{% for m in messages %}{{ m.role }}: {{ m.content }}\n{% endfor %}"
     server.start()
 
-    def input_tokens():
-        count = server.make_request("POST", "/v1/messages/count_tokens", data=request)
-        reply = server.make_request("POST", "/v1/messages", data=request)
-        assert count.status_code == reply.status_code == 200
-        usage = reply.body["usage"]
-        assert usage["input_tokens"] + usage["cache_read_input_tokens"] == count.body["input_tokens"]
-        return count.body["input_tokens"]
+    def usage():
+        reply = server.make_request("POST", "/v1/messages", data={**request, "max_tokens": 1})
+        assert reply.status_code == 200, reply.body
+        return reply.body["usage"]
 
-    original = input_tokens()
+    def count():
+        # Standard preflight has no max_tokens field.
+        result = server.make_request("POST", "/v1/messages/count_tokens", data=request)
+        assert result.status_code == 200, result.body
+        return result.body["input_tokens"]
+
+    original = count()
     profile = {"app": "claude-code", "version": 1, "base": [base], "context": []}
     path = tmp_path / "windows-claude-code-prefix.json"
     path.write_text(json.dumps(profile))
-    expanded = input_tokens()
-    if build_profile:
+    assert count() == original
+    args = server.process.args
+    server.stop()
+    fixture, staging = tmp_path / "public.json", tmp_path / "producer"
+    fixture.write_text(json.dumps(request))
+    producer = subprocess.run([*args, "--build-desktop-prefix", str(fixture), "--cache-disk", str(staging)],
+                              capture_output=True, text=True, errors="replace", timeout=120)
+    assert producer.returncode == 0, producer.stderr
+    for checkpoint in staging.glob("*.prompt"):
+        shutil.copy(checkpoint, tmp_path)
+    server.start()
+    for after_wake in (False, True):
+        if after_wake:
+            deadline = time.monotonic() + 15
+            while not server.make_request("GET", "/props").body["is_sleeping"]:
+                assert time.monotonic() < deadline
+                time.sleep(0.2)
+        expanded = count()
+        used = usage()
         assert original < expanded < server.n_ctx
-        request["max_tokens"] = server.n_ctx - expanded + 1
-        assert input_tokens() == original
-        request["max_tokens"] = 1
-    else:
-        assert expanded == original
+        assert used["cache_read_input_tokens"] > 0
+        assert expanded == used["input_tokens"] + used["cache_read_input_tokens"]
+
+    request["max_tokens"] = server.n_ctx - expanded + 1
+    assert count() == original
+    del request["max_tokens"]
     profile["context"] = ["A public instruction for another installation. " * 128]
     path.write_text(json.dumps(profile))
-    assert input_tokens() == original
+    assert count() == original
 
 
 def test_anthropic_messages_multipart_content():
