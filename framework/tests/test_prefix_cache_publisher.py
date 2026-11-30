@@ -352,3 +352,40 @@ def test_explicit_profile_on_legacy_cache(publisher, tmp_path, monkeypatch):
     entry["desktop_profile"] = profile
     set_legacy_inventory(publisher, monkeypatch, entry)
     publisher.main()
+
+
+@pytest.mark.parametrize("app", ["codex", "claude-code", "claude-desktop", "chatgpt-desktop"])
+def test_tool_layout_options_in_multivariant_catalog(publisher, tmp_path, monkeypatch, capsys, app):
+    first_prompt = prepare(tmp_path, monkeypatch, "|adapter-cache=1")
+    entries_path = tmp_path / "entries.json"
+    item = dict(json.loads(entries_path.read_text())[0], app=app)
+    passage = "This sample is a public system instruction."
+    if app == "chatgpt-desktop":
+        field = "desktop_profile"
+        profile = {"version": 1, "passages": [{"field": "instructions", "text": passage}]}
+    else:
+        field = "agent_profile"
+        profile = {"version": 1, "app": app, "base": [passage], "context": []}
+    item[field] = "profile.json"
+    second_prompt = first_prompt + b"another public tool variant"
+    (tmp_path / "other.prompt").write_bytes(second_prompt)
+    entries_path.write_text(json.dumps([item, dict(item, file="other.prompt")]))
+    monkeypatch.setattr(publisher, "call", lambda *_args: (404, b""))
+    profile_path = tmp_path / "profile.json"
+    for options in ({}, {"canonical_tool_order": False}, {"canonical_tool_order": True}):
+        if app == "claude-desktop" and options:
+            options["portable_tool_paths"] = options["canonical_tool_order"]
+        profile_path.write_text(json.dumps({**profile, **options, "unreviewed": "drop"}))
+        publisher.main()
+        catalog = json.loads(capsys.readouterr().out.split("prefix-cache.json:\n")[1])
+        assert [row["sha256"] for row in catalog["files"]] == [
+            hashlib.sha256(prompt).hexdigest() for prompt in (first_prompt, second_prompt)
+        ]
+        assert [row[field] for row in catalog["files"]] == [{**profile, **options}] * 2
+    monkeypatch.setattr(publisher, "call", lambda *_args: pytest.fail("unexpected request"))
+    invalid = [("canonical_tool_order", value) for value in (1, "false", None)]
+    invalid.append(("portable_tool_paths", 1 if app == "claude-desktop" else False))
+    for field, value in invalid:
+        profile_path.write_text(json.dumps({**profile, field: value}))
+        with pytest.raises(SystemExit, match=field):
+            publisher.main()

@@ -150,6 +150,11 @@ The publisher accepts a path to a reviewed JSON file in that field and embeds it
 The desktop client installs the profile beside the native checkpoints as `windows-<app>-prefix.json`.
 Variants installed together for one engine, model and app must use the same profile.
 
+All four Windows profiles accept the optional JSON boolean `canonical_tool_order`. Claude Desktop
+also accepts `portable_tool_paths`. Set these fields to the values used by the engine that generated
+the checkpoints. Older profiles can omit them. For different public tool sets, list each checkpoint
+as a separate file with the same profile. Each installs under its own SHA-256 in the model directory.
+
 The profile has integer `version` 1, the catalog `app` name, an ordered `base` array of public system
 passages and a `context` array of public context lines. Generate it from a clean installation. Exclude
 paths, approval lists, private plugins, memory, and user-authored text. Generate separate native checkpoints
