@@ -1643,6 +1643,7 @@ private:
         params.oaicompat_model = task.params.oaicompat_model;
         params.oaicompat_cmpl_id = task.params.oaicompat_cmpl_id;
         task.params = std::move(params);
+        queue_results.send(std::make_unique<server_task_result_layout>(task));
     }
 
     // Only the inference queue owns the slot states. Compare the two layouts while it
@@ -2790,7 +2791,8 @@ private:
                                 expanded_remaining = std::min(expanded_remaining, remaining_prefill(available, task.tokens));
                             }
                         }
-                        if (id_slot >= 0 || !task_lora.key || !task_lora.key->empty() || expanded_remaining >= native_remaining) {
+                        if (id_slot >= 0 || !task_lora.key || !task_lora.key->empty() ||
+                                expanded_remaining == task.tokens.size() || expanded_remaining >= native_remaining) {
                             use_native_prompt(task);
                         }
                     }
@@ -4421,15 +4423,11 @@ json server_routes::select_agent_layout(const json & raw, bool anthropic, bool c
     // Decide on the rendered IDs before deriving costly tool and conversation boundaries.
     const auto choose = [&](const json & body, const json & candidate) {
         if (ctx_server.mctx || !files.empty() || body.contains("lora") ||
-                json_value(body, "id_slot", -1) >= 0 || json_value(body, "n", 1) != 1 ||
+                json_value(body, "id_slot", -1) >= 0 || server_task::completion_count(body) != 1 ||
                 !json_value(body, "cache_prompt", params.cache_prompt)) {
             return false;
         }
         server_tokens expanded(tokenize_chat_prompt(ctx_server.vocab, candidate), false);
-        const size_t hit = ctx_server.reusable_tokens(expanded);
-        if (!hit) {
-            return false;
-        }
         auto native = anthropic ? server_chat_convert_anthropic_to_oai(raw) : server_chat_convert_responses_to_chatcmpl(raw);
         std::vector<raw_buffer> native_files;
         auto preview = native;
@@ -4443,9 +4441,16 @@ json server_routes::select_agent_layout(const json & raw, bool anthropic, bool c
                 json_value(body, "n_predict", json_value(body, "max_completion_tokens", json_value(body, "max_tokens", params.n_predict)));
         const int budget = requested < 0 ? params.n_predict : requested;
         const bool needs_room = budget < 0 || int64_t(expanded.size()) + std::max(1, budget) > meta->slot_n_ctx;
-        if ((needs_room && plain.size() < expanded.size()) ||
-                expanded.size() - hit >= plain.size() - ctx_server.reusable_tokens(plain)) {
+        if (needs_room && plain.size() < expanded.size()) {
             return false;
+        }
+        // A count-only request does not enqueue inference. Generation keeps both
+        // candidates until the scheduler can compare the live slots as well.
+        if (count_only) {
+            const auto hit = ctx_server.reusable_tokens(expanded);
+            if (!hit || expanded.size() - hit >= plain.size() - ctx_server.reusable_tokens(plain)) {
+                return false;
+            }
         }
         native_prompt.emplace(server_native_prompt{std::move(plain), std::move(native)});
         prepared.emplace(std::move(expanded));
