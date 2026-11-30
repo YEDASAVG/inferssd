@@ -391,11 +391,16 @@ server_task_result_ptr server_response_reader::next(const std::function<bool()> 
                 SRV_DBG("%s", "received error result, stopping further processing\n");
                 return result;
             }
+            if (auto * layout = dynamic_cast<server_task_result_layout *>(result.get())) {
+                GGML_ASSERT(layout->index < states.size());
+                states[layout->index].emplace(std::move(layout->state));
+                continue;
+            }
             if (!states.empty()) {
                 // update the generation state if needed
                 const size_t idx = result->index;
                 GGML_ASSERT(idx < states.size());
-                result->update(states[idx]);
+                result->update(*states[idx]);
             }
             if (result->is_stop()) {
                 received_count++;

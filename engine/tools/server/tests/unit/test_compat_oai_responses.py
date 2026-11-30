@@ -204,3 +204,93 @@ def test_verified_native_prefix(tmp_path, monkeypatch):
     result = server.make_request("POST", "/v1/responses", data={**a, "input": "third", "max_output_tokens": 1})
     assert result.status_code == 200, result.body
     assert result.body["usage"]["input_tokens_details"]["cached_tokens"] >= 64
+
+
+def test_windows_desktop_live_layout(tmp_path, monkeypatch):
+    prefix = tmp_path / "installed"
+    prefix.mkdir()
+    ordinary_cache = tmp_path / "ordinary"
+    monkeypatch.setenv("LLAMA_CACHE", os.environ.get("LLAMA_CACHE", "tmp"))
+    monkeypatch.setenv("INFERSSD_IDENTIFIERS_OS", "windows")
+    monkeypatch.setenv("LLAMA_ARG_PREFIX_CACHE", str(prefix))
+    monkeypatch.setenv("LLAMA_ARG_CACHE_DISK", str(ordinary_cache))
+    base = ("Use the shared desktop guidelines for this exercise. " * 20).strip()
+    description = "- doc: Read the instructions for working with documents."
+    path = "doc/2.4.1/skills/doc/SKILL.md"
+    skills = ("<skills_instructions>\n### Skill roots\n- `r3` = `D:/Apps/plugins/cache/team`\n"
+              f"### Available skills\n{description} (file: r3/{path})\n</skills_instructions>")
+    request = {"instructions": base, "input": [
+        {"role": "developer", "content": "<app-context>\n# Codex desktop context\n</app-context>"},
+        {"role": "developer", "content": skills},
+        {"role": "user", "content": "hi"}], "temperature": 0, "max_output_tokens": 1}
+    server.n_slots = 2
+    server.kv_unified = True
+    server.n_ctx = 4096
+    server.n_batch = 256
+    server.n_ubatch = 256
+    server.chat_template = "chatml"
+
+    def reply(**overrides):
+        result = server.make_request("POST", "/v1/responses", data={**request, **overrides})
+        assert result.status_code == 200, result.body
+        return result.body
+
+    server.sleep_idle_seconds = 1
+    server.start()
+    native = reply(id_slot=0)["usage"]["input_tokens"]
+    # Retain a native conversation whose last user turn differs. Its disk state is
+    # stronger than the public turn, but weaker than an identical live prompt.
+    near_input = [*request["input"][:-1], {"role": "user", "content": "hello there"}]
+    reply(id_slot=0, input=near_input)
+    deadline = time.monotonic() + 15
+    while not server.make_request("GET", "/props").body["is_sleeping"]:
+        assert time.monotonic() < deadline, "ordinary checkpoint was not saved"
+        time.sleep(0.2)
+    ordinary_states = list(ordinary_cache.glob("*.prompt"))
+    assert ordinary_states
+    args = server.process.args
+    server.stop()
+    monkeypatch.delenv("LLAMA_ARG_CACHE_DISK")
+    server.sleep_idle_seconds = -1
+    (prefix / "windows-desktop-profile.json").write_text(json.dumps({"version": 1, "passages": [
+        {"field": "instructions", "text": base},
+        {"field": "skills_instructions", "text": description, "skill_path": path}]}))
+    fixture = tmp_path / "public.json"
+    fixture.write_text(json.dumps(request))
+    staging = tmp_path / "profiled"
+    producer = subprocess.run([*args, "--build-desktop-prefix", str(fixture), "--cache-disk", str(staging)],
+                              capture_output=True, text=True, errors="replace", timeout=120)
+    assert producer.returncode == 0, producer.stderr
+    profiled_states = list(staging.glob("*.prompt"))
+    assert profiled_states
+    for state in profiled_states:
+        shutil.copy(state, prefix)
+
+    server.start()
+    fresh = reply()["usage"]
+    expanded = fresh["input_tokens"]
+    assert expanded > native
+    assert fresh["input_tokens_details"]["cached_tokens"] > 0
+    # Install an ordinary checkpoint while the expanded layout is still resident.
+    for state in ordinary_states:
+        shutil.copy(state, prefix / ("native-" + state.name))
+    warm = reply()["usage"]
+    assert warm["input_tokens"] == expanded
+    assert warm["input_tokens_details"]["cached_tokens"] >= expanded - 1
+
+    server.stop()
+    server.start()
+    constrained = {"max_output_tokens": 32, "grammar": 'root ::= "r3/doc/0.0.0/skills"'}
+    expected = "r3/doc/2.4.1/skills"
+    def output(response):
+        return response["output"][0]["content"][0]["text"]
+    assert output(reply(id_slot=0, **constrained)) == expected
+    ordinary = reply(**constrained)
+    assert ordinary["usage"]["input_tokens"] == native
+    assert output(ordinary) == expected
+    events = list(server.make_stream_request("POST", "/v1/responses", data={**request, **constrained, "stream": True}))
+    assert [e["text"] for e in events if e["type"] == "response.output_text.done"] == [expected]
+    assert output(events[-1]["response"]) == expected
+    for settings in ({"n": 2}, {"n": 1, "n_cmpl": 2}):
+        answers = reply(**settings)
+        assert [r["usage"]["input_tokens"] for r in answers] == [native, native]
