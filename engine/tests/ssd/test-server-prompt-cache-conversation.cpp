@@ -755,13 +755,19 @@ static void test_windows_agent_profiles() {
     const std::string approval = "## Approved command prefixes\n- git status";
     const std::string perms = "<permissions instructions>\nRead only.\n\n" + approval + "\n</permissions instructions>";
     const json profile = {{"version", 1}, {"app", "codex"}, {"base", {base}}, {"context", {skill}}};
-    std::ofstream(dir / "windows-codex-prefix.json") << profile.dump();
     const auto make_request = [&](const std::string & desc, const std::string & policy) {
         return json{{"instructions",base},{"input",json::array({
             {{"role","developer"},{"content","<skills_instructions>\n"+desc+" (file: r1/example/SKILL.md)\n</skills_instructions>"}},
             {{"role","developer"},{"content",policy}},{{"role","user"},{"content","hi"}}
         })}};
     };
+    auto invalid = profile;
+    invalid["version"] = 1.0;
+    std::ofstream(dir / "windows-codex-prefix.json") << invalid.dump();
+    const auto request = make_request(skill, perms);
+    require(server_agent_request(request, false, dir.u8string()) == server_chat_convert_responses_to_chatcmpl(request),
+            "a non-integer profile version uses the native layout");
+    std::ofstream(dir / "windows-codex-prefix.json") << profile.dump();
     const auto a = server_agent_request(make_request(skill,perms),false,dir.u8string());
     const auto b = server_agent_request(make_request(private_skill,perms),false,dir.u8string());
     require(a.value(SERVER_AGENT_PREFIX_APP,std::string())=="codex" && a["messages"][0]==b["messages"][0],
@@ -827,6 +833,19 @@ static void test_windows_agent_profiles() {
                 std::string(name) + " retains the active instruction in the rendered prompt");
         require(profiled == (std::string(name) != "openai-gpt-oss-120b.jinja"),
                 std::string(name) + " selects the compatible layout");
+    }
+    {
+        // This template keeps the first paragraph of the initial system turn. The native turn
+        // fits, but a profiled turn loses the dictionary entries after its introduction.
+        server_chat_params opt{};
+        opt.use_jinja = true;
+        opt.tmpls = common_chat_templates_init(nullptr,
+            "{% for m in messages %}{{ m.role }}: {{ m.content.split('\\n\\n')[0] if loop.first else m.content }}\n{% endfor %}");
+        std::vector<raw_buffer> files;
+        bool profiled = false;
+        const auto parsed = server_agent_chat_params(personalized, true, dir.u8string(), opt, files, profiled);
+        require(!profiled && parsed.at("prompt").get<std::string>().find(instruction) != std::string::npos,
+                "keep the native instruction when the template drops its glossary definition");
     }
     std::ofstream(dir/"windows-desktop-profile.json") << json{{"version",1},{"passages",json::array({
         {{"field","instructions"},{"text",base}}})}}.dump();

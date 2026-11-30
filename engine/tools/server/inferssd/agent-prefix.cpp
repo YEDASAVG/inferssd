@@ -77,8 +77,8 @@ json read_profile_json(const std::string & dir, const std::string & name) {
 
 json read_profile(const std::string & dir, const std::string & app) {
     auto doc = read_profile_json(dir, "windows-" + app + "-prefix.json");
-    if (!doc.is_object() || !doc.contains("version") || doc["version"] != 1 || !doc.contains("app") ||
-        doc["app"] != app) {
+    if (!doc.is_object() || !doc.contains("version") || !doc["version"].is_number_integer() ||
+        doc["version"] != 1 || !doc.contains("app") || doc["app"] != app) {
         return {};
     }
     for (const char * key : { "base", "context" }) {
@@ -413,8 +413,8 @@ json server_agent_request(json req, bool anthropic, const std::string & director
     return result;
 }
 
-// Verify the active instructions in the rendered system prefix, beyond the glossary
-// and before any user input. Single-system templates can silently discard this turn.
+// A template may drop or shorten either system message. Only use references if both the
+// dictionary and the active instructions survive rendering, in order, before the first user turn.
 json server_agent_chat_params(const json & request, bool anthropic, const std::string & directory,
                               const server_chat_params & opt, std::vector<raw_buffer> & files, bool & profiled) {
     auto body = server_agent_request(request, anthropic, directory);
@@ -425,7 +425,9 @@ json server_agent_chat_params(const json & request, bool anthropic, const std::s
     }
     try {
         auto parsed = oaicompat_chat_params_parse(body, opt, files);
-        const auto & context = body.at("messages").at(1).at("content").get_ref<const std::string &>();
+        const auto & messages = body.at("messages");
+        const auto & glossary = messages.at(0).at("content").get_ref<const std::string &>();
+        const auto & context = messages.at(1).at("content").get_ref<const std::string &>();
         const auto first = context.find_first_not_of(" \r\n\t");
         const auto last = context.find_last_not_of(" \r\n\t");
         const auto start = json_value(parsed, "shared_prefix_chars", size_t(0));
@@ -434,7 +436,9 @@ json server_agent_chat_params(const json & request, bool anthropic, const std::s
             const auto length = last - first + 1;
             const auto & prompt = parsed.at("prompt").get_ref<const std::string &>();
             const auto pos = prompt.find(context.data() + first, start, length);
-            if (pos < end && length <= end - pos) {
+            const auto glossary_length = glossary.find_last_not_of(" \r\n\t") + 1;
+            const auto glossary_pos = prompt.find(glossary.data(), 0, glossary_length);
+            if (pos < end && length <= end - pos && glossary_pos < start && glossary_length <= pos - glossary_pos) {
                 return parsed;
             }
         }
