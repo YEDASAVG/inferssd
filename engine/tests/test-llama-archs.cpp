@@ -10,6 +10,7 @@
 
 // TODO: replace with #include "llama-ext.h" in the future
 #include "../src/llama-arch.h"
+#include "../src/llama-memory-hybrid.h"
 #include "../src/llama-model.h"
 #include "../src/llama-model-loader.h"
 #include "../src/ssd/dense-homes.h"
@@ -27,9 +28,11 @@
 #include <cstring>
 #include <cstdint>
 #include <filesystem>
+#include <limits>
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -79,7 +82,7 @@ static void set_tensor_data(struct ggml_tensor * tensor, void * userdata) {
 }
 
 static void usage(char ** argv) {
-    printf("Usage: %s [-a/--arch arch] [-s/--seed seed] [-v/--verbose] [--kv-grow] [--nextn] [--engram-layouts] [--dense-ssd]\n", argv[0]);
+    printf("Usage: %s [-a/--arch arch] [-s/--seed seed] [-v/--verbose] [--kv-grow] [--nextn] [--engram-layouts] [--dense-ssd] [--keep-at] [--keep-random]\n", argv[0]);
 }
 
 static std::vector<llama_token> get_tokens(const uint32_t n_tokens, const uint32_t n_vocab, const size_t seed){
@@ -1086,6 +1089,968 @@ static std::vector<uint8_t> seq_state(llama_context * lctx) {
     return ret;
 }
 
+// A recurrent state kept inside a ubatch (llama_state_seq_keep_at): a context asked to keep the state after k of a
+// prompt's tokens decodes the prompt in one batch, its ubatches split there only for the gated delta net, and saves
+// that state afterwards. On the CPU the state is byte for byte the one of a context that stopped its batch at k, and
+// the whole checkpoint, restored in a fresh context, gives the first token after it the logits and the state that
+// context gives it. (The fixture's gated delta net adds less to the residual than its precision, so the logits alone
+// do not tell another prompt's recurrent state from this one's; the state after the token does.)
+// k inside the only ubatch, inside a later one, and at a ubatch's end. A removal the memory rejects leaves the state
+// kept. Without a request the graph is the one without kept states. Where the sequence's positions are not its token
+// indices up to k (M-RoPE positions can jump) the state is not kept; positions that jump after k do not matter. A
+// model whose graphs do not keep states refuses the request.
+// The kept-state tests run their tiny models on one CPU thread. More gain nothing at this size, and on a machine with
+// fewer cores than threads the spinning threads slow everything down: four of them made these tests 35 and 90 times
+// slower on 3 cores (the hosted macOS runner's).
+static constexpr int32_t KEEP_TEST_THREADS = 1;
+
+static int test_keep_at(const size_t seed, const ggml_log_level log_level) {
+    struct user_data_t {
+        ggml_log_callback callback;
+        void * user_data;
+        ggml_log_level min_level;
+    };
+    user_data_t ud;
+    llama_log_get(&ud.callback, &ud.user_data);
+    ud.min_level = log_level;
+    llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
+        user_data_t * ud = (user_data_t *) user_data;
+        ud->callback(level >= ud->min_level ? level : GGML_LOG_LEVEL_DEBUG, text, ud->user_data);
+    }, &ud);
+
+    const uint32_t n_ctx = 1024;
+    const uint32_t n     = 300;
+    ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+
+    int failures = 0;
+    for (const llm_arch arch : { LLM_ARCH_QWEN35MOE, LLM_ARCH_QWEN3NEXT, LLM_ARCH_QWEN35, LLM_ARCH_QWEN4EXP, LLM_ARCH_LLAMA }) {
+        gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, moe_mandatory(arch), n_ctx);
+        llama_model_params model_params = llama_model_default_params();
+        model_params.progress_callback = silent_model_load_progress;
+        std::vector<ggml_backend_dev_t> devs = { cpu, nullptr };
+        model_params.devices = devs.data();
+        size_t tmp = seed;
+        llama_model_ptr model(llama_model_init_from_user(gguf_ctx.get(), set_tensor_data, &tmp, model_params));
+        if (!model) {
+            throw std::runtime_error("failed to create llama model");
+        }
+        const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+        const std::vector<llama_token> tokens = get_tokens(n + 1, n_vocab, seed);
+        // another prompt of the same length
+        const std::vector<llama_token> other = get_tokens(n + 1, n_vocab, seed + 1);
+
+        const auto make_ctx = [&](uint32_t n_ubatch, uint32_t n_seq = 1) {
+            llama_context_params ctx_params = llama_context_default_params();
+            ctx_params.n_ctx           = n_ctx;
+            ctx_params.n_batch         = 512;
+            ctx_params.n_ubatch        = n_ubatch;
+            ctx_params.n_seq_max       = n_seq;
+            ctx_params.kv_unified      = n_seq > 1; // a copy shares the cells
+            ctx_params.n_threads       = KEEP_TEST_THREADS;
+            ctx_params.n_threads_batch = KEEP_TEST_THREADS;
+            llama_context_ptr lctx(llama_init_from_model(model.get(), ctx_params));
+            if (!lctx) {
+                throw std::runtime_error("failed to create llama context");
+            }
+            return lctx;
+        };
+        // tokens [i0, i1) of the prompt at positions pos[i0 .. i1), in one batch; the last token's logits
+        const auto decode_at = [&](llama_context * lctx, const std::vector<llama_token> & toks,
+                                   const std::vector<llama_pos> & pos, uint32_t i0, uint32_t i1) {
+            llama_batch batch = llama_batch_init(i1 - i0, 0, 1);
+            for (uint32_t i = i0; i < i1; i++) {
+                common_batch_add(batch, toks[i], pos[i], {0}, i == i1 - 1);
+            }
+            const int32_t ret = llama_decode(lctx, batch);
+            llama_batch_free(batch);
+            if (ret != 0) {
+                throw std::runtime_error("failed to decode batch");
+            }
+            const float * logits = llama_get_logits_ith(lctx, -1);
+            return std::vector<float>(logits, logits + n_vocab);
+        };
+        std::vector<llama_pos> pos_index(n + 1);
+        for (uint32_t i = 0; i <= n; i++) {
+            pos_index[i] = i;
+        }
+        const auto state_at = [](llama_context * lctx, int32_t n_tokens, llama_state_seq_flags flags) {
+            std::vector<uint8_t> ret(llama_state_seq_get_size_at(lctx, 0, flags, n_tokens));
+            if (ret.empty() || llama_state_seq_get_data_at(lctx, ret.data(), ret.size(), 0, flags, n_tokens) != ret.size()) {
+                throw std::runtime_error("failed to save the state");
+            }
+            return ret;
+        };
+        const auto restore = [](llama_context * lctx, const std::vector<uint8_t> & state, llama_state_seq_flags flags) {
+            if (llama_state_seq_set_data_ext(lctx, state.data(), state.size(), 0, flags) != state.size()) {
+                throw std::runtime_error("failed to restore the state");
+            }
+        };
+        const auto argmax = [](const std::vector<float> & v) {
+            return (int) (std::max_element(v.begin(), v.end()) - v.begin());
+        };
+        const std::string name = llm_arch_name(arch);
+        bool ok = true;
+
+        if (arch == LLM_ARCH_LLAMA) {
+            llama_context_ptr lctx = make_ctx(512);
+            ok = !llama_state_seq_keep_at(lctx.get(), 0, 177);
+            LOG_INF("%s: %s: request refused: %s\n", __func__, name.c_str(), ok ? "yes" : "no");
+            printf("%s: %s: %s\n", __func__, name.c_str(), ok ? "OK" : "FAIL");
+            failures += ok ? 0 : 1;
+            continue;
+        }
+
+        // Restoring a partial checkpoint replaces only the recurrence. A numbered full export must pair
+        // it with exactly that many attention cells (and indexer cells when present).
+        {
+            constexpr uint32_t k = 177;
+            llama_context_ptr lctx = make_ctx(512);
+            decode_at(lctx.get(), tokens, pos_index, 0, k);
+            const auto prefix = seq_state(lctx.get());
+            const auto recurrent = state_at(lctx.get(), k, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            decode_at(lctx.get(), tokens, pos_index, k, n);
+            const auto later = state_at(lctx.get(), n, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            restore(lctx.get(), recurrent, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            const bool exact = state_at(lctx.get(), k, 0) == prefix;
+            const bool trimmed = llama_memory_seq_rm(llama_get_memory(lctx.get()), 0, k, -1);
+            restore(lctx.get(), later, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            const bool unavailable = !llama_state_seq_can_save_at(lctx.get(), 0, k) &&
+                                     !llama_state_seq_can_save_at(lctx.get(), 0, n);
+            printf("partial restore %s: exact prefix=%d, longer recurrent state refused=%d\n",
+                    name.c_str(), exact, unavailable);
+            ok = ok && exact && trimmed && unavailable;
+        }
+        if (arch == LLM_ARCH_QWEN4EXP) {
+            // Its indexer follows the bounded export. Its model graph does not keep an in-batch state.
+            failures += ok ? 0 : 1;
+            continue;
+        }
+
+        if (arch == LLM_ARCH_QWEN35MOE) {
+            llama_context_ptr lctx = make_ctx(512);
+            llama_memory_t mem = llama_get_memory(lctx.get());
+            auto total = [&]() {
+                size_t bytes = 0;
+                for (const auto & item : mem->memory_breakdown()) { bytes += item.second; }
+                return bytes;
+            };
+            // The first kept state needs a budget grant. A refusal leaves nothing allocated and can be retried.
+            bool grant = false;
+            int calls = 0;
+            size_t charged = 0;
+            mem->set_commit([&](size_t host, size_t device, const std::function<bool()> & allocate) {
+                ++calls;
+                charged = host + device;
+                return grant && allocate();
+            });
+            const size_t before = total();
+            const bool refused = !llama_state_seq_keep_at(lctx.get(), 0, 177);
+            const size_t on_refusal = total() - before;
+            grant = true;
+            const bool accepted = llama_state_seq_keep_at(lctx.get(), 0, 177);
+            const size_t growth = total() - before;
+            const bool reused = llama_state_seq_keep_at(lctx.get(), 0, 200);
+            printf("checkpoint admission: refused=%d, growth on refusal=%zu, accepted=%d, reused=%d, "
+                   "calls=%d, charged=%zu, growth=%zu\n", refused, on_refusal, accepted, reused, calls, charged, growth);
+            ok = ok && refused && on_refusal == 0 && accepted && reused && calls == 2 && charged == growth && growth > 0;
+
+            // A full memory clear also zeros the checkpoint buffers populated by the decode.
+            decode_at(lctx.get(), tokens, pos_index, 0, n);
+            const auto * recurrent = static_cast<llama_memory_hybrid *>(mem)->get_mem_recr();
+            const auto nonzero_bytes = [&]() {
+                size_t count = 0;
+                for (const auto * rows : { &recurrent->r_keep, &recurrent->s_keep }) {
+                    for (const auto * row : *rows) {
+                        if (row) {
+                            std::vector<uint8_t> bytes(ggml_nbytes(row));
+                            ggml_backend_tensor_get(row, bytes.data(), 0, bytes.size());
+                            count += std::count_if(bytes.begin(), bytes.end(), [](uint8_t b) { return b != 0; });
+                        }
+                    }
+                }
+                return count;
+            };
+            const size_t populated = nonzero_bytes();
+            llama_memory_clear(mem, true);
+            const size_t remaining = nonzero_bytes();
+            printf("nonzero checkpoint bytes before and after a full clear: %zu -> %zu\n", populated, remaining);
+            ok = ok && populated > 0 && remaining == 0;
+        }
+
+        for (const auto & [n_ubatch, k] : std::vector<std::pair<uint32_t, uint32_t>>{ { 512, 177 }, { 128, 177 }, { 128, 256 } }) {
+            const std::string label = name + ", ubatch " + std::to_string(n_ubatch) + ", kept after " + std::to_string(k);
+
+            // the prompt in one batch, the state after k kept
+            llama_context_ptr kept = make_ctx(n_ubatch);
+            const bool asked = llama_state_seq_keep_at(kept.get(), 0, k);
+            const std::vector<float> logits_kept = decode_at(kept.get(), tokens, pos_index, 0, n);
+            const bool can = llama_state_seq_can_save_at(kept.get(), 0, k) && !llama_state_seq_can_save_at(kept.get(), 0, k + 1);
+            ok = ok && asked && can;
+            if (!asked || !can) {
+                LOG_ERR("%s: %s: request %s, state %s\n", __func__, label.c_str(), asked ? "taken" : "refused",
+                        can ? "kept" : "not kept");
+                continue;
+            }
+            const std::vector<uint8_t> state_kept = state_at(kept.get(), k, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            const std::vector<uint8_t> full_kept  = state_at(kept.get(), k, 0);
+
+            // the reference: the batch stopped at k, then the prompt's next token on its own
+            llama_context_ptr ref = make_ctx(n_ubatch);
+            decode_at(ref.get(), tokens, pos_index, 0, k);
+            const std::vector<uint8_t> state_ref = state_at(ref.get(), k, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            const std::vector<uint8_t> full_ref  = state_at(ref.get(), k, 0);
+            const std::vector<float> next_ref = decode_at(ref.get(), tokens, pos_index, k, k + 1);
+            const std::vector<uint8_t> after_ref = state_at(ref.get(), k + 1, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            const std::vector<float> logits_ref = decode_at(ref.get(), tokens, pos_index, k + 1, n);
+
+            // the whole checkpoint restored in a fresh context: the first token after it
+            llama_context_ptr restored = make_ctx(n_ubatch);
+            restore(restored.get(), full_kept, 0);
+            const std::vector<float> next_restored = decode_at(restored.get(), tokens, pos_index, k, k + 1);
+            const std::vector<uint8_t> after_restored = state_at(restored.get(), k + 1, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+
+            // the comparison's power: the attention half of this prompt with the recurrent state of another prompt
+            llama_context_ptr swapped = make_ctx(n_ubatch);
+            decode_at(swapped.get(), other, pos_index, 0, k);
+            const std::vector<uint8_t> state_other = state_at(swapped.get(), k, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            llama_memory_seq_rm(llama_get_memory(swapped.get()), 0, -1, -1);
+            decode_at(swapped.get(), tokens, pos_index, 0, k);
+            restore(swapped.get(), state_other, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            const std::vector<float> next_swapped = decode_at(swapped.get(), tokens, pos_index, k, k + 1);
+            const std::vector<uint8_t> after_swapped = state_at(swapped.get(), k + 1, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+
+            const bool same_state = state_kept == state_ref && full_kept == full_ref;
+            const bool same_next  = next_restored == next_ref && after_restored == after_ref;
+            const bool swap_seen  = after_swapped != after_ref;
+            const double e_prompt = nmse(logits_ref, logits_kept);
+            LOG_INF("%s: %s: state %s the reference's (%zu bytes, %zu with the attention half); first token after the "
+                    "restored checkpoint %s (token %d, reference %d); with another prompt's recurrent state the state "
+                    "after it %s, logits nmse %.3g; prompt logits nmse %.3g\n", __func__, label.c_str(),
+                    same_state ? "equal to" : "DIFFERS from", state_kept.size(), full_kept.size(),
+                    same_next ? "identical" : "DIFFERENT", argmax(next_restored), argmax(next_ref),
+                    swap_seen ? "differs" : "IS THE SAME", nmse(next_ref, next_swapped), e_prompt);
+            ok = ok && same_state && same_next && swap_seen && e_prompt < 1e-6;
+
+            // a removal the memory rejects (the recurrent state cannot drop its last tokens) keeps the state, and so
+            // does one past the sequence's end
+            llama_memory_t mem = llama_get_memory(kept.get());
+            const bool rejected = !llama_memory_seq_rm(mem, 0, 100, -1);
+            const bool past_end = llama_memory_seq_rm(mem, 0, n + 5, -1);
+            const bool still = llama_state_seq_can_save_at(kept.get(), 0, k) &&
+                               state_at(kept.get(), k, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == state_kept;
+            LOG_INF("%s: %s: removal from 100 %s, past the end %s; state %s\n", __func__, label.c_str(),
+                    rejected ? "rejected" : "TAKEN", past_end ? "taken" : "REJECTED", still ? "kept" : "LOST");
+            ok = ok && rejected && past_end && still;
+
+            if (arch == LLM_ARCH_QWEN3NEXT) {
+                // position updates past the state's tokens keep it (an empty add and divide 33 tokens after them,
+                // the positions from 23 tokens after them on moved forward by 4: at 210 and 200 for k = 177), one
+                // from before them discards it (M-RoPE caches cannot be shifted)
+                const auto still_kept = [&]() {
+                    return llama_state_seq_can_save_at(kept.get(), 0, k) &&
+                           state_at(kept.get(), k, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == state_kept;
+                };
+                llama_memory_seq_add(mem, 0, k + 33, k + 33, 5);
+                const bool after_add = still_kept();
+                llama_memory_seq_div(mem, 0, k + 33, k + 33, 2);
+                const bool after_div = still_kept();
+                llama_memory_seq_add(mem, 0, k + 23, -1, 4);
+                const bool after_shift = still_kept();
+                llama_memory_seq_add(mem, 0, 100, -1, 4);
+                const bool dropped = !llama_state_seq_can_save_at(kept.get(), 0, k);
+                LOG_INF("%s: %s: state after an empty add %s, an empty divide %s, positions moved after it %s; "
+                        "moved from 100 %s\n", __func__, label.c_str(), after_add ? "kept" : "LOST",
+                        after_div ? "kept" : "LOST", after_shift ? "kept" : "LOST", dropped ? "discarded" : "STILL KEPT");
+                ok = ok && after_add && after_div && after_shift && dropped;
+
+                // Another sequence that shares the cells (copied, in a unified cache) moves them for sequence 0 too.
+                // Positions 0 and 1 swapped through sequence 1 (by way of a free position) discard the state, which
+                // a fresh context would otherwise load with the swapped attention cells; a removal through sequence 1
+                // and its positions moved past the state's tokens keep it.
+                llama_context_ptr two = make_ctx(n_ubatch, 2);
+                llama_state_seq_keep_at(two.get(), 0, k);
+                decode_at(two.get(), tokens, pos_index, 0, n);
+                llama_memory_t mem2 = llama_get_memory(two.get());
+                const std::vector<uint8_t> state_two = state_at(two.get(), k, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                llama_memory_seq_cp(mem2, 0, 1, -1, -1);
+                const auto kept_in_two = [&]() {
+                    return llama_state_seq_can_save_at(two.get(), 0, k) &&
+                           state_at(two.get(), k, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == state_two;
+                };
+                const bool after_copy = kept_in_two();
+                const bool removed = llama_memory_seq_rm(mem2, 1, k + 23, k + 33);
+                llama_memory_seq_add(mem2, 1, k + 73, -1, 5);
+                const bool after_other = removed && kept_in_two();
+                llama_memory_seq_add(mem2, 1, 1, 2, 999);
+                llama_memory_seq_add(mem2, 1, 0, 1, 1);
+                llama_memory_seq_add(mem2, 1, 1000, 1001, -1000);
+                const bool swapped_out = !llama_state_seq_can_save_at(two.get(), 0, k);
+                LOG_INF("%s: %s: shared with sequence 1: state after the copy %s, after its removal and positions moved "
+                        "past the state %s; positions 0 and 1 swapped through it %s\n", __func__, label.c_str(),
+                        after_copy ? "kept" : "LOST", after_other ? "kept" : "LOST", swapped_out ? "discarded" : "STILL KEPT");
+                ok = ok && after_copy && after_other && swapped_out;
+            }
+
+            // a later request the batch does not reach keeps nothing, and the prompt's logits are those without one
+            llama_context_ptr plain = make_ctx(n_ubatch);
+            const std::vector<float> logits_plain = decode_at(plain.get(), tokens, pos_index, 0, n);
+            llama_context_ptr beyond = make_ctx(n_ubatch);
+            llama_state_seq_keep_at(beyond.get(), 0, n + 10);
+            const std::vector<float> logits_beyond = decode_at(beyond.get(), tokens, pos_index, 0, n);
+            const bool same = logits_beyond == logits_plain && !llama_state_seq_can_save_at(beyond.get(), 0, n + 10);
+            LOG_INF("%s: %s: a request past the batch: %s\n", __func__, label.c_str(), same ? "identical" : "DIFFERENT");
+            ok = ok && same;
+        }
+
+        if (arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE) {
+            // M-RoPE positions that jump by 20 after token `at`: before k in the ubatch that keeps the state (the
+            // only one) or in an earlier ubatch, the state is not kept; after k, it is the reference's. Nor is the
+            // state after k tokens whose last position the tokens after them repeat, kept or current.
+            const auto jumped = [&](uint32_t at) {
+                std::vector<llama_pos> pos = pos_index;
+                for (uint32_t i = at; i <= n; i++) {
+                    pos[i] += 20;
+                }
+                return pos;
+            };
+            const auto repeated = [&](uint32_t at) {
+                std::vector<llama_pos> pos = pos_index;
+                for (uint32_t i = at; i <= n; i++) {
+                    pos[i] = at - 1;
+                }
+                return pos;
+            };
+            struct positions_case {
+                uint32_t n_ubatch;
+                std::vector<llama_pos> pos;
+                uint32_t k;
+                bool kept;
+                std::string what;
+            };
+            const std::vector<positions_case> cases = {
+                { 512, jumped(80),    177, false, "positions jump after 80" },
+                { 128, jumped(80),    197, false, "positions jump after 80" },
+                { 512, jumped(200),   177, true,  "positions jump after 200" },
+                { 512, repeated(280), 280, false, "position 279 repeated after 280 tokens" },
+            };
+            for (const auto & c : cases) {
+                const std::string label = name + ", ubatch " + std::to_string(c.n_ubatch) + ", " + c.what +
+                    ", kept after " + std::to_string(c.k);
+                llama_context_ptr lctx = make_ctx(c.n_ubatch);
+                const bool asked = llama_state_seq_keep_at(lctx.get(), 0, c.k);
+                decode_at(lctx.get(), tokens, c.pos, 0, n);
+                const bool can = llama_state_seq_can_save_at(lctx.get(), 0, c.k);
+                bool good = asked && can == c.kept;
+                if (good && can) {
+                    llama_context_ptr ref = make_ctx(c.n_ubatch);
+                    decode_at(ref.get(), tokens, pos_index, 0, c.k);
+                    good = state_at(lctx.get(), c.k, 0) == state_at(ref.get(), c.k, 0);
+                }
+                LOG_INF("%s: %s: state %s\n", __func__, label.c_str(), can ? "kept" : "not kept");
+                ok = ok && good;
+            }
+        }
+        printf("%s: %s: %s\n", __func__, name.c_str(), ok ? "OK" : "FAIL");
+        failures += ok ? 0 : 1;
+    }
+
+    llama_log_set(ud.callback, ud.user_data);
+    return failures == 0 ? 0 : 1;
+}
+
+// A differential random test of the kept state (llama_state_seq_keep_at) on the tiny hybrid models, on the CPU. Random
+// operations on two sequences: decodes of random sizes, each perhaps with a request to keep the state at a random
+// place (inside a ubatch, at its start or end, at or past the batch's end, or already decoded), M-RoPE positions that
+// jump or repeat for Qwen3.5, removals, position updates (Qwen3-Next), copies, resets. A model of the memory, written
+// apart from it, applies the rule of llama_memory_recurrent::keep_changed to the operations' ranges. After each step,
+// llama_state_seq_can_save_at holds for a sequence's current length, the kept place and a place at random exactly
+// where the model says it should. Where it holds, the saved state is byte for byte that of a context that decoded the
+// same tokens in the same ubatches and stopped there (or kept the state there, where stopping would give the ubatch
+// another shape), and restored in a fresh context it continues with the logits and the state that context continues
+// with (see the comparison below). A full reset leaves the kept rows zero. Fixed seeds; it prints the seeds that
+// found a failure, and how many places it checked. Of 16 seeds, these three each catch every old fix reverted at
+// least twice (as a pair of model and seed): a kept state's positions unchecked (a gap), the current state's
+// positions unchecked (a repeat), a rejected removal that loses the kept state, an empty position update that loses
+// it, a full reset that leaves the kept rows.
+struct keep_random_seq {
+    std::vector<llama_token> tok; // the tokens decoded into the recurrent state, in order
+    std::vector<llama_pos>   pos; // their positions when decoded
+    std::vector<uint32_t>    ub;  // where its ubatches started (indices into tok)
+    llama_pos rec = -1;           // the recurrent state's position (-1: empty)
+    bool rec_moved = false;       // an update moved it since it was decoded (its state is no fresh decode's then)
+};
+
+// an attention cell of the model: one position for every sequence it holds (a copy shares the cells)
+struct keep_random_cell {
+    llama_pos pos;
+    uint8_t   seqs;          // bit s: sequence s
+    bool      moved = false; // an update moved it
+};
+
+static int test_keep_random(const ggml_log_level log_level) {
+    struct user_data_t {
+        ggml_log_callback callback;
+        void * user_data;
+        ggml_log_level min_level;
+    };
+    user_data_t ud;
+    llama_log_get(&ud.callback, &ud.user_data);
+    ud.min_level = log_level;
+    llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
+        user_data_t * ud = (user_data_t *) user_data;
+        ud->callback(level >= ud->min_level ? level : GGML_LOG_LEVEL_DEBUG, text, ud->user_data);
+    }, &ud);
+
+    const uint32_t n_ctx   = 1024; // the cells both sequences share
+    const uint32_t n_steps = 20;
+    const std::vector<uint32_t> seeds = { 2, 9, 15 };
+    const llama_pos max_pos = std::numeric_limits<llama_pos>::max();
+    ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+
+    int failures = 0;
+    for (const llm_arch arch : { LLM_ARCH_QWEN35, LLM_ARCH_QWEN35MOE, LLM_ARCH_QWEN3NEXT }) {
+        const bool mrope = arch != LLM_ARCH_QWEN3NEXT;
+        gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, moe_mandatory(arch), n_ctx);
+        llama_model_params model_params = llama_model_default_params();
+        model_params.progress_callback = silent_model_load_progress;
+        std::vector<ggml_backend_dev_t> devs = { cpu, nullptr };
+        model_params.devices = devs.data();
+        size_t tmp = 42;
+        llama_model_ptr model(llama_model_init_from_user(gguf_ctx.get(), set_tensor_data, &tmp, model_params));
+        if (!model) {
+            throw std::runtime_error("failed to create llama model");
+        }
+        const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+        const std::string name = llm_arch_name(arch);
+        std::vector<uint32_t> failed;
+        // what the seeds exercised: places checked, of them savable, compared whole or by their recurrent part, states
+        // the graph kept
+        size_t n_checked = 0, n_savable = 0, n_whole = 0, n_kept = 0, n_moved = 0;
+
+        for (const uint32_t seed : seeds) {
+            std::mt19937 rng(seed * 7919 + (uint32_t) arch);
+            // inclusive; the same numbers on every platform (std::uniform_int_distribution is the library's own)
+            const auto rnd = [&](int64_t lo, int64_t hi) {
+                return lo >= hi ? lo : lo + (int64_t) (rng() % (uint64_t) (hi - lo + 1));
+            };
+            const uint32_t n_ubatch = std::vector<uint32_t>{ 64, 128, 512 }[rnd(0, 2)];
+            const auto make_ctx = [&]() {
+                llama_context_params ctx_params = llama_context_default_params();
+                ctx_params.n_ctx           = n_ctx;
+                ctx_params.n_batch         = 512;
+                ctx_params.n_ubatch        = n_ubatch;
+                ctx_params.n_seq_max       = 2;
+                ctx_params.kv_unified      = true; // a copy shares the cells (between streams it is a pending copy)
+                ctx_params.n_threads       = KEEP_TEST_THREADS;
+                ctx_params.n_threads_batch = KEEP_TEST_THREADS;
+                llama_context_ptr lctx(llama_init_from_model(model.get(), ctx_params));
+                if (!lctx) {
+                    throw std::runtime_error("failed to create llama context");
+                }
+                return lctx;
+            };
+            // tokens [i0, i1) at their positions into sequence s, in one batch; the last token's logits
+            const auto decode = [&](llama_context * lctx, llama_seq_id s, const std::vector<llama_token> & toks,
+                                    const std::vector<llama_pos> & ps, size_t i0, size_t i1) {
+                llama_batch batch = llama_batch_init(i1 - i0, 0, 1);
+                for (size_t i = i0; i < i1; i++) {
+                    common_batch_add(batch, toks[i], ps[i], {s}, i == i1 - 1);
+                }
+                const int32_t ret = llama_decode(lctx, batch);
+                llama_batch_free(batch);
+                if (ret != 0) {
+                    throw std::runtime_error("failed to decode batch");
+                }
+                const float * logits = llama_get_logits_ith(lctx, -1);
+                return std::vector<float>(logits, logits + n_vocab);
+            };
+            const auto state_at = [](llama_context * lctx, llama_seq_id s, int32_t n) {
+                std::vector<uint8_t> ret(llama_state_seq_get_size_at(lctx, s, 0, n));
+                if (ret.empty() || llama_state_seq_get_data_at(lctx, ret.data(), ret.size(), s, 0, n) != ret.size()) {
+                    throw std::runtime_error("failed to save the state");
+                }
+                return ret;
+            };
+
+            llama_context_ptr live = make_ctx();
+            llama_memory_t mem = llama_get_memory(live.get());
+            // the references: made once, cleared (as a fresh context) for each place
+            llama_context_ptr ref_ctx = make_ctx(), restored_ctx = make_ctx(), next_ctx = make_ctx();
+            const auto fresh = [](llama_context_ptr & lctx) {
+                llama_memory_clear(llama_get_memory(lctx.get()), true);
+                return lctx.get();
+            };
+            keep_random_seq model_seq[2];
+            // the attention cells; after a copy the sequences share them, and their recurrent cell until either
+            // decodes (it then takes a cell of its own) or goes
+            std::vector<keep_random_cell> cells;
+            bool rec_shared = false;
+            struct {
+                llama_seq_id seq = -1;
+                llama_pos    n   = 0;
+                bool captured    = false;
+            } keep;
+            struct {
+                llama_seq_id seq = -1;
+                llama_pos    n   = 0;
+            } asked;
+            // The rule, on the cells: the kept state goes when its sequence's positions [p0, p1) change (-1: every
+            // sequence's), moved to start at q0, from or to below its place, and when another sequence moves a cell
+            // the kept sequence holds too from or to below it.
+            const auto changed = [&](llama_seq_id s, llama_pos p0, llama_pos p1, llama_pos q0) {
+                if (keep.seq >= 0 && p0 < p1 && (s < 0 || s == keep.seq) && std::min(p0, q0) < keep.n) {
+                    keep = {};
+                }
+            };
+            const auto moved_shared = [&](llama_pos from, llama_pos to) {
+                if (keep.seq >= 0 && std::min(from, to) < keep.n) {
+                    keep = {};
+                }
+            };
+            const auto attn_of = [&](llama_seq_id c) {
+                std::vector<llama_pos> ret;
+                for (const auto & cell : cells) {
+                    if (cell.seqs & (1u << c)) {
+                        ret.push_back(cell.pos);
+                    }
+                }
+                return ret;
+            };
+            const auto drop_seq = [&](llama_seq_id c, llama_pos p0, llama_pos p1) { // sequence c off [p0, p1)
+                for (auto & cell : cells) {
+                    if (cell.pos >= p0 && cell.pos < p1) {
+                        cell.seqs &= (uint8_t) ~(1u << c);
+                    }
+                }
+                cells.erase(std::remove_if(cells.begin(), cells.end(), [](const keep_random_cell & x) { return x.seqs == 0; }),
+                            cells.end());
+            };
+            // the attention cells below n are positions 0 .. n - 1, one each
+            const auto prefix_ok = [&](llama_seq_id c, llama_pos n) {
+                std::vector<llama_pos> below;
+                for (llama_pos p : attn_of(c)) {
+                    if (p < n) {
+                        below.push_back(p);
+                    }
+                }
+                std::sort(below.begin(), below.end());
+                for (size_t i = 0; i < below.size(); i++) {
+                    if (below[i] != (llama_pos) i) {
+                        return false;
+                    }
+                }
+                return (llama_pos) below.size() == n;
+            };
+            const auto expected = [&](llama_seq_id c, llama_pos n) {
+                const auto & mc = model_seq[c];
+                const bool current = n == mc.rec + 1;
+                const bool kept = keep.seq == c && keep.n == n && keep.captured && n <= mc.rec;
+                return (current || kept) && prefix_ok(c, n);
+            };
+            // a state no fresh decode gives: one of its cells, or its recurrent state, moved by an update
+            const auto moved_state = [&](llama_seq_id c, llama_pos n) {
+                for (const auto & cell : cells) {
+                    if ((cell.seqs & (1u << c)) && cell.pos < n && cell.moved) {
+                        return true;
+                    }
+                }
+                return n == model_seq[c].rec + 1 && model_seq[c].rec_moved;
+            };
+
+            std::string log;
+            bool ok = true;
+            const auto fail = [&](const std::string & what) {
+                if (ok) {
+                    LOG_ERR("%s: %s, seed %u: %s\n%s", __func__, name.c_str(), seed, what.c_str(), log.c_str());
+                }
+                ok = false;
+            };
+
+            for (uint32_t step = 0; step < n_steps && ok; step++) {
+                const llama_seq_id s = (llama_seq_id) (rnd(0, 3) == 0 ? 1 : 0);
+                auto & m = model_seq[s];
+                const int op = (int) rnd(0, 99);
+                char line[256];
+                const bool kept_here = keep.seq == s && keep.n > 1;
+                // a state kept before the end of its sequence (at the end the current state is the same one), and
+                // whether the other sequence shares a cell below it
+                const bool kept_before_end = !mrope && keep.seq >= 0 && keep.captured && keep.n > 1 &&
+                                             keep.n <= model_seq[keep.seq].rec;
+                const bool shared_below = kept_before_end && std::any_of(cells.begin(), cells.end(), [&](const keep_random_cell & x) {
+                    return x.seqs == 3 && x.pos < keep.n;
+                });
+                // A position update of sequence us: add (by may be negative) or divide [p0, p1). A cell it moves moves for
+                // every sequence it holds, the other's kept state's too; the recurrent cell is the other's too while
+                // it is shared.
+                const auto update = [&](llama_seq_id us, bool add, llama_pos p0, llama_pos p1, int by) {
+                    if (add) {
+                        llama_memory_seq_add(mem, us, p0, p1, by);
+                    } else {
+                        llama_memory_seq_div(mem, us, p0, p1, by);
+                    }
+                    const llama_pos q1 = p1 < 0 ? max_pos : p1;
+                    if (p0 >= q1) {
+                        return;
+                    }
+                    changed(us, p0, q1, add ? p0 + by : p0 / by);
+                    const auto move = [&](llama_pos x) { return add ? x + by : x / by; };
+                    for (auto & cell : cells) {
+                        if ((cell.seqs & (1u << us)) && cell.pos >= p0 && cell.pos < q1) {
+                            if (keep.seq >= 0 && keep.seq != us && (cell.seqs & (1u << keep.seq))) {
+                                moved_shared(cell.pos, move(cell.pos));
+                            }
+                            cell.pos = move(cell.pos);
+                            cell.moved = true;
+                        }
+                    }
+                    auto & mu = model_seq[us];
+                    if (mu.rec >= p0 && mu.rec < q1) {
+                        const llama_pos to = move(mu.rec);
+                        if (rec_shared) {
+                            auto & other = model_seq[1 - us];
+                            if (keep.seq == 1 - us) {
+                                moved_shared(mu.rec, to);
+                            }
+                            other.rec = to;
+                            other.rec_moved = true;
+                        }
+                        mu.rec = to;
+                        mu.rec_moved = true;
+                    }
+                };
+                // the other sequence's positions from below the kept place moved forward and back: its own positions
+                // are then where they were, and the kept sequence's too, in the cells they share, which moved
+                const auto round_trip_other = [&](llama_seq_id us) {
+                    const llama_pos p0 = (llama_pos) rnd(0, keep.n - 1);
+                    const int by = (int) rnd(1, 8);
+                    update(us, true, p0, -1, by);
+                    update(us, true, p0 + by, -1, -by);
+                    log += line;
+                    snprintf(line, sizeof(line), "  move seq %d [%d, end) by %d and back\n", us, p0, by);
+                };
+                if (op < 40 || m.rec < 0) {
+                    // a decode, perhaps with a request to keep a state
+                    const llama_pos start = m.rec + 1 + (mrope && rnd(0, 5) == 0 ? (llama_pos) rnd(1, 20) : 0);
+                    const uint32_t len = (uint32_t) rnd(1, 140);
+                    if (cells.size() + len > 900 || start > 900) {
+                        llama_memory_clear(mem, true);
+                        model_seq[0] = {};
+                        model_seq[1] = {};
+                        cells.clear();
+                        rec_shared = false;
+                        keep = {};
+                        log += "  reset (full)\n";
+                        continue;
+                    }
+                    std::vector<llama_token> toks(len);
+                    std::vector<llama_pos> ps(len);
+                    int shape = mrope ? (int) rnd(0, 3) : 0; // 0: consecutive, 1: a jump, 2: a repeat
+                    shape = shape == 3 ? 0 : shape;
+                    const uint32_t at = (uint32_t) rnd(0, len - 1);
+                    const uint32_t run = (uint32_t) rnd(1, 12);
+                    llama_pos p = start;
+                    for (uint32_t i = 0; i < len; i++) {
+                        toks[i] = (llama_token) rnd(0, n_vocab - 1);
+                        if (i > 0) {
+                            p += shape == 2 && i > at && i <= at + run ? 0 : 1;
+                            p += shape == 1 && i == at ? (llama_pos) rnd(1, 20) : 0;
+                        }
+                        ps[i] = p;
+                    }
+                    std::string req = "no request";
+                    if (rnd(0, 9) < 7) {
+                        const int where = (int) rnd(0, 5);
+                        llama_pos k = 0;
+                        switch (where) {
+                            case 0:  k = start + (llama_pos) rnd(1, std::max<int64_t>(1, len - 1)); break; // inside
+                            case 1:  k = start + (llama_pos) (n_ubatch * rnd(0, (len - 1) / n_ubatch)); break; // a ubatch's start
+                            case 2:  k = start + (llama_pos) std::min<int64_t>(len, n_ubatch * rnd(1, 4)); break; // a ubatch's end
+                            case 3:  k = start + (llama_pos) len; break;                       // the batch's end
+                            case 4:  k = start + (llama_pos) len + (llama_pos) rnd(1, 40); break; // past it
+                            default: k = (llama_pos) rnd(1, std::max<int64_t>(1, m.rec + 1)); break; // decoded already
+                        }
+                        k = std::max<llama_pos>(k, 1);
+                        if (!llama_state_seq_keep_at(live.get(), s, k)) {
+                            fail("a request to keep a state was refused");
+                            break;
+                        }
+                        keep = { s, k, false };
+                        asked = { s, k };
+                        req = "keep at " + std::to_string(k);
+                    }
+                    decode(live.get(), s, toks, ps, 0, len);
+                    const uint32_t base = (uint32_t) m.tok.size();
+                    for (uint32_t c = 0; c < len; c += n_ubatch) {
+                        const uint32_t nc = std::min(n_ubatch, len - c);
+                        m.ub.push_back(base + c);
+                        if (keep.seq == s && !keep.captured) {
+                            const int64_t i = (int64_t) keep.n - ps[c];
+                            keep.captured = i > 0 && i <= (int64_t) nc;
+                        }
+                    }
+                    m.tok.insert(m.tok.end(), toks.begin(), toks.end());
+                    m.pos.insert(m.pos.end(), ps.begin(), ps.end());
+                    for (llama_pos q : ps) {
+                        cells.push_back({ q, (uint8_t) (1u << s) });
+                    }
+                    m.rec = ps.back();
+                    rec_shared = false;
+                    snprintf(line, sizeof(line), "  decode seq %d: %u tokens at %d .. %d (%s), %s\n", s, len, ps.front(),
+                            ps.back(), shape == 0 ? "consecutive" : shape == 1 ? "a jump" : "a repeat", req.c_str());
+                } else if (op < 65) {
+                    // a removal: empty, inside, of the last tokens (rejected), from the start, past the end, any, of
+                    // the last tokens from before the kept place (rejected)
+                    const int kind = (int) rnd(0, kept_here ? 7 : 5);
+                    llama_pos p0 = 0, p1 = -1;
+                    switch (kind) {
+                        case 0:  p0 = p1 = (llama_pos) rnd(0, m.rec + 10); break;
+                        case 1:  p0 = (llama_pos) rnd(0, m.rec); p1 = (llama_pos) rnd(p0, m.rec); break;
+                        case 2:  p0 = (llama_pos) rnd(1, std::max(1, m.rec)); p1 = -1; break;
+                        case 3:  p0 = 0; p1 = -1; break;
+                        case 4:  p0 = m.rec + (llama_pos) rnd(1, 10); p1 = -1; break;
+                        case 5:  p0 = (llama_pos) rnd(0, m.rec + 5); p1 = rnd(0, 1) ? -1 : (llama_pos) rnd(p0, m.rec + 5); break;
+                        default: p0 = (llama_pos) rnd(1, keep.n - 1); p1 = -1; break;
+                    }
+                    const bool got = llama_memory_seq_rm(mem, s, p0, p1);
+                    const llama_pos q0 = std::max(p0, 0), q1 = p1 < 0 ? max_pos : p1;
+                    const bool rejected = m.rec >= 0 && 0 < q0 && q0 <= m.rec && q1 > m.rec;
+                    snprintf(line, sizeof(line), "  remove seq %d [%d, %d): %s\n", s, p0, p1, got ? "done" : "rejected");
+                    if (got == rejected) {
+                        log += line;
+                        fail("the removal was " + std::string(got ? "done" : "rejected") + " against the model");
+                        break;
+                    }
+                    if (got) {
+                        // its own positions; another sequence's cells there keep it
+                        changed(s, q0, q1, q0);
+                        drop_seq(s, q0, q1);
+                        if (m.rec >= 0 && q0 <= m.rec && m.rec < q1) {
+                            // the recurrent state goes (the attention cells past the range stay)
+                            m = {};
+                            rec_shared = false;
+                        }
+                    }
+                } else if (op < 85 && !mrope && shared_below && rnd(0, 1) == 0) {
+                    snprintf(line, sizeof(line), "  (the other sequence shares cells below the kept place)\n");
+                    round_trip_other(1 - keep.seq);
+                } else if (op < 85 && !mrope) {
+                    // A position update, of either sequence, after a copy too: add (forward or back) or divide, on an
+                    // empty range, on one after the kept place, or anywhere, or positions moved forward and back again
+                    // (they are then where they were, in cells an update moved).
+                    const bool add = rnd(0, 1) == 0;
+                    const int kind = (int) rnd(0, 3);
+                    llama_pos p0 = kind == 1 && kept_here ? (llama_pos) rnd(keep.n, m.rec + 5) : (llama_pos) rnd(0, m.rec + 10);
+                    llama_pos p1 = kind == 0 ? p0 : kind == 3 || rnd(0, 1) ? -1 : (llama_pos) rnd(p0, m.rec + 10);
+                    int by = add ? (int) rnd(1, 8) : (int) rnd(2, 3);
+                    if (kind == 3) {
+                        // forward and back: the positions from p0 on
+                        update(s, true, p0, -1, by);
+                        update(s, true, p0 + by, -1, -by);
+                        snprintf(line, sizeof(line), "  move seq %d [%d, end) by %d and back\n", s, p0, by);
+                    } else {
+                        if (add && p0 > 0 && rnd(0, 2) == 0) {
+                            by = -std::min<int>(by, p0); // back, no position below 0
+                        }
+                        update(s, add, p0, p1, by);
+                        snprintf(line, sizeof(line), "  %s seq %d [%d, %d) by %d\n", add ? "add" : "divide", s, p0, p1, by);
+                    }
+                } else if (op < 93) {
+                    // the other sequence copied over this one, or, when a state is kept before its sequence's end, the
+                    // kept sequence copied over the other and the copy's positions from below its place moved forward
+                    // and back: the cells they share are the kept state's
+                    const bool kept_source = kept_before_end;
+                    const llama_seq_id dst = kept_source ? 1 - keep.seq : s;
+                    const llama_seq_id src = 1 - dst;
+                    llama_memory_seq_rm(mem, dst, -1, -1);
+                    changed(dst, 0, max_pos, 0);
+                    llama_memory_seq_cp(mem, src, dst, -1, -1);
+                    drop_seq(dst, 0, max_pos);
+                    for (auto & cell : cells) {
+                        if (cell.seqs & (1u << src)) {
+                            cell.seqs |= (uint8_t) (1u << dst);
+                        }
+                    }
+                    model_seq[dst] = model_seq[src];
+                    rec_shared = model_seq[dst].rec >= 0;
+                    snprintf(line, sizeof(line), "  copy seq %d over seq %d\n", src, dst);
+                    if (kept_source) {
+                        round_trip_other(dst);
+                    }
+                } else if (op < 96) {
+                    // this sequence only: the other goes, and with it a state it kept
+                    llama_memory_seq_keep(mem, s);
+                    if (keep.seq != s) {
+                        keep = {};
+                    }
+                    drop_seq(1 - s, 0, max_pos);
+                    model_seq[1 - s] = {};
+                    rec_shared = false;
+                    snprintf(line, sizeof(line), "  keep seq %d only\n", s);
+                } else {
+                    // a full reset, which also clears the kept rows
+                    llama_memory_clear(mem, true);
+                    model_seq[0] = {};
+                    model_seq[1] = {};
+                    cells.clear();
+                    rec_shared = false;
+                    keep = {};
+                    const auto * recurrent = static_cast<llama_memory_hybrid *>(mem)->get_mem_recr();
+                    size_t nonzero = 0;
+                    for (const auto * rows : { &recurrent->r_keep, &recurrent->s_keep }) {
+                        for (const auto * row : *rows) {
+                            if (row) {
+                                std::vector<uint8_t> bytes(ggml_nbytes(row));
+                                ggml_backend_tensor_get(row, bytes.data(), 0, bytes.size());
+                                nonzero += std::count_if(bytes.begin(), bytes.end(), [](uint8_t b) { return b != 0; });
+                            }
+                        }
+                    }
+                    snprintf(line, sizeof(line), "  reset: %zu nonzero kept bytes\n", nonzero);
+                    if (nonzero != 0) {
+                        log += line;
+                        fail("a full reset left the kept rows nonzero");
+                        break;
+                    }
+                }
+                log += line;
+
+                // the checks: each sequence's current length, the kept place, and a place at random
+                for (llama_seq_id c = 0; c < 2 && ok; c++) {
+                    const auto & mc = model_seq[c];
+                    std::vector<llama_pos> places = { mc.rec + 1, (llama_pos) rnd(1, mc.rec + 5) };
+                    if (asked.seq == c) {
+                        places.push_back(asked.n); // the last place asked for, kept or since lost
+                    }
+                    std::sort(places.begin(), places.end());
+                    places.erase(std::unique(places.begin(), places.end()), places.end());
+                    for (const llama_pos n : places) {
+                        if (n < 1) {
+                            continue;
+                        }
+                        const bool want = expected(c, n);
+                        const bool can = llama_state_seq_can_save_at(live.get(), c, n);
+                        n_checked++;
+                        n_savable += can ? 1 : 0;
+                        n_kept += can && n != mc.rec + 1 ? 1 : 0;
+                        if (want != can) {
+                            fail("step " + std::to_string(step) + ": seq " + std::to_string(c) + " after " +
+                                 std::to_string(n) + " tokens: saving " + (can ? "allowed" : "refused") +
+                                 ", the model says " + (want ? "allowed" : "refused"));
+                            break;
+                        }
+                        if (!can) {
+                            continue;
+                        }
+                        if (moved_state(c, n)) {
+                            n_moved++; // savable, and not a fresh decode's: no reference to compare with
+                            continue;
+                        }
+                        // The reference decodes the same tokens of the same sequence in the same ubatches: stopped at n
+                        // (cut inside the ubatch that holds n), or, where that would change the ubatch's shape for the
+                        // other layers (one of the two parts under 32 rows, which the CPU and BLAS kernels compute
+                        // differently), the whole ubatch with the same request to keep the state at n. The states are
+                        // compared whole where the live sequence's attention cells below n lie in the order of their
+                        // positions, as the reference's do (a state lists its cells in the cache's order), else their
+                        // recurrent parts; -0.0 counts as 0.0 (a cleared state row keeps the sign of what it held).
+                        llama_memory_hybrid * hybrid = static_cast<llama_memory_hybrid *>(mem);
+                        bool in_order = true;
+                        {
+                            int64_t last = -1;
+                            for (const auto & [p, cell] : hybrid->get_mem_attn()->get_cells(c).seq_pos_get(c)) {
+                                if (p >= n) {
+                                    break;
+                                }
+                                in_order = in_order && (int64_t) cell > last;
+                                last = cell;
+                            }
+                        }
+                        const llama_state_seq_flags flags = in_order ? 0 : LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY;
+                        n_whole += in_order ? 1 : 0;
+                        const auto state_of = [&](llama_context * lctx, int32_t at, llama_state_seq_flags f) {
+                            std::vector<uint8_t> ret(llama_state_seq_get_size_at(lctx, c, f, at));
+                            if (ret.empty() || llama_state_seq_get_data_at(lctx, ret.data(), ret.size(), c, f, at) != ret.size()) {
+                                throw std::runtime_error("failed to save the state");
+                            }
+                            for (size_t q = 0; q + 4 <= ret.size(); q += 4) {
+                                uint32_t w;
+                                memcpy(&w, &ret[q], 4);
+                                if (w == 0x80000000u) {
+                                    memset(&ret[q], 0, 4);
+                                }
+                            }
+                            return ret;
+                        };
+                        const std::vector<uint8_t> whole = state_at(live.get(), c, n);
+                        const std::vector<uint8_t> saved = state_of(live.get(), n, flags);
+                        size_t j = 0; // the ubatch that holds token n - 1
+                        while (j + 1 < mc.ub.size() && mc.ub[j + 1] < (size_t) n) {
+                            j++;
+                        }
+                        const size_t j_end = j + 1 < mc.ub.size() ? mc.ub[j + 1] : mc.tok.size();
+                        const bool cut = (size_t) n == j_end || ((size_t) n - mc.ub[j] >= 32 && j_end - mc.ub[j] >= 32);
+                        llama_context * ref = fresh(ref_ctx);
+                        for (size_t u = 0; u <= j; u++) {
+                            const size_t i0 = mc.ub[u];
+                            const size_t i1 = u < j ? mc.ub[u + 1] : cut ? (size_t) n : j_end;
+                            if (u == j && !cut && !llama_state_seq_keep_at(ref, c, n)) {
+                                fail("the reference's request to keep a state was refused");
+                            }
+                            decode(ref, c, mc.tok, mc.pos, i0, i1);
+                        }
+                        const std::vector<uint8_t> ref_whole = state_at(ref, c, n);
+                        const std::vector<uint8_t> ref_saved = state_of(ref, n, flags);
+                        const bool same = ref_saved == saved;
+                        // restored whole in a fresh context, the next token, as the reference continues (restored too
+                        // where it went past n): the same logits (with the cells in the same order) and the same state
+                        llama_context * restored = fresh(restored_ctx);
+                        if (llama_state_seq_set_data_ext(restored, whole.data(), whole.size(), c, 0) != whole.size()) {
+                            fail("failed to restore the state after " + std::to_string(n) + " tokens");
+                            break;
+                        }
+                        llama_context * cont = ref;
+                        if (!cut) {
+                            cont = fresh(next_ctx);
+                            llama_state_seq_set_data_ext(cont, ref_whole.data(), ref_whole.size(), c, 0);
+                        }
+                        const std::vector<llama_token> next = { (llama_token) rnd(0, n_vocab - 1) };
+                        const std::vector<llama_pos> at_n = { n };
+                        const bool same_logits = decode(restored, c, next, at_n, 0, 1) == decode(cont, c, next, at_n, 0, 1);
+                        const bool same_next = (!in_order || same_logits) &&
+                                               state_of(restored, n + 1, flags) == state_of(cont, n + 1, flags);
+                        if (!same || !same_next) {
+                            size_t first = 0;
+                            while (first < std::min(saved.size(), ref_saved.size()) && saved[first] == ref_saved[first]) {
+                                first++;
+                            }
+                            fail("step " + std::to_string(step) + ": seq " + std::to_string(c) + " after " +
+                                 std::to_string(n) + " tokens (" + (cut ? "stopped" : "kept") + " reference): " +
+                                 (!same ? "the saved state differs from the reference's (" + std::to_string(saved.size()) +
+                                  " and " + std::to_string(ref_saved.size()) + " bytes, first at " + std::to_string(first) + ")" :
+                                  std::string("the restored state continues differently")));
+                        }
+                    }
+                }
+            }
+            if (!ok) {
+                failed.push_back(seed);
+            }
+            LOG_INF("%s: %s, seed %u, ubatch %u: %s\n%s", __func__, name.c_str(), seed, n_ubatch, ok ? "ok" : "FAIL",
+                    log.c_str());
+        }
+        std::string list;
+        for (uint32_t f : failed) {
+            list += " " + std::to_string(f);
+        }
+        printf("%s: %s: %zu places checked, %zu savable (%zu kept states, %zu with moved cells), %zu compared whole: %s%s\n",
+               __func__, name.c_str(), n_checked, n_savable, n_kept, n_moved, n_whole, failed.empty() ? "OK" : "FAIL, seeds",
+               list.c_str());
+        failures += failed.empty() ? 0 : 1;
+    }
+
+    llama_log_set(ud.callback, ud.user_data);
+    return failures == 0 ? 0 : 1;
+}
+
 // A KV cache allocates its cells as they are used, 8192 at a time (llama_kv_cache::n_grow_default). A context that
 // grows its cache past them while decoding gives the logits of one whose cache holds every cell from the start (two
 // sequences in streams of their own); the cells it held keep what they held as it grows; and a sequence's state
@@ -1982,6 +2947,8 @@ int main(int argc, char ** argv) {
     bool nextn = false;
     bool engram_layouts = false;
     bool dense_ssd = false;
+    bool keep_at = false;
+    bool keep_random = false;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--kv-grow") == 0) {
@@ -1998,6 +2965,14 @@ int main(int argc, char ** argv) {
         }
         if (strcmp(argv[i], "--dense-ssd") == 0) {
             dense_ssd = true;
+            continue;
+        }
+        if (strcmp(argv[i], "--keep-at") == 0) {
+            keep_at = true;
+            continue;
+        }
+        if (strcmp(argv[i], "--keep-random") == 0) {
+            keep_random = true;
             continue;
         }
         if (strcmp(argv[i], "-a") == 0 || strcmp(argv[i], "--arch") == 0) {
@@ -2051,6 +3026,12 @@ int main(int argc, char ** argv) {
         }
         if (dense_ssd) {
             return test_dense_ssd(seed, log_level);
+        }
+        if (keep_at) {
+            return test_keep_at(seed, log_level);
+        }
+        if (keep_random) {
+            return test_keep_random(log_level);
         }
         return test_backends(arch, seed, log_level);
     } catch (const std::exception & err) {
