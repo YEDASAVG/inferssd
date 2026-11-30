@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+import os
 import runpy
 import subprocess
 import sys
@@ -62,6 +63,7 @@ def test_prepare_from_reviewed_companion_only(tmp_path):
     argv = [sys.executable, str(SCRIPT), str(source), str(output)]
     subprocess.run(argv, check=True)
     expected = output.read_bytes()
+    assert expected.splitlines(keepends=True) == [line + b"\r\n" for line in expected.splitlines()]
     assert json.loads(expected) == {
         **profile,
         "context": [context[2]],
@@ -79,3 +81,39 @@ def test_prepare_from_reviewed_companion_only(tmp_path):
         source.write_text(json.dumps(invalid), encoding="utf-8")
         assert subprocess.run(argv, capture_output=True).returncode != 0
         assert output.read_bytes() == expected
+
+
+def test_preserve_reviewed_input_with_hard_linked_output(tmp_path):
+    source = tmp_path / "reviewed.json"
+    output = tmp_path / "selected.json"
+    profile = {
+        "version": 1,
+        "app": "claude-code",
+        "base": ["Reviewed system paragraph. " * 3],
+        "context": [AGENTS, SKILLS],
+    }
+    source.write_text(json.dumps(profile), encoding="utf-8")
+    reviewed = source.read_bytes()
+    os.link(source, output)
+    result = subprocess.run([sys.executable, str(SCRIPT), source, output], capture_output=True)
+    assert result.returncode != 0
+    assert source.read_bytes() == reviewed
+
+
+def test_reject_oversized_selected_companion_before_replacing_output(tmp_path):
+    source = tmp_path / "reviewed.json"
+    output = tmp_path / "selected.json"
+    profile = {
+        "version": 1,
+        "app": "claude-code",
+        "base": [letter * 65536 for letter in "abcdefg"] + ["h" * 65340],
+        "context": [AGENTS, SKILLS],
+    }
+    # The compact input fits. The selected, indented Windows file exceeds 512 KiB.
+    source.write_text(json.dumps(profile, separators=(",", ":")), encoding="utf-8")
+    assert source.stat().st_size <= 512 * 1024
+    output.write_bytes(b"previous companion")
+    result = subprocess.run([sys.executable, str(SCRIPT), source, output], capture_output=True)
+    assert result.returncode != 0
+    assert b"512 KiB" in result.stderr
+    assert output.read_bytes() == b"previous companion"

@@ -6,6 +6,7 @@ import json
 import re
 import runpy
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 AGENTS = "Available agent types for the Agent tool:"
 SKILLS = "The following skills are available for use with the Skill tool:"
@@ -61,17 +62,21 @@ def main():
     parser.add_argument("reviewed_profile", type=Path)
     parser.add_argument("output", type=Path)
     args = parser.parse_args()
-    if args.reviewed_profile.resolve() == args.output.resolve():
+    output = args.output.resolve()
+    if output.exists() and output.samefile(args.reviewed_profile):
         parser.error("Use a separate output path for the selected companion")
     publisher = runpy.run_path(str(Path(__file__).with_name("publish-prefix-caches.py")))
-    profile = publisher["agent_profile"](
-        args.reviewed_profile, {"os": "windows", "app": "claude-code"}
-    )
+    item = {"os": "windows", "app": "claude-code"}
+    profile = publisher["agent_profile"](args.reviewed_profile, item)
     profile["context"] = select_context(profile["context"])
     profile.update(canonical_tool_order=True, compact_tool_schemas=True)
     # Match the staged Windows companions byte-for-byte even when prepared on Linux.
-    with args.output.open("w", encoding="utf-8", newline="\r\n") as stream:
-        print(json.dumps(profile, ensure_ascii=False, indent=2), file=stream)
+    with TemporaryDirectory(dir=output.parent) as staging:
+        candidate = Path(staging) / output.name
+        with candidate.open("w", encoding="utf-8", newline="\r\n") as stream:
+            print(json.dumps(profile, ensure_ascii=False, indent=2), file=stream)
+        publisher["agent_profile"](candidate, item)
+        candidate.replace(output)
 
 
 if __name__ == "__main__":
