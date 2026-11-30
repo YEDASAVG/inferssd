@@ -792,6 +792,42 @@ static void test_compact_schema_display() {
     require(compact_parameter_schema(tricky) == tricky, "required keys without a listed property remain exact");
 }
 
+static void test_claude_desktop_scheduled_tools(const server_chat_params & opt) {
+    const std::string builtin = "mcp__ccd_turn__state";
+    const std::string create = "mcp__scheduled-tasks__create_scheduled_task";
+    const std::string list = "mcp__scheduled-tasks__list_scheduled_tasks";
+    const std::string plugin = "mcp__aaa__lookup";
+    const std::string similar = "mcp__scheduled-tasks-plus__lookup";
+    const auto render = [&](const std::vector<std::string> & names, bool canonical, const std::string & app) {
+        json functions = json::array();
+        for (const auto & name : names) {
+            functions.push_back({{"type", "function"}, {"function", {{"name", name}, {"description", "Look up a task."},
+                {"parameters", {{"type", "object"}, {"properties", json::object()}}}}}});
+        }
+        json body = {{SERVER_AGENT_PREFIX_APP, app}, {SERVER_CANONICAL_TOOL_ORDER, canonical}, {"tools", functions},
+                     {"messages", {{{"role", "system"}, {"content", "Project instructions."}},
+                                   {{"role", "user"}, {"content", "Look up the current task."}}}}};
+        std::vector<raw_buffer> files;
+        return oaicompat_chat_params_parse(body, opt, files, false).at("prompt").get<std::string>();
+    };
+    const auto off = render({plugin, builtin}, true, "claude-desktop");
+    require(off.find(create) == std::string::npos && off.find(list) == std::string::npos,
+            "disabled Desktop scheduled tasks stay absent");
+    const auto stock = render({list, create, builtin}, true, "claude-desktop");
+    const auto added = render({similar, plugin, list, create, builtin}, true, "claude-desktop");
+    const auto last = stock.find(list);
+    require(stock.find(builtin) < stock.find(create) && stock.find(create) < last && last != std::string::npos &&
+            added.compare(0, last + list.size(), stock, 0, last + list.size()) == 0 &&
+            added.find(list) < added.find(plugin) && added.find(plugin) < added.find(similar) &&
+            added.find(similar) != std::string::npos, "Desktop keeps the scheduled group ahead of third-party servers");
+    const auto old = render({list, create, plugin}, false, "claude-desktop");
+    require(old.find(plugin) < old.find(list) && old.find(list) < old.find(create) && old.find(create) != std::string::npos,
+            "legacy Desktop companions keep the original group order");
+    const auto cli = render({list, create, plugin}, true, "claude-code");
+    require(cli.find(plugin) < cli.find(create) && cli.find(create) != std::string::npos,
+            "the scheduled namespace is ordinary MCP on the CLI");
+}
+
 static void test_first_tool_branch(server_chat_params & opt, const std::string & model, bool compact) {
     const auto tool = [](const std::string & name) {
         return json{{"type", "function"}, {"function", {{"name", name}, {"description", "Private help for " + name},
@@ -884,6 +920,7 @@ static void test_profile_tool_layout(const std::filesystem::path & directory, co
         server_chat_params opt{};
         opt.use_jinja = true;
         opt.tmpls = common_chat_templates_init(nullptr, tmpl);
+        test_claude_desktop_scheduled_tools(opt);
         test_first_tool_branch(opt, name, false);
         test_first_tool_branch(opt, name, true);
         opt.building_prefix_pack = false;
