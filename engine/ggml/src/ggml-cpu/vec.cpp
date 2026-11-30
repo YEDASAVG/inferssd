@@ -154,7 +154,8 @@ static inline float bf16_avx2_reduce(const __m256 (&sum)[4]) {
     __m128 lanes = _mm_add_ps(_mm256_extractf128_ps(combined, 1), _mm256_castps256_ps128(combined));
     lanes = _mm_add_ps(lanes, _mm_movehl_ps(lanes, lanes));
     lanes = _mm_add_ss(lanes, _mm_movehdup_ps(lanes));
-    return _mm_cvtss_f32(lanes);
+    // Match the single-column dot's final addition to a zero FP64 sum.
+    return float(ggml_float(0) + _mm_cvtss_f32(lanes));
 }
 
 // The two token columns share weight loads and keep independent accumulators.

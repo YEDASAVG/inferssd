@@ -1155,7 +1155,7 @@ static void checkpoint_bf16_experts(const std::string & alias, const std::string
 
 static void nvfp4_checkpoint_test(int threads) {
     namespace fs = std::filesystem;
-    constexpr int side = 256, experts = 2, layer = 2, tokens = 3;
+    constexpr int side = 256, experts = 2, layer = 2, tokens = 3, slots = 3;
     const std::string temporary = test_resources::temp_file("ssd-nvfp4-checkpoint");
     test_resources::remove_file(temporary);
     const auto directory = fs::u8path(temporary);
@@ -1176,7 +1176,7 @@ static void nvfp4_checkpoint_test(int threads) {
         specs.push_back({tensor_name(layer, role), experts, side, side});
     }
 
-    auto write_fixture = [&](const std::string & stem, bool quantized, bool bad_marker = false) {
+    auto write_fixture = [&](const std::string & stem, bool quantized, bool bad_marker = false, bool subnormal = false) {
         const std::string shard = stem + ".safetensors";
         std::string header = "{", manifest = R"({"weight_map":{)";
         std::vector<char> bytes;
@@ -1217,6 +1217,13 @@ static void nvfp4_checkpoint_test(int threads) {
                         const size_t offset = (size_t(expert) * side + column) * side + row;
                         plain[offset] = ggml_fp32_to_bf16(fp4[high] * scale * global[expert]);
                         plain[offset + side] = ggml_fp32_to_bf16(fp4[low] * scale * global[expert]);
+                        if (subnormal) {
+                            // Two positive subnormal gate terms and negative
+                            // down weights exercise a negative underflow.
+                            const uint16_t bits = role == SSD_EXPERT_DOWN ? 0x8001 :
+                                role == SSD_EXPERT_GATE && column == 0 ? 0x0001 : 0;
+                            plain[offset].bits = plain[offset + side].bits = bits;
+                        }
                     }
                 }
             }
@@ -1249,7 +1256,7 @@ static void nvfp4_checkpoint_test(int threads) {
     require(!ssd::store::source_index::open_safetensors(packed_index, specs), "NVFP4 admission without adapter opt-in");
     const auto raw_index = write_fixture("raw", false);
 
-    auto infer = [&](const std::string & index, bool quantized) {
+    auto infer = [&](const std::string & index, bool quantized, bool subnormal = false) {
         auto source = ssd::store::source_index::open_safetensors(index, specs, {}, true);
         require(bool(source), source.error);
         std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx(
@@ -1269,21 +1276,39 @@ static void nvfp4_checkpoint_test(int threads) {
         prefill_ptr prefill(ssd_cpu_prefill_create(sink.get(), error, sizeof(error)), ssd_cpu_prefill_destroy);
         require(bool(prefill), error);
         const ssd_cpu_sink_activation activation = {SSD_CPU_SINK_ACTIVATION_SWIGLU_OAI_BF16, 0, 0, 7, nullptr, 0};
-        const std::array<int32_t, 6> ids{0, 1, 1, 0, 0, 1};
-        const std::array<float, 6> weights{0.25f, 0.75f, 0.625f, 0.375f, 0.75f, 0.25f};
+        const std::array<int32_t, tokens * slots> ids{0, 1, 0, 1, 0, 1, 0, 1, 1};
+        const std::array<float, tokens * slots> weights{0.125f, 0.75f, 0.125f, 0.5f, 0.375f, 0.125f, 0.75f, 0.125f, 0.125f};
         std::vector<float> x(side * tokens), output(x.size());
-        for (size_t i = 0; i < x.size(); ++i) { x[i] = std::sin(float(i) * 0.013f) * 0.25f; }
+        for (size_t i = 0; i < x.size(); ++i) {
+            x[i] = subnormal ? 1.0f : std::sin(float(i) * 0.013f) * 0.25f;
+        }
         ssd_cpu_prefill_stats stats{};
         require(ssd_cpu_prefill_run_activation(prefill.get(), layer, x.data(), ids.data(), weights.data(),
-                    2, tokens, &activation, output.data(), &stats, error, sizeof(error)), error);
+                    slots, tokens, &activation, output.data(), &stats, error, sizeof(error)), error);
         require(stats.ssd_experts == experts && stats.stream.read_requests == experts * SSD_EXPERT_ROLES,
             "test did not route both experts through the SSD ring");
         require(stats.stream.ring_read_bytes + stats.stream.cache_fill_read_bytes == stats.stream.read_bytes,
             "NVFP4 scale bytes were omitted from SSD read accounting");
+
+        // Two paired columns and an odd tail must match the existing one-column
+        // path, including duplicate weighted slots, for both weight formats.
+        std::vector<float> reference(output.size());
+        for (int token = 0; token < tokens; ++token) {
+            const int row = token * side;
+            const int route = token * slots;
+            require(ssd_cpu_prefill_run_activation(prefill.get(), layer, x.data() + row, ids.data() + route,
+                        weights.data() + route, slots, 1, &activation, reference.data() + row,
+                        nullptr, error, sizeof(error)), error);
+        }
+        require(std::memcmp(output.data(), reference.data(), output.size() * sizeof(float)) == 0,
+            "grouped BF16 expert results differ from single-column prefill");
         return std::make_pair(std::move(output), stats.stream.read_bytes);
     };
     const auto raw = infer(raw_index, false);
     const auto packed = infer(packed_index, true);
+    const auto underflow = infer(write_fixture("subnormal", false, false, true), false, true);
+    require(std::all_of(underflow.first.begin(), underflow.first.end(), [](float v) { return v == 0.0f; }),
+        "subnormal BF16 expert fixture did not underflow to zero");
     require(std::any_of(raw.first.begin(), raw.first.end(), [](float v) { return v != 0; }), "empty BF16 result");
     require(raw.first.size() == packed.first.size() &&
         std::memcmp(raw.first.data(), packed.first.data(), raw.first.size() * sizeof(float)) == 0,
