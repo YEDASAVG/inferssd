@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <optional>
 #include <random>
 #include <stdexcept>
@@ -301,6 +302,80 @@ static void test_import_replacement(common_params params, const fs::path & work)
     require_completion(request(), prefix_tokens, base_token, "the live server must load a valid same-path replacement");
 }
 
+enum class writable_change { missing, corrupt, replaced };
+
+static std::string file_bytes(const fs::path & path) {
+    std::ifstream file(path, std::ios::binary);
+    require(bool(file), "could not open the cache file for comparison");
+    return {std::istreambuf_iterator<char>(file), {}};
+}
+
+static void test_writable_repair(common_params params, const fs::path & dir, writable_change change) {
+    require(fs::create_directory(dir), "could not create the writable-cache directory");
+    params.cache_disk = dir.string();
+    params.slot_prompt_similarity = 0;
+    const llama_tokens source(32, base_token), donor(32, 3 + 'x'), filler(32, 3 + 'z');
+    server_run original(params);
+    const auto request = [&](const llama_tokens & tokens) {
+        return first_token(original.server, tokens, {}, -1, 0, 0);
+    };
+    request(source);
+    request(filler);
+
+    char desc[256];
+    llama_model_desc(llama_get_model(original.server.get_llama_context()), desc, sizeof(desc));
+    const auto fingerprint = "prefix-cache 1|" + server_model_files_identity({params.model.path}) + "|" + desc;
+    server_prompt_cache index(0, 0);
+    index.use_prefix_dir(dir.string(), fingerprint);
+    require(index.states.size() == 1, "expected exactly one saved writable prefix");
+    const auto & entry = index.states.front();
+    const fs::path path = entry.file;
+    std::string replacement_bytes;
+    if (change == writable_change::missing) {
+        require(fs::remove(path), "could not remove the writable prefix");
+    } else if (change == writable_change::corrupt) {
+        // Invalidate n_stream while preserving the enclosing header and all section sizes.
+        std::fstream file(path, std::ios::binary | std::ios::in | std::ios::out);
+        uint32_t streams = 0;
+        file.seekg(entry.file_data_offset);
+        file.read(reinterpret_cast<char *>(&streams), sizeof(streams));
+        require(bool(file) && streams == 1, "expected a single native KV stream");
+        streams = 0;
+        file.seekp(entry.file_data_offset);
+        file.write(reinterpret_cast<const char *>(&streams), sizeof(streams));
+        file.close();
+        require(bool(file), "could not invalidate the writable KV section");
+    } else {
+        // Generate the donor in another server so only its new location can serve its tokens.
+        const auto donor_dir = dir / "donor";
+        require(fs::create_directory(donor_dir), "could not create the donor cache");
+        params.cache_disk = donor_dir.string();
+        server_run producer(params);
+        first_token(producer.server, donor, {}, -1, 0, 0);
+        first_token(producer.server, filler, {}, -1, 0, 0);
+        index.use_prefix_dir(donor_dir.string(), fingerprint);
+        require(index.states.size() == 1, "expected a single donor prompt");
+        const fs::path replacement = index.states.front().file;
+        require(fs::file_size(replacement) == fs::file_size(path), "expected a same-size valid writable replacement");
+        replacement_bytes = file_bytes(replacement);
+        fs::last_write_time(replacement, fs::last_write_time(path));
+        fs::rename(replacement, path);
+    }
+
+    require_completion(request(source), 0, base_token, "a modified writable entry must cold-prefill the old tokens");
+    request(filler); // save the recomputed source under its original token key
+    auto extended = source;
+    extended.push_back(3 + 'y');
+    require_completion(request(extended), source.size(), base_token, "the recomputed writable prefix must be reusable");
+    if (change == writable_change::replaced) {
+        require(file_bytes(path) == replacement_bytes, "saving the old tokens clobbered their valid replacement");
+        auto donor_request = donor;
+        donor_request.push_back(3 + 'y');
+        require_completion(request(donor_request), donor.size(), base_token,
+                "the replacement must serve the real tokens stored in its header");
+    }
+}
+
 static void slot_file(server_context & server, const fs::path & path, bool save) {
     auto reader = server.get_response_reader();
     server_task request(save ? SERVER_TASK_TYPE_SLOT_SAVE : SERVER_TASK_TYPE_SLOT_RESTORE);
@@ -524,6 +599,9 @@ static void test_restart(const fs::path & work) {
             "restart did not restore the exact shared prefix for a different suffix");
     test_cold_state_format(params);
     test_import_replacement(params, work);
+    test_writable_repair(params, work / "deleted-cache", writable_change::missing);
+    test_writable_repair(params, work / "corrupt-cache", writable_change::corrupt);
+    test_writable_repair(params, work / "replaced-cache", writable_change::replaced);
 
     const fs::path adapter = work / "adapter.gguf";
     write_adapter(adapter, 4.0f);

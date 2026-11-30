@@ -149,6 +149,7 @@ struct server_prompt {
     // Empty for the base model. No key means the slot's state cannot be shared.
     std::optional<std::string> adapter_key = std::string();
     std::optional<ssd::platform::file_identity> prefix_identity;
+    std::optional<ssd::platform::file_identity> writable_version;
     // Checked section offsets belong to this file version and this server context.
     struct format_checks {
         const llama_context * ctx = nullptr;
@@ -183,6 +184,7 @@ struct server_prompt {
             read_only,
             adapter_key,
             prefix_identity,
+            writable_version,
             {},
         };
     }
@@ -478,7 +480,8 @@ private:
     void remove_obsolete(const server_prompt & prompt, common_context_seq_rm_type seq_rm_type);
     // removes the states `prompt` supersedes, except `saved`, the cache's own entry of it
     void remove_superseded(const server_prompt & prompt, const server_prompt * saved);
-    bool contains(const server_prompt & prompt, common_context_seq_rm_type seq_rm_type);
+    void refresh_writable_files();
+    bool contains(const server_prompt & prompt, common_context_seq_rm_type seq_rm_type, llama_context * ctx);
     void remove(std::list<server_prompt>::iterator it);
     // reads the prefix cache directory again if it changed since the last read
     void scan_prefix_dir();

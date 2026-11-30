@@ -31,7 +31,12 @@ extern "C" {
 #include <memory>
 #include <mutex>
 
-#if defined(__linux__)
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#elif defined(__linux__)
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -203,7 +208,8 @@ using json = nlohmann::ordered_json;
 static bool server_prompt_can_restore_prefix(
         const server_prompt        & prompt,
         int64_t                      n_tokens,
-        common_context_seq_rm_type   seq_rm_type) {
+        common_context_seq_rm_type   seq_rm_type,
+        const server_prompt_checkpoint ** restored_from = nullptr) {
     if (n_tokens < 0 || n_tokens > prompt.n_tokens()) {
         return false;
     }
@@ -220,6 +226,7 @@ static bool server_prompt_can_restore_prefix(
     // it only afterwards (fill_kept). So it makes no prefix of the prompt restorable from the entry the prompt becomes.
     for (const auto & checkpoint : prompt.checkpoints) {
         if (!checkpoint.kept && !checkpoint.empty() && checkpoint.n_tokens == n_tokens) {
+            if (restored_from) { *restored_from = &checkpoint; }
             return true;
         }
     }
@@ -485,7 +492,7 @@ static bool server_prompt_read_header(FILE * f, const std::string & fingerprint,
 // The index is a lookup hint. A replacement may have different tokens or
 // checkpoints, so its state cannot be restored using the previous match.
 static bool server_prompt_same_layout(const server_prompt & indexed, const server_prompt & opened) {
-    return indexed.tokens.get_tokens() == opened.tokens.get_tokens() &&
+    return indexed.adapter_key == opened.adapter_key && indexed.tokens.get_tokens() == opened.tokens.get_tokens() &&
            indexed.file_data_offset == opened.file_data_offset &&
            indexed.file_data_size == opened.file_data_size &&
            std::equal(indexed.checkpoints.begin(), indexed.checkpoints.end(),
@@ -579,7 +586,9 @@ void server_prompt_cache::use_dir(const std::string & dir, const std::string & f
         server_prompt prompt;
         bool ok = false;
         if (FILE * f = std::fopen(path.c_str(), "rb")) {
-            ok = server_prompt_read_header(f, fingerprint, prompt);
+            ssd::platform::file_identity version;
+            ok = server_prompt_read_header(f, fingerprint, prompt) && server_prompt_file_identity(f, version);
+            if (ok) { prompt.writable_version = version; }
             std::fclose(f);
         }
         if (!ok) {
@@ -688,19 +697,94 @@ void server_prompt_cache::scan_prefix_dir() {
     SRV_WRN("prefix caches in %s: %zu found\n", prefix_dir.c_str(), n_found);
 }
 
-bool server_prompt_cache::contains(const server_prompt & prompt, common_context_seq_rm_type seq_rm_type) {
+// Inspect actual serialized tensor descriptors once per file version and native context.
+static bool server_prompt_compatible(server_prompt & entry, const server_prompt_checkpoint * checkpoint,
+                                     llama_context * ctx, FILE * file) {
+    if (entry.file.empty()) {
+        return true; // in-memory entries are serialized by this context
+    }
+    ssd::platform::file_identity version;
+    if (!ctx || !server_prompt_file_identity(file, version) ||
+        (entry.prefix_identity && *entry.prefix_identity != version) ||
+        (!entry.read_only && entry.writable_version != version) ||
+        entry.file_data_offset > version.size || entry.file_data_size != version.size - entry.file_data_offset) {
+        return false;
+    }
+    auto & checked = entry.checked;
+    if (checked.ctx != ctx || checked.file != version) {
+        checked = { ctx, version, {} };
+    }
+    const auto compatible = [&](size_t offset, size_t size, llama_state_seq_flags flags) {
+        const auto it = checked.sections.find(offset);
+        if (it != checked.sections.end()) {
+            return it->second;
+        }
+        const bool result = server_prompt_file_seek(file, offset, SEEK_SET) == 0 &&
+                            llama_state_seq_file_compatible(ctx, file, size, flags);
+        if (!std::ferror(file)) {
+            checked.sections.emplace(offset, result);
+        }
+        return result;
+    };
+    return compatible(entry.file_data_offset, entry.file_data_size, 0) &&
+           (!checkpoint || !checkpoint->data.empty() ||
+             compatible(checkpoint->file_offset, checkpoint->file_size, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+}
+
+// Rebind the token index before ranking. Another writable file at the old pathname
+// can have the same size and native layout while representing different tokens.
+void server_prompt_cache::refresh_writable_files() {
+    for (auto it = states.begin(); it != states.end();) {
+        auto current = it++;
+        if (current->file.empty() || current->read_only) {
+            continue;
+        }
+        std::unique_ptr<FILE, decltype(&std::fclose)> file(ssd::platform::open_stream(current->file.c_str()), std::fclose);
+        if (!file) {
+            if (errno == ENOENT) {
+                states.erase(current);
+            }
+            continue;
+        }
+        ssd::platform::file_identity version, after;
+        if (!server_prompt_file_identity(file.get(), version) || current->writable_version == version) {
+            continue;
+        }
+        server_prompt opened;
+        if (!server_prompt_read_header(file.get(), fingerprint, opened) ||
+                !server_prompt_file_identity(file.get(), after) || version != after) {
+            continue; // The unverified version cannot pass server_prompt_compatible.
+        }
+        if (!server_prompt_same_layout(*current, opened)) {
+            opened.file = current->file;
+            *current = std::move(opened);
+        }
+        current->writable_version = version;
+    }
+}
+
+bool server_prompt_cache::contains(const server_prompt & prompt, common_context_seq_rm_type seq_rm_type, llama_context * ctx) {
+    if (ctx) { refresh_writable_files(); }
     for (auto it = states.begin(); it != states.end(); ++it) {
         if (!prompt.adapter_key || it->adapter_key != prompt.adapter_key) {
             continue;
         }
-        const int lcp = it->tokens.get_common_prefix(prompt.tokens);
-        if (lcp == (int) prompt.tokens.size() && server_prompt_can_restore_prefix(*it, prompt.n_tokens(), seq_rm_type)) {
-            states.splice(states.end(), states, it);
-            if (!states.back().file.empty() && !states.back().read_only) {
-                server_prompt_file_touch(states.back().file);
-            }
-            return true;
+        const server_prompt_checkpoint * checkpoint = nullptr;
+        if (it->tokens.get_common_prefix(prompt.tokens) != prompt.tokens.size() ||
+                !server_prompt_can_restore_prefix(*it, prompt.n_tokens(), seq_rm_type, &checkpoint)) {
+            continue;
         }
+        if (ctx && !it->file.empty()) {
+            std::unique_ptr<FILE, decltype(&std::fclose)> file(ssd::platform::open_stream(it->file.c_str()), std::fclose);
+            if (!server_prompt_compatible(*it, checkpoint, ctx, file.get())) {
+                continue;
+            }
+        }
+        states.splice(states.end(), states, it);
+        if (!states.back().file.empty() && !states.back().read_only) {
+            server_prompt_file_touch(states.back().file);
+        }
+        return true;
     }
     return false;
 }
@@ -720,7 +804,16 @@ void server_prompt_cache::remove(std::list<server_prompt>::iterator it) {
         }
         kept_cv.notify_all();
         std::error_code ec;
-        std::filesystem::remove(it->file, ec);
+        bool owned = true;
+        if (it->writable_version) {
+            std::unique_ptr<FILE, decltype(&std::fclose)> file(ssd::platform::open_stream(it->file.c_str()), std::fclose);
+            ssd::platform::file_identity version;
+            server_prompt opened;
+            owned = server_prompt_file_identity(file.get(), version) && server_prompt_same_file(version, *it->writable_version) &&
+                    (version == *it->writable_version ||
+                     (server_prompt_read_header(file.get(), fingerprint, opened) && server_prompt_same_layout(*it, opened)));
+        }
+        if (owned) { std::filesystem::remove(it->file, ec); }
     }
     states.erase(it);
 }
@@ -772,7 +865,7 @@ void server_prompt_cache::save(
     server_ssd_memory_change budget_changes(ctx);
     const int32_t n_state = current ? -1 : prompt.n_tokens();
 
-    if (contains(prompt, seq_rm_type)) {
+    if (contains(prompt, seq_rm_type, ctx)) {
         SRV_WRN("%s", " - prompt is already in the cache, skipping\n");
         return;
     }
@@ -870,12 +963,11 @@ void server_prompt_cache::save(
     }
     char name[32];
     std::snprintf(name, sizeof(name), "%016" PRIx64 ".prompt", hash);
-    const std::string path = (std::filesystem::path(dir) / name).string();
+    std::string path = (std::filesystem::path(dir) / name).string();
     const std::string tmp  = path + ".tmp";
 
     server_prompt entry;
     entry.tokens = prompt.tokens.clone();
-    entry.file   = path;
     entry.n_conversation = prompt.n_conversation;
     entry.adapter_key = prompt.adapter_key;
 
@@ -947,8 +1039,28 @@ void server_prompt_cache::save(
     }
     std::error_code ec;
     if (ok) {
-        std::filesystem::rename(tmp, path, ec);
-        ok = !ec;
+        // Publish without replacing an existing name. A corrupt or externally replaced
+        // entry may still occupy the token-derived name after failing duplicate checks.
+        const auto stem = std::filesystem::path(path).replace_extension();
+        for (size_t suffix = 1;; ++suffix) {
+#if defined(_WIN32)
+            if (MoveFileW(std::filesystem::path(tmp).c_str(), std::filesystem::path(path).c_str())) {
+                break;
+            }
+            ec = std::error_code(GetLastError(), std::system_category());
+#else
+            std::filesystem::create_hard_link(tmp, path, ec);
+            if (!ec) {
+                std::filesystem::remove(tmp, ec);
+                break;
+            }
+#endif
+            if (ec != std::errc::file_exists) {
+                ok = false;
+                break;
+            }
+            path = stem.string() + "-" + std::to_string(suffix) + ".prompt";
+        }
     }
     if (!ok) {
         SRV_WRN(" - failed to write cached prompt %s\n", path.c_str());
@@ -956,6 +1068,8 @@ void server_prompt_cache::save(
         return;
     }
 
+    entry.file = path;
+    if (written_identified) { entry.writable_version = written; }
     states.push_back(std::move(entry));
 
     // only now that the new state is on disk
@@ -1009,39 +1123,6 @@ void server_prompt_cache::save(
     }
 }
 
-// Inspect actual serialized tensor descriptors once per file version and native context.
-static bool server_prompt_compatible(server_prompt & entry, const server_prompt_checkpoint * checkpoint,
-                                     llama_context * ctx, FILE * file) {
-    if (entry.file.empty()) {
-        return true; // in-memory entries are serialized by this context
-    }
-    ssd::platform::file_identity version;
-    if (!ctx || !server_prompt_file_identity(file, version) ||
-        (entry.prefix_identity && *entry.prefix_identity != version) ||
-        entry.file_data_offset > version.size || entry.file_data_size != version.size - entry.file_data_offset) {
-        return false;
-    }
-    auto & checked = entry.checked;
-    if (checked.ctx != ctx || checked.file != version) {
-        checked = { ctx, version, {} };
-    }
-    const auto compatible = [&](size_t offset, size_t size, llama_state_seq_flags flags) {
-        const auto it = checked.sections.find(offset);
-        if (it != checked.sections.end()) {
-            return it->second;
-        }
-        const bool result = server_prompt_file_seek(file, offset, SEEK_SET) == 0 &&
-                            llama_state_seq_file_compatible(ctx, file, size, flags);
-        if (!std::ferror(file)) {
-            checked.sections.emplace(offset, result);
-        }
-        return result;
-    };
-    return compatible(entry.file_data_offset, entry.file_data_size, 0) &&
-           (!checkpoint || !checkpoint->data.empty() ||
-             compatible(checkpoint->file_offset, checkpoint->file_size, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
-}
-
 std::list<server_prompt>::iterator server_prompt_cache::best_to_load(
         const server_prompt              & prompt,
         const server_tokens              & tokens_new,
@@ -1051,6 +1132,7 @@ std::list<server_prompt>::iterator server_prompt_cache::best_to_load(
         const server_prompt_checkpoint  ** checkpoint,
         int64_t                          * n_tokens,
         const std::vector<const server_prompt *> & refused) {
+    refresh_writable_files();
     auto it_best = states.end();
     const server_prompt_checkpoint * checkpoint_best = nullptr;
     int64_t n_tokens_best = -1;
@@ -1216,8 +1298,9 @@ server_prompt_cache::take_result server_prompt_cache::take(
         // A replacement or a read error after selection must leave the slot untouched.
         if (it_best->read_only) {
             prefix_dir_time = -1;
+            states.erase(it_best);
         }
-        states.erase(it_best);
+        // A writable replacement is reindexed before the next selection.
         return take_result::stale_index;
     }
     const server_prompt & entry = it_best->read_only ? opened : *it_best;
