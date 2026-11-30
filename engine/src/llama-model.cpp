@@ -10508,6 +10508,17 @@ int32_t llama_model_n_head_kv(const llama_model * model) {
     return model->hparams.n_head_kv();
 }
 
+bool llama_model_swa_covers(const llama_model * model, llama_pos first, llama_pos next) {
+    if (first < 0 || next < 0) {
+        return false;
+    }
+    // The historical positions visible to a sliding layer form a contiguous suffix. Test the
+    // latest missing past position with the graph's mask (a chunk boundary needs no past rows).
+    const llama_pos missing = std::min(first, next) - 1;
+    const auto & hp = model->hparams;
+    return missing < 0 || llama_hparams::is_masked_swa(hp.n_swa, hp.swa_type, missing, next);
+}
+
 int32_t llama_model_n_swa(const llama_model * model) {
     // the V4.1 cache keeps a sliding window, but its compressed streams make it unusable as a
     // rollback window, so report none (upstream does the same for DeepSeek-V4)

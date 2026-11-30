@@ -78,10 +78,11 @@ On startup each server indexes its own files and cleans up its own unfinished wr
 its configuration and unreadable files. Files belonging to other configurations stay in place. Each server applies
 `--cache-disk-mib` to its own files.
 
-A server with full-size sliding windows (`--swa-full`) restores the state of a writer without them too, of the same
-fingerprint, and that state holds the sliding layers' rows of the window before its end only. Where a prompt parts from
-such a state at a token whose window reaches back past those rows, the server evaluates the prompt anew; where the
-state holds the whole window, it continues from it.
+A server with full-size sliding windows (`--swa-full`) can restore a compact writer's cache with the same
+fingerprint. It checks the rows needed by the first token it will evaluate, including a replay of the last prompt
+token. For chunked attention, the first token in a new chunk can start without sliding-layer rows from the previous
+chunk. If the restored window lacks required rows, the server searches its checkpoints for a usable prefix. It
+reprocesses the prompt from the beginning when no checkpoint qualifies.
 
 A server whose attention is not causal (`--attention non-causal`, or a model or metadata override that turns causal
 attention off) takes no prefix cache and keeps no prompt cache or context checkpoints: each row of its state depends on

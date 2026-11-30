@@ -568,6 +568,8 @@ extern "C" {
     LLAMA_API int32_t llama_model_n_layer    (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_head     (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_head_kv  (const struct llama_model * model);
+    // Whether the retained sliding rows starting at first cover the history attended to at next.
+    LLAMA_API bool llama_model_swa_covers(const struct llama_model * model, llama_pos first, llama_pos next);
     LLAMA_API int32_t llama_model_n_swa      (const struct llama_model * model);
 
     // Get the model's RoPE frequency scaling factor

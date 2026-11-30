@@ -3517,26 +3517,20 @@ private:
                                     SLT_WRN(slot, "%s\n", st1.str().c_str());
                                 }
 
-                                // A full-size window (--swa-full) holds every row this server computes, but a state
-                                // restored from a cached prompt may be of a writer that kept only the model's window.
-                                // The first token evaluated, at pos_eval, attends in a sliding layer to the positions
-                                // after pos_eval - n_swa_model (llama_hparams::is_masked_swa), back to pos_min_need,
-                                // and the state holds those from pos_min on.
-                                bool rows_missing = false;
-                                if (n_swa == 0 && n_swa_model > 0) {
-                                    // [TAG_PROMPT_LOGITS] evaluates the last prompt token again
-                                    const int32_t n_eval = n_past == slot.task->n_tokens() ? n_past - 1 : n_past;
-                                    const llama_pos pos_eval = slot.prompt.tokens.pos_next(n_eval);
-                                    const llama_pos pos_min_need = std::max(0, pos_eval - n_swa_model + 1);
-                                    rows_missing = pos_min > pos_min_need;
-                                }
-
-                                if (rows_missing) {
-                                    SLT_WRN(slot, "n_past = %d, seq_id = %d, pos_min = %d: the restored state lacks rows of the model's window (%d)\n", n_past, slot.id, pos_min, n_swa_model);
-                                    SLT_WRN(slot, "%s", "forcing full prompt re-processing\n");
-                                    pos_next = 0;
-                                    n_past = 0;
-                                } else if (pos_min >= pos_min_thold) {
+                                // A full-size reader may have restored a compact writer's window. Check the
+                                // first position actually evaluated, including the replay for prompt logits.
+                                const bool full_window = n_swa == 0 && n_swa_model > 0;
+                                const auto covers = [&](llama_pos first, int cached) {
+                                    const int eval = cached == slot.task->n_tokens() ? cached - 1 : cached;
+                                    return llama_model_swa_covers(model, first, slot.prompt.tokens.pos_next(eval));
+                                };
+                                if (full_window ? !covers(pos_min, n_past) : pos_min >= pos_min_thold) {
+                                    const auto resume_pos = [&](const server_prompt_checkpoint & cp) {
+                                        return std::min(pos_next, std::max(cp.pos_min + 1, cp.pos_max));
+                                    };
+                                    const auto resume_tokens = [&](const server_prompt_checkpoint & cp) {
+                                        return std::min(slot.prompt.tokens.size_up_to_pos(resume_pos(cp)), (size_t) cp.n_tokens);
+                                    };
                                     SLT_WRN(slot, "n_past = %d, slot.prompt.tokens.size() = %d, seq_id = %d, pos_min = %d, n_swa = %d\n", n_past, (int) slot.prompt.tokens.size(), slot.id, pos_min, n_swa);
 
                                     // search for a context checkpoint
@@ -3545,6 +3539,9 @@ private:
                                             // guarantee that a checkpoint will result in at least one token being processed [TAG_PROMPT_LOGITS]
                                             LOG_INF("slot %12.*s: id %2d | task %d | Checking checkpoint with [%d, %d] against %d...\n", 12,
                                                 func_name, (slot).id, ((slot).task ? (slot).task->id : -1), cur.pos_min, cur.pos_max, pos_min_thold);
+                                            if (full_window && !covers(cur.pos_min, resume_tokens(cur))) {
+                                                return false;
+                                            }
                                             if (slot.ctx_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
                                                     slot.ctx_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS) {
                                                 // a state that cannot be rolled back resumes exactly where it was saved, so the
@@ -3552,7 +3549,7 @@ private:
                                                 // the window margin below is for sliding-window states that are truncated after loading
                                                 return cur.pos_max < pos_next && cur.n_tokens < (int64_t) slot.task->n_tokens();
                                             }
-                                            return cur.pos_min < pos_min_thold || cur.pos_min == 0;
+                                            return full_window || cur.pos_min < pos_min_thold || cur.pos_min == 0;
                                         }
                                     );
 
@@ -3568,8 +3565,8 @@ private:
                                             do_reset = true;
                                             //printf("[DEBUG] `do_reset` was set to `true` after failing to restore a checkpoint");
                                         } else {
-                                            pos_next = std::min(pos_next, std::max(it->pos_min + 1, it->pos_max));
-                                            n_past = std::min(slot.prompt.tokens.size_up_to_pos(pos_next), (size_t) it->n_tokens);
+                                            n_past = resume_tokens(*it);
+                                            pos_next = resume_pos(*it);
                                             SLT_WRN(slot, "restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB)\n", it->pos_min, it->pos_max, it->n_tokens, n_past, (float) checkpoint_size / 1024 / 1024);
                                         }
                                     }

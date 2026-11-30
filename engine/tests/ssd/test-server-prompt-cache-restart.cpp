@@ -44,21 +44,28 @@ static void require(bool condition, const char * message) {
 // says. With window_marker, the adapted token's marker is 2 and the last layer adds nothing: the first output sees the
 // marker only through the window of the sliding layer.
 static void write_model(const fs::path & path, bool sliding_window = false, bool long_rope = false,
-                        int width = ::width, int layers = 0, bool causal = true, bool window_marker = false) {
+                        int width = ::width, int layers = 0, bool causal = true, bool window_marker = false,
+                        bool chunked = false) {
     const int n_layer = layers > 0 ? layers : sliding_window ? 2 : 1;
     std::unique_ptr<ggml_context, decltype(&ggml_free)> weights(ggml_init({1u << 20, nullptr, false}), ggml_free);
     std::unique_ptr<gguf_context, decltype(&gguf_free)> model(gguf_init_empty(), gguf_free);
     require(weights && model, "could not create prompt-cache model fixture");
-    const std::string arch = sliding_window ? "gemma2" : "llama";
+    const std::string arch = chunked ? "llama4" : sliding_window ? "gemma2" : "llama";
     const auto key = [&](const char * name) { return arch + "." + name; };
     gguf_set_val_str(model.get(), "general.architecture", arch.c_str());
     gguf_set_val_str(model.get(), "tokenizer.ggml.model", "llama");
-    gguf_set_val_u32(model.get(), key("context_length").c_str(), long_rope ? 1024 : 512);
+    gguf_set_val_u32(model.get(), key("context_length").c_str(), chunked ? 9216 : long_rope ? 1024 : 512);
     gguf_set_val_u32(model.get(), key("embedding_length").c_str(), width);
     gguf_set_val_u32(model.get(), key("block_count").c_str(), n_layer);
     gguf_set_val_u32(model.get(), key("feed_forward_length").c_str(), width);
     gguf_set_val_u32(model.get(), key("attention.head_count").c_str(), 1);
     gguf_set_val_f32(model.get(), key("attention.layer_norm_rms_epsilon").c_str(), 1e-5f);
+    if (chunked) {
+        gguf_set_val_u32(model.get(), key("expert_count").c_str(), 1);
+        gguf_set_val_u32(model.get(), key("expert_used_count").c_str(), 1);
+        gguf_set_val_u32(model.get(), key("expert_feed_forward_length").c_str(), width);
+        gguf_set_val_u32(model.get(), key("interleave_moe_layer_step").c_str(), 0);
+    }
     if (sliding_window) {
         gguf_set_val_u32(model.get(), "gemma2.attention.sliding_window", 16);
         if (!causal) {
@@ -1170,6 +1177,64 @@ static void test_sliding_window_full_size_reader(common_params params, const fs:
             }
         }
     }
+
+    auto checkpointed = params;
+    checkpointed.n_ctx_checkpoints = 8;
+    checkpointed.checkpoint_every_nt = 64;
+    checkpointed.cache_disk = (work / "window-checkpoints").string();
+    write_completed_prefix(checkpointed, {}, saved_prompt);
+    const std::pair<int, int> checkpoint_cuts[] = {{100, 63}, {120, 63}, {128, 63}, {129, 63}, {143, 143}};
+    for (const auto & [cut, expected] : checkpoint_cuts) {
+        llama_tokens prompt(saved_prompt.begin(), saved_prompt.begin() + cut);
+        prompt.push_back(3 + 'y');
+        const auto cold = [&] {
+            server_run server(reader);
+            return first_token(server.server, prompt, {}, -1, 0, 0);
+        }();
+        for (bool imported : {true, false}) {
+            auto config = reader;
+            if (imported) {
+                config.prefix_cache = checkpointed.cache_disk;
+            } else {
+                config.cache_disk = (work / ("checkpoint-reader-" + std::to_string(cut))).string();
+                fs::copy(checkpointed.cache_disk, config.cache_disk);
+            }
+            server_run server(config);
+            const auto actual = first_token(server.server, prompt, {}, -1, 0, 0);
+            require_completion(actual, expected, cold.token, "did not reuse the best compatible window or checkpoint");
+            require_cold_probability(actual, cold);
+        }
+    }
+}
+
+static void test_llama4_chunk_boundary(common_params params, const fs::path & work) {
+    const auto model = work / "chunked.gguf";
+    write_model(model, false, false, 8, 4, true, false, true);
+    params.model.path = model.string();
+    params.n_ctx = 9216;
+    params.n_batch = params.n_ubatch = 256;
+    params.cache_disk = (work / "chunked-writer").string();
+    params.cache_disk_mib = 16;
+    params.cache_ram_mib = 16;
+    params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+    write_completed_prefix(params, {}, llama_tokens(8704, base_token));
+    params.swa_full = true;
+    const auto dir = params.cache_disk;
+    params.cache_disk.clear();
+    llama_tokens prompt(8192, base_token);
+    prompt.push_back(adapted_token);
+    const auto request = [&] {
+        server_run server(params);
+        return first_token(server.server, prompt, {}, -1, 0, 0);
+    };
+    const auto cold = request();
+    for (bool imported : {true, false}) {
+        params.prefix_cache = imported ? dir : "";
+        params.cache_disk = imported ? "" : dir;
+        const auto actual = request();
+        require_completion(actual, 8192, cold.token, "discarded prefix at the start of a new Llama 4 chunk");
+        require_cold_probability(actual, cold);
+    }
 }
 
 static void test_sliding_window(common_params params, const fs::path & work) {
@@ -1374,6 +1439,7 @@ static void test_restart(const fs::path & work) {
     params.fit_params = false;
 
     test_sliding_window(params, work);
+    test_llama4_chunk_boundary(params, work);
     test_long_rope(params, work);
     test_shifted_slot_file(params, work);
 
