@@ -173,6 +173,7 @@ struct common_chat_templates_inputs {
     bool                                  add_bos = false;
     bool                                  add_eos = false;
     bool                                  force_pure_content = false;
+    bool                                  windows_agent_layout = false; // reviewed local agent profile
     bool                                  prompt_only = false; // checkpoint probe of an already identified format
 };
 

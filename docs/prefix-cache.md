@@ -138,6 +138,11 @@ companion at production and serving. For a hybrid model, enable at least one con
 when producing the pack. The offline prefill stops at tool-group boundaries, and the partial
 states travel inside the shared prefix file so that adding tools can restore an earlier boundary.
 
+For these companions the Qwen3.6 template renders the public glossary and its tool calling instructions
+before the declarations. The Gemma 4 template already puts the glossary there. Both render complete
+parameter schemas as compact JSON and retain their native tool call format. The active context follows
+the declarations. Rebuild packs with the serving engine so the saved states match these rendered tokens.
+
 The fixture may be a Codex or Desktop Responses request or a Claude Messages request.
 
 For the ordinary layout selected under a tight output budget, use the production template and a pair of

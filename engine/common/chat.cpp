@@ -227,6 +227,7 @@ struct common_chat_templates {
     bool has_explicit_template;  // Model had builtin template or template overridden was specified.
     std::unique_ptr<common_chat_template> template_default;  // always set (defaults to chatml)
     std::unique_ptr<common_chat_template> template_tool_use;
+    std::unique_ptr<common_chat_template> windows_agent_tools;
 };
 
 common_chat_tool_choice common_chat_tool_choice_parse_oaicompat(const std::string & tool_choice) {
@@ -745,6 +746,12 @@ common_chat_templates_ptr common_chat_templates_init(const struct llama_model * 
         } catch (const std::exception & e) {
             LOG_ERR("%s: failed to parse tool use chat template (ignoring it): %s\n", __func__, e.what());
         }
+    }
+    const auto & tool_template = tmpls->template_tool_use ? tmpls->template_tool_use : tmpls->template_default;
+    try {
+        tmpls->windows_agent_tools = inferssd::chat::windows_agent_tool_template(*tool_template);
+    } catch (const std::exception & e) {
+        LOG_WRN("%s: using the native tool template: %s\n", __func__, e.what());
     }
     inferssd::chat::configure_muse_caps(tmpls->template_default.get(), tmpls->template_tool_use.get());
     return tmpls;
@@ -2255,8 +2262,9 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
                                                             const struct common_chat_templates_inputs & inputs) {
     autoparser::generation_params params;
     params.tools = common_chat_tools_to_json_oaicompat(inputs.tools);
-    const auto & tmpl =
-        params.tools.is_array() && tmpls->template_tool_use ? *tmpls->template_tool_use : *tmpls->template_default;
+    const auto & tool_tmpl = inputs.windows_agent_layout && tmpls->windows_agent_tools ?
+        tmpls->windows_agent_tools : tmpls->template_tool_use;
+    const auto & tmpl = params.tools.is_array() && tool_tmpl ? *tool_tmpl : *tmpls->template_default;
     const auto & src        = tmpl.source();
     const auto & caps       = tmpl.original_caps();
     params.messages         = render_message_to_json(inputs.messages, tmpl.original_caps());
