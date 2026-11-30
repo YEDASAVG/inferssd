@@ -12,6 +12,14 @@
 // Metadata policy unit tests only: no context, serialization, host admission or
 // first-touch claim. Real save/load remains covered by the native fixture.
 struct server_prompt_cache_testing {
+    static int64_t best_available(server_prompt_cache & cache, const server_tokens & request,
+                                  const std::vector<const server_prompt *> & refused) {
+        const server_prompt_checkpoint * checkpoint = nullptr;
+        int64_t n = 0;
+        auto it = cache.best_to_load(server_prompt{}, request, 0, COMMON_CONTEXT_SEQ_RM_TYPE_FULL, &checkpoint, &n, refused);
+        return it == cache.states.end() ? 0 : n;
+    }
+
     static bool contains(server_prompt_cache & cache, const server_prompt & prompt,
                          common_context_seq_rm_type seq_rm_type) {
         return cache.contains(prompt, seq_rm_type);
