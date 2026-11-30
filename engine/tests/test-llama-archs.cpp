@@ -2955,6 +2955,9 @@ static void test_default_ssd_context(size_t seed) {
             fixture_case{LLM_ARCH_DEEPSEEK41, 524288, 65536}, fixture_case{LLM_ARCH_LLAMA, 65536, 8193, true}}) {
         auto fixture = get_gguf_ctx(arch, moe_mandatory(arch), trained);
         auto model_params = llama_model_default_params();
+        // Keep the bitwise comparison on the CPU even in a CUDA or Metal build.
+        ggml_backend_dev_t devices[] = {ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), nullptr};
+        model_params.devices = devices;
         model_params.n_gpu_layers = 0;
         model_params.progress_callback = silent_model_load_progress;
         llama_model_ptr model(llama_model_init_from_user(fixture.get(), set_tensor_data, &seed, model_params));
