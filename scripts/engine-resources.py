@@ -28,6 +28,15 @@ templates = {
 # The standalone --ssd-schema query exits before loading compute backends.
 # Keep it standalone: mixed argument lists use normal backend-aware parsing.
 subprocess.run([str(binary), "--ssd-schema"], check=True, stdout=subprocess.DEVNULL)
+feature_query = subprocess.run([str(binary), "--ssd-capabilities"], capture_output=True)
+features = {}
+if feature_query.returncode == 0:
+    try:
+        raw = json.loads(feature_query.stdout)
+    except ValueError:
+        raw = None
+    if isinstance(raw, dict) and raw.get("fixed_context_default") is True:
+        features["fixed_context_default"] = True
 # A source archive has no Git metadata to name the version, the revision, the build number (the
 # commit count, which needs the history the installer's blobless clone has), the day or the branch.
 
@@ -72,6 +81,7 @@ value = {
     "version": version, "tag": tag, "build": build, "date": date, "branch": branch,
     "capabilities": {
         "settings": "inferssd-settings 1", "telemetry": 1, "platform": platform,
+        **features,
         "gpu_backends": list(cmake_gpu_backends(
             (args.build / "CMakeCache.txt").read_text(encoding="utf-8", errors="replace"))),
     },

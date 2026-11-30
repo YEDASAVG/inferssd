@@ -350,6 +350,7 @@ private:
 
     const llama_model & model;
 
+    uint32_t logical_n_ctx = 0; // an automatic single sequence limit, before physical KV padding
     std::unique_ptr<llama_ssd_context> ssd_runtime;
 
     llama_cparams cparams;

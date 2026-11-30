@@ -44,7 +44,7 @@ def report(environ: Mapping[str, str] = os.environ) -> dict[str, Any]:
         "date": None,
         "branch": None,
         "label": None,
-        "capabilities": {"model_profiles": list(PROFILES), "fixed_context_default": True},
+        "capabilities": {"model_profiles": list(PROFILES)},
     }
     try:
         data = json.loads(installed_resources(environ).read_text(encoding="utf-8"))
@@ -65,6 +65,8 @@ def report(environ: Mapping[str, str] = os.environ) -> dict[str, Any]:
         if isinstance(item, kind) and not isinstance(item, bool) and item != "unknown":
             value[key] = item
     capabilities = data.get("capabilities")
+    if isinstance(capabilities, dict) and capabilities.get("fixed_context_default") is True:
+        value["capabilities"]["fixed_context_default"] = True
     backends = capabilities.get("gpu_backends") if isinstance(capabilities, dict) else None
     if isinstance(backends, list) and all(
         isinstance(item, str) and item in GPU_BACKENDS for item in backends

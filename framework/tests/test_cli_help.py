@@ -46,6 +46,7 @@ def test_version_names_the_build_the_installer_recorded(capsys, monkeypatch, tmp
                 "revision": revision,
                 "version": "261106.202",
                 "build": 202,
+                "capabilities": {"fixed_context_default": True},
                 "date": "2026-11-06",
                 "branch": "main",
             }
@@ -88,6 +89,7 @@ def test_version_from_a_source_archive_has_no_label(capsys, monkeypatch, tmp_pat
     assert main(["--version", "--json"]) == 0
     value = json.loads(capsys.readouterr().out)
     assert value["label"] is None and value["revision"] is None
+    assert "fixed_context_default" not in value["capabilities"]
     assert main(["--version"]) == 0
     assert capsys.readouterr().out == f"inferssd {metadata.version('inferssd')}\n"
 

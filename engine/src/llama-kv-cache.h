@@ -118,7 +118,8 @@ public:
         const layer_filter_cb & filter,
         const  layer_reuse_cb & reuse,
               const char * name_tag = "",
-                 uint32_t   n_grow = n_grow_default);
+                 uint32_t   n_grow = n_grow_default,
+                     bool   compact_kv = false);
 
     // same as above, but with explicit hparams instead of model.hparams
     // note: the cache keeps a reference to hparams, so it must outlive the cache
@@ -139,7 +140,8 @@ public:
         const layer_filter_cb & filter,
         const  layer_reuse_cb & reuse,
               const char * name_tag = "",
-                 uint32_t   n_grow = n_grow_default);
+                 uint32_t   n_grow = n_grow_default,
+                     bool   compact_kv = false);
 
     ~llama_kv_cache() = default;
 
@@ -376,6 +378,7 @@ private:
 
     // the cache allocates its cells as they are used, or would if it were allocated (get_can_grow)
     bool can_grow = false;
+    bool compact_resident = false;
 
     commit_cb commit;
     std::string spill_directory;
@@ -387,7 +390,9 @@ private:
     bool restore_cells(uint32_t n);
 
     // the tensor of `store`, of every cell, in a buffer of its own; false when there is no memory for it
-    bool alloc_tensor(kv_store & store) const;
+    bool alloc_tensor(kv_store & store, uint32_t capacity, void * mapped = nullptr, size_t bytes = 0) const;
+    void copy_cells(kv_store & dst, const kv_store & src, uint32_t n, bool transposed, bool to_backing) const;
+    void rebind_layers();
     // a growing cache's store holds memory for its first n cells, the ones past n_old zeroed; false when the device
     // has no room for them
     bool commit_cells(kv_store & store, uint32_t n_old, uint32_t n) const;

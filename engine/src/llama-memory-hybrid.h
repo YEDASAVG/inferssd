@@ -42,7 +42,8 @@ public:
                             /* the attention cells allocated at a time as they are used, 0: all at once */
                  uint32_t   attn_n_grow = llama_kv_cache::n_grow_default,
                             /* the states a sequence can roll back by (llama_memory_recurrent) */
-                 uint32_t   n_rs_seq = 0);
+                 uint32_t   n_rs_seq = 0,
+                     bool   compact_kv = false);
 
     ~llama_memory_hybrid() = default;
 

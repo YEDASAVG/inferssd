@@ -1984,10 +1984,10 @@ static void test_default_ssd_context(size_t seed) {
         run.path = fs::temp_directory_path() / ("test-default-ssd-context-" + std::to_string(entropy()));
     } while (!fs::create_directory(run.path));
 
-    struct fixture_case { llm_arch arch; uint32_t trained; uint32_t reserve; };
-    for (const auto & [arch, trained, reserve] : {fixture_case{LLM_ARCH_LLAMA, 131072, 8193},
+    struct fixture_case { llm_arch arch; uint32_t trained; uint32_t reserve; bool transposed = false; };
+    for (const auto & [arch, trained, reserve, transposed] : {fixture_case{LLM_ARCH_LLAMA, 131073, 8193},
             fixture_case{LLM_ARCH_LLAMA, 524288, 8193}, fixture_case{LLM_ARCH_QWEN35MOE, 262144, 8193},
-            fixture_case{LLM_ARCH_DEEPSEEK41, 524288, 65536}}) {
+            fixture_case{LLM_ARCH_DEEPSEEK41, 524288, 65536}, fixture_case{LLM_ARCH_LLAMA, 65536, 8193, true}}) {
         auto fixture = get_gguf_ctx(arch, moe_mandatory(arch), trained);
         auto model_params = llama_model_default_params();
         model_params.n_gpu_layers = 0;
@@ -2007,20 +2007,62 @@ static void test_default_ssd_context(size_t seed) {
         params.n_ubatch = 256;
         params.n_threads = 1;
         params.n_threads_batch = 1;
-        params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        params.flash_attn_type = transposed ? LLAMA_FLASH_ATTN_TYPE_DISABLED : LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        if (transposed) { params.n_ctx = trained; }
         params.ssd_options = options.get();
         llama_context_ptr context(llama_init_from_model(model.get(), params));
         const uint32_t expected = std::min(trained, 262144u);
-        if (!context || llama_n_ctx_seq(context.get()) != expected) {
+        if (!context || llama_n_ctx_seq(context.get()) != expected || llama_n_ctx(context.get()) != expected) {
             throw std::runtime_error("automatic SSD context differs from the model's capped window");
         }
 
         auto * cache = llama_get_memory(context.get());
+        llama_context_ptr reference;
+        std::vector<llama_token> tokens;
+        if (transposed) {
+            auto resident = params;
+            resident.ssd_options = nullptr;
+            reference.reset(llama_init_from_model(model.get(), resident));
+            const auto bytes = [](llama_memory_i * memory) {
+                size_t sum = 0;
+                for (const auto & [type, size] : memory->memory_breakdown()) { sum += size; }
+                return sum;
+            };
+            if (!reference || bytes(cache) * 4 > bytes(llama_get_memory(reference.get()))) {
+                throw std::runtime_error("transposed KV allocated too much resident memory at startup");
+            }
+            tokens = get_tokens(34, llama_vocab_n_tokens(llama_model_get_vocab(model.get())), seed);
+            const auto first = decode_range(context.get(), tokens, 0, 32);
+            if (first != decode_range(reference.get(), tokens, 0, 32)) {
+                throw std::runtime_error("the compact cache changed the resident logits");
+            }
+        }
         cache->set_commit([](size_t host, size_t device, const std::function<bool()> & allocate) {
             return host == 0 && device == 0 && allocate();
         });
         if (!cache->reserve_cells(reserve) || llama_n_ctx_seq(context.get()) != expected) {
             throw std::runtime_error("the automatic context did not spill when resident KV growth was refused");
+        }
+        if (transposed) {
+            if (seq_state(context.get()) != seq_state(reference.get()) ||
+                    decode_range(context.get(), tokens, 32, 33) != decode_range(reference.get(), tokens, 32, 33)) {
+                throw std::runtime_error("transposed KV changed across the spill boundary");
+            }
+            cache->set_commit({});
+            if (!cache->fit_cells(1) ||
+                    decode_range(context.get(), tokens, 33, 34) != decode_range(reference.get(), tokens, 33, 34) ||
+                    seq_state(context.get()) != seq_state(reference.get())) {
+                throw std::runtime_error("transposed KV changed when returning to resident memory");
+            }
+
+            const llama_ssd_override bad_path = {"kv.spill_directory", "[\"inferssd-test-directory-does-not-exist\"]"};
+            std::unique_ptr<llama_ssd_options, decltype(&llama_ssd_options_free)> bad_options(
+                llama_ssd_options_create(nullptr, &bad_path, 1, nullptr, error, sizeof(error)), llama_ssd_options_free);
+            params.ssd_options = bad_options.get();
+            llama_context_ptr rejected(llama_init_from_model(model.get(), params));
+            if (!bad_options || rejected) {
+                throw std::runtime_error("an invalid explicit backing directory passed initialization");
+            }
         }
     }
 }

@@ -111,21 +111,15 @@ llama_context::llama_context(
                 throw std::invalid_argument("kv.spill_directory requires one directory and one sequence");
             }
             spill_directory = paths->front();
-        } else if (automatic_ssd_context && !params.ssd_options->telemetry_file.empty() &&
+            std::error_code error;
+            if (!std::filesystem::is_directory(std::filesystem::u8path(spill_directory), error) || error) {
+                throw std::invalid_argument("kv.spill_directory must be an existing local SSD directory");
+            }
+        } else if (cparams.n_seq_max == 1 && !params.ssd_options->telemetry_file.empty() &&
                 ssd_runtime->settings.find("kv.spill_directory")->origin == "default") {
             // Owned launches put telemetry in the run directory. A probe and its live server can
             // use the same settings, because neither needs to embed this per-run path in them.
             spill_directory = std::filesystem::u8path(params.ssd_options->telemetry_file).parent_path().u8string();
-        }
-    }
-    if (automatic_ssd_context && !hparams.vocab_only && cparams.n_ctx > llama_kv_cache::n_grow_default &&
-            !spill_directory.empty() && cparams.offload_kqv) {
-        for (uint32_t il = 0; il < hparams.n_layer_all(); ++il) {
-            if (hparams.has_kv(il) && !llama_kv_growable_buft(model.dev_layer(il))) {
-                LLAMA_LOG_INFO("%s: using host KV buffers for SSD spill on a device without growable buffers\n", __func__);
-                cparams.offload_kqv = false;
-                break;
-            }
         }
     }
     // A sequence's context past the trained one holds positions the model has not seen, and its cache memory is
@@ -294,6 +288,9 @@ llama_context::llama_context(
     }
 
     // ref: https://github.com/ggml-org/llama.cpp/pull/17046#discussion_r2503085732
+    if (automatic_ssd_context) {
+        logical_n_ctx = cparams.n_ctx;
+    }
     cparams.n_ctx = GGML_PAD(cparams.n_ctx, 256);
 
     if (cparams.kv_unified) {
@@ -464,21 +461,18 @@ llama_context::llama_context(
             /*.type_k   =*/ params.type_k,
             /*.type_v   =*/ params.type_v,
             /*.swa_full =*/ params.swa_full,
+            /*.compact_kv =*/ !spill_directory.empty(),
         };
 
         // The fit decides where the KV lives. The logical context is set before sizing any buffers.
+        bool staging_needs_host = false;
         if (!hparams.no_alloc && !spill_directory.empty()) {
-            bool staging_needs_host = false;
             resident_cells = fit_context_residency(params_mem, staging_needs_host);
-            if (automatic_ssd_context && cparams.offload_kqv && staging_needs_host) {
-                LLAMA_LOG_INFO("%s: using host KV buffers because the device cannot stage the full SSD window\n", __func__);
-                cparams.offload_kqv = false;
-                resident_cells = fit_context_residency(params_mem, staging_needs_host);
-            }
         }
+        const bool resident_offload = cparams.offload_kqv;
 
         memory.reset(model.create_memory(params_mem, cparams));
-        if (resident_cells && (!memory || !memory->set_kv_spill(spill_directory, resident_cells, [this](bool spilling) {
+        if (resident_cells && (!memory || !memory->set_kv_spill(spill_directory, resident_cells, [this, resident_offload, staging_needs_host](bool spilling) {
                 if (sched) {
                     ggml_backend_sched_synchronize(sched.get());
                     ggml_backend_sched_reset(sched.get());
@@ -495,6 +489,7 @@ llama_context::llama_context(
                     GGML_ASSERT(kv_spilled_caches > 0);
                     --kv_spilled_caches;
                 }
+                cparams.offload_kqv = resident_offload && (!staging_needs_host || kv_spilled_caches == 0);
                 cparams.pipeline_parallel = kv_spilled_caches == 0 && kv_default_pipeline;
             }))) {
             throw std::runtime_error("the chosen context does not support SSD-backed cache growth");
@@ -865,7 +860,7 @@ uint32_t llama_context::fit_context_residency(const llama_memory_params & params
     while (n > step && !fits(n)) {
         n -= step;
     }
-    if (n < target && !staging.empty()) {
+    if (!staging.empty()) {
         // A device needs a layer of spilled KV and a row of the decode mask. Use the host for
         // KV/attention if staging that window would exceed the device or shared-memory budget.
         const double mask = double(target)*sizeof(float);
@@ -1552,11 +1547,11 @@ ggml_backend_sched_t llama_context::get_sched() const {
 }
 
 uint32_t llama_context::n_ctx() const {
-    return cparams.n_ctx;
+    return logical_n_ctx ? logical_n_ctx : cparams.n_ctx;
 }
 
 uint32_t llama_context::n_ctx_seq() const {
-    return cparams.n_ctx_seq;
+    return logical_n_ctx ? logical_n_ctx : cparams.n_ctx_seq;
 }
 
 uint32_t llama_context::n_batch() const {

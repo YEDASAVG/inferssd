@@ -39,13 +39,14 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
     const layer_filter_cb & filter_attn,
     const layer_filter_cb & filter_recr,
     const layer_filter_cb & filter_idx,
-                 uint32_t   n_rs_seq) :
+                 uint32_t   n_rs_seq,
+                     bool   compact_kv) :
     llama_memory_hybrid(
         model,
         type_k, type_v, v_trans, kv_size, n_pad, n_swa, swa_type,
         type_r, type_s, rs_size,
         n_seq_max, offload, unified,
-        filter_attn, filter_recr, llama_kv_cache::n_grow_default, n_rs_seq),
+        filter_attn, filter_recr, llama_kv_cache::n_grow_default, n_rs_seq, compact_kv),
     hparams_idx(model.hparams),
     mem_idx(filter_idx == nullptr ? nullptr : [&] {
         // MQA with a single key head of indexer_head_size, as llama_kv_cache_dsa shapes its own
@@ -69,7 +70,7 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
             model, hparams_idx, type_k, type_v, v_trans, offload, unified,
             kv_size, n_seq_max, n_pad, n_swa, swa_type,
             filter_idx, nullptr, "idx_",
-            get_mem_attn()->get_can_grow() ? llama_kv_cache::n_grow_default : 0);
+            get_mem_attn()->get_can_grow() ? llama_kv_cache::n_grow_default : 0, compact_kv);
     }()) {
     GGML_ASSERT(!mem_idx || mem_idx->get_size() >= get_mem_attn()->get_size());
 }
