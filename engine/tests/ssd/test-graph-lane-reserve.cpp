@@ -18,6 +18,7 @@
 
 namespace {
 constexpr uint64_t MiB = uint64_t(1) << 20;
+constexpr uint64_t pass_budget = 96 * MiB;
 constexpr int width = 256, hidden = 1280;
 constexpr int large_pass = 81920, small_pass = 16384;
 
@@ -83,10 +84,13 @@ int main() {
 #if defined(__APPLE__) || defined(_WIN32)
     const auto owner = std::make_shared<ssd::host::process_arbiter>();
 #else
-    // The Linux ledger's injected files give the same finite envelope as the native budget below.
+    // Leave the same pass budget as on native platforms after the arbiter's Linux cgroup margin.
     const auto owner = std::make_shared<ssd::host::process_arbiter>([](const std::string & path, std::string & out) {
         if (path == "/proc/self/cgroup") { out = "0::/fixture\n"; }
-        else if (path == "/sys/fs/cgroup/fixture/memory.max") { out = std::to_string(96 * MiB); }
+        else if (path == "/sys/fs/cgroup/fixture/memory.max") {
+            const ssd::host::client_config defaults;
+            out = std::to_string(defaults.margin_bytes + pass_budget);
+        }
         else if (path == "/sys/fs/cgroup/fixture/memory.current") { out = "0"; }
         else if (path == "/sys/fs/cgroup/fixture/memory.stat") { out = "file 0\nworkingset_refault_file 0\n"; }
         else if (path == "/proc/meminfo") { out = "MemAvailable: 8388608 kB\n"; }
@@ -118,7 +122,7 @@ int main() {
     ssd::host::client_config config;
 #if defined(__APPLE__) || defined(_WIN32)
     // Both the ~30 MiB scratch and ~80 MiB output fit alone, but not together.
-    config.budget_bytes = process_use() + 96 * MiB;
+    config.budget_bytes = process_use() + pass_budget;
 #endif
     require(bool(t.client->configure(config)), "configure host budget");
     const auto output_bytes = [](int rows) { return uint64_t(rows) * (width * sizeof(float) + sizeof(uint8_t)); };
@@ -143,7 +147,7 @@ int main() {
 #endif
     t.refuse = true;
     reserve(small_pass, false);
-    require(t.imports == 1 && t.import_bytes > 16 * MiB && t.import_bytes + output_bytes(small_pass) < 96 * MiB,
+    require(t.imports == 1 && t.import_bytes > 16 * MiB && t.import_bytes + output_bytes(small_pass) < pass_budget,
         "import failure was not exercised");
 #if defined(__APPLE__)
     require(t.usage_at_import + 4 * MiB >= before_scratch + t.import_bytes,
