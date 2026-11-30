@@ -36,6 +36,9 @@ std::string app_of(const json & request, bool anthropic) {
     }
     std::string intro = json_value(request, "instructions", std::string());
     for (const auto & item : *input) {
+        if (json_value(item, "type", std::string()) == "additional_tools") {
+            continue;
+        }
         const auto role = json_value(item, "role", std::string());
         if (role != "developer" && role != "system") {
             break;
@@ -50,7 +53,7 @@ std::string app_of(const json & request, bool anthropic) {
         for (const auto & part : parts) {
             const auto text = json_value(part, "text", std::string());
             if (text.rfind("<app-context>", 0) == 0) {
-                return {};
+                return text.find("# Codex desktop context") != std::string::npos ? "chatgpt-desktop" : "";
             }
             if (intro.empty()) {
                 intro = text;
@@ -375,12 +378,17 @@ void move_scheduled_task_directory(json & req, std::string & tail) {
 
 }  // namespace
 
-json server_agent_request(json req, bool anthropic, const std::string & directory, bool * verify_desktop_stock) {
-    if (verify_desktop_stock) {
-        *verify_desktop_stock = false;
+json server_agent_native_request(const json & request, bool anthropic, bool declared_tools_only) {
+    return anthropic ? server_chat_convert_anthropic_to_oai(request) :
+                       server_chat_convert_responses_to_chatcmpl(request, {}, declared_tools_only);
+}
+
+json server_agent_request(json req, bool anthropic, const std::string & directory, server_agent_profile_options * options) {
+    if (options) {
+        *options = {};
     }
-    const auto convert = [&](const json & body) {
-        return anthropic ? server_chat_convert_anthropic_to_oai(body) : server_chat_convert_responses_to_chatcmpl(body);
+    const auto convert = [&](const json & body, bool declared_tools_only = false) {
+        return server_agent_native_request(body, anthropic, declared_tools_only);
     };
     req.erase(SERVER_AGENT_PREFIX_APP);
     req.erase(SERVER_CANONICAL_TOOL_ORDER);
@@ -389,7 +397,7 @@ json server_agent_request(json req, bool anthropic, const std::string & director
         return convert(req);
     }
     const auto app = app_of(req, anthropic);
-    if (app.empty()) {
+    if (app.empty() || app == "chatgpt-desktop") {
         if (!anthropic) {
             auto doc = read_profile_json(directory, "windows-desktop-profile.json");
             std::vector<server_desktop_passage> desktop;
@@ -400,14 +408,17 @@ json server_agent_request(json req, bool anthropic, const std::string & director
                     // A malformed companion leaves the regular Responses conversion available.
                 }
             }
-            auto converted = server_chat_convert_responses_to_chatcmpl(req, desktop);
-            if (verify_desktop_stock && converted.contains(SERVER_DESKTOP_PROFILE)) {
-                *verify_desktop_stock = std::any_of(desktop.begin(), desktop.end(), [](const server_desktop_passage & p) {
-                    return p.field == "instructions_stock";
-                });
+            const bool canonical = app == "chatgpt-desktop" && !desktop.empty() &&
+                                   doc.value("canonical_tool_order", json(false)) == true;
+            auto converted = server_chat_convert_responses_to_chatcmpl(req, desktop, canonical);
+            if (options) {
+                options->declared_tools_only = canonical;
+                options->exact_desktop_stock = converted.contains(SERVER_DESKTOP_PROFILE) &&
+                    std::any_of(desktop.begin(), desktop.end(), [](const server_desktop_passage & p) {
+                        return p.field == "instructions_stock";
+                    });
             }
-            if (converted.contains(SERVER_DESKTOP_PROFILE) && doc.contains("canonical_tool_order") &&
-                doc["canonical_tool_order"] == true) {
+            if (canonical && converted.contains(SERVER_DESKTOP_PROFILE)) {
                 converted[SERVER_CANONICAL_TOOL_ORDER] = true;
                 converted[SERVER_COMPACT_TOOL_SCHEMAS] = doc.contains("compact_tool_schemas") && doc["compact_tool_schemas"] == true;
             }
@@ -416,14 +427,19 @@ json server_agent_request(json req, bool anthropic, const std::string & director
         return convert(req);
     }
     auto profile = read_profile(directory, app);
-    if (profile.is_null() || req.dump().find("[WiCi#") != std::string::npos) {
+    if (profile.is_null()) {
         return convert(req);
+    }
+    const bool canonical = profile.value("canonical_tool_order", json(false)) == true;
+    if (options) {
+        options->declared_tools_only = canonical && !anthropic;
     }
     // Check the primary system text before changing any context. The original conversion has already
     // applied the app's stock normalization. Keep billing metadata out of the shared turn.
-    auto   original = convert(req);
+    auto   original = convert(req, canonical);
     auto & source   = original.at("messages");
-    if (source.empty() || source[0].value("role", "") != "system" || !source[0]["content"].is_string()) {
+    if (req.dump().find("[WiCi#") != std::string::npos || source.empty() ||
+            source[0].value("role", "") != "system" || !source[0]["content"].is_string()) {
         return original;
     }
     // Work on a copy so a failed match also preserves the native billing normalization order.
@@ -461,7 +477,7 @@ json server_agent_request(json req, bool anthropic, const std::string & director
         move_scheduled_task_directory(req, tail);
     }
     compact_leading_context(req, anthropic, profile);
-    auto   result = convert(req);
+    auto   result = convert(req, canonical);
     auto & msgs   = result.at("messages");
     if (msgs.size() > 1 && msgs[1].value("role", "") == "system" && msgs[1]["content"].is_string()) {
         msgs[1]["content"] = tail + "\n\n" + msgs[1]["content"].get<std::string>();
@@ -473,7 +489,7 @@ json server_agent_request(json req, bool anthropic, const std::string & director
     }
     msgs[0]["content"]                         = std::move(glossary);
     result[SERVER_AGENT_PREFIX_APP]            = app;
-    if (profile.contains("canonical_tool_order") && profile["canonical_tool_order"] == true) {
+    if (canonical) {
         result[SERVER_CANONICAL_TOOL_ORDER] = true;
         result[SERVER_COMPACT_TOOL_SCHEMAS] = profile.contains("compact_tool_schemas") && profile["compact_tool_schemas"] == true;
     }
@@ -485,9 +501,9 @@ json server_agent_request(json req, bool anthropic, const std::string & director
 // dictionary and the active instructions survive rendering, in order, before the first user turn.
 json server_agent_chat_params(const json & request, bool anthropic, const std::string & directory,
                               const server_chat_params & opt, std::vector<raw_buffer> & files, bool & profiled,
-                              const std::function<bool(const json &, const json &)> & choose) {
-    bool exact_desktop = false;
-    auto body = server_agent_request(request, anthropic, directory, &exact_desktop);
+                              const std::function<bool(const json &, const json &, bool)> & choose) {
+    server_agent_profile_options options;
+    auto body = server_agent_request(request, anthropic, directory, &options);
     const bool agent = body.contains(SERVER_AGENT_PREFIX_APP);
     profiled = agent || json_value(body, SERVER_DESKTOP_PROFILE, false);
     if (!profiled) {
@@ -495,12 +511,12 @@ json server_agent_chat_params(const json & request, bool anthropic, const std::s
     }
     bool accepted = true;
     const auto select = [&](const json & candidate) {
-        accepted = !choose || choose(body, candidate);
+        accepted = !choose || choose(body, candidate, options.declared_tools_only);
         return accepted;
     };
     try {
         auto parsed = oaicompat_chat_params_parse(body, opt, files, true, select);
-        if (accepted && !agent && !exact_desktop) {
+        if (accepted && !agent && !options.exact_desktop_stock) {
             return parsed;
         }
         if (accepted) {
@@ -518,7 +534,7 @@ json server_agent_chat_params(const json & request, bool anthropic, const std::s
                 const auto glossary_length = glossary.find_last_not_of(" \r\n\t") + 1;
                 const auto glossary_pos = prompt.find(glossary.data(), 0, glossary_length);
                 if (pos < end && length <= end - pos && glossary_pos < start && glossary_length <= pos - glossary_pos) {
-                    if (exact_desktop) {
+                    if (options.exact_desktop_stock) {
                         const auto & stock = request.at("instructions").get_ref<const std::string &>();
                         if (stock.size() <= start - glossary_pos && prompt.compare(glossary_pos, stock.size(), stock) == 0) {
                             return parsed;
@@ -534,7 +550,6 @@ json server_agent_chat_params(const json & request, bool anthropic, const std::s
     }
     profiled = false;
     files.clear();
-    auto original = anthropic ? server_chat_convert_anthropic_to_oai(request) :
-                                server_chat_convert_responses_to_chatcmpl(request);
+    auto original = server_agent_native_request(request, anthropic, options.declared_tools_only);
     return oaicompat_chat_params_parse(original, opt, files);
 }

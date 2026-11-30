@@ -4421,7 +4421,7 @@ json server_routes::select_agent_layout(const json & raw, bool anthropic, bool c
                                         std::vector<raw_buffer> & files, std::optional<server_tokens> & prepared,
                                         std::optional<server_native_prompt> & native_prompt) {
     // Decide on the rendered IDs before deriving costly tool and conversation boundaries.
-    const auto choose = [&](const json & body, const json & candidate) {
+    const auto choose = [&](const json & body, const json & candidate, bool declared_tools_only) {
         if (ctx_server.mctx || !files.empty() || body.contains("lora") ||
                 json_value(body, "id_slot", -1) >= 0 || json_value(body, "n", 1) != 1 ||
                 !json_value(body, "cache_prompt", params.cache_prompt)) {
@@ -4432,7 +4432,7 @@ json server_routes::select_agent_layout(const json & raw, bool anthropic, bool c
         if (!hit) {
             return false;
         }
-        auto native = anthropic ? server_chat_convert_anthropic_to_oai(raw) : server_chat_convert_responses_to_chatcmpl(raw);
+        auto native = server_agent_native_request(raw, anthropic, declared_tools_only);
         std::vector<raw_buffer> native_files;
         auto preview = native;
         const auto plain_data = oaicompat_chat_params_parse(preview, meta->chat_params, native_files, false);
@@ -4814,8 +4814,11 @@ int server_context::build_desktop_prefix(common_params params) {
             std::vector<raw_buffer> files;
             json data;
             if (native) {
-                auto body = anthropic ? server_chat_convert_anthropic_to_oai(fixture) :
-                                        server_chat_convert_responses_to_chatcmpl(fixture);
+                server_agent_profile_options options;
+                if (!anthropic && !profile_directory.empty()) {
+                    server_agent_request(fixture, false, profile_directory, &options);
+                }
+                auto body = server_agent_native_request(fixture, anthropic, options.declared_tools_only);
                 data = oaicompat_chat_params_parse(body, impl->chat_params, files);
             } else {
                 bool profiled = false;

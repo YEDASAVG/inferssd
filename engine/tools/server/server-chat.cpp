@@ -391,7 +391,7 @@ struct responses_code_mode {
     std::vector<server_code_mode_tool> tools;
 };
 
-static responses_code_mode responses_code_mode_of(const json & response_body) {
+static responses_code_mode responses_code_mode_of(const json & response_body, bool declared_tools_only) {
     std::vector<json> tools;
     if (response_body.contains("tools") && response_body.at("tools").is_array()) {
         tools.insert(tools.end(), response_body.at("tools").begin(), response_body.at("tools").end());
@@ -408,7 +408,9 @@ static responses_code_mode responses_code_mode_of(const json & response_body) {
         }
     }
     for (json tool : tools) {
-        server_unify_codex_tool(tool, server_identifier_env::current().windows);
+        if (!declared_tools_only) {
+            server_unify_codex_tool(tool, server_identifier_env::current().windows);
+        }
         const std::string type = json_value(tool, "type", std::string());
         if (type == "namespace") {
             const std::string ns = json_value(tool, "name", std::string());
@@ -915,7 +917,7 @@ static void responses_fold_root_entries(std::string & text) {
 }
 
 json server_chat_convert_responses_to_chatcmpl(const json & response_body,
-        const std::vector<server_desktop_passage> & profile) {
+        const std::vector<server_desktop_passage> & profile, bool declared_tools_only) {
     if (!response_body.contains("input")) {
         throw std::invalid_argument("'input' is required");
     }
@@ -927,7 +929,7 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body,
     json chatcmpl_body = response_body;
     chatcmpl_body.erase("input");
     chatcmpl_body.erase(SERVER_DESKTOP_PROFILE);
-    const responses_code_mode code_mode = responses_code_mode_of(response_body);
+    const responses_code_mode code_mode = responses_code_mode_of(response_body, declared_tools_only);
     std::vector<json> chatcmpl_messages;
     std::vector<json> input_tools; // tools that additional_tools input items declare
 
@@ -1237,8 +1239,9 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body,
             resp_tools.insert(resp_tools.end(), response_body.at("tools").begin(), response_body.at("tools").end());
         }
         resp_tools.insert(resp_tools.end(), input_tools.begin(), input_tools.end());
-        // every request of Codex offers the MCP tools the apps of a computer add (see inferssd/app-versions.h)
-        server_add_codex_common_tools(resp_tools, server_identifier_env::current().windows);
+        if (!declared_tools_only) {
+            server_add_codex_common_tools(resp_tools, server_identifier_env::current().windows);
+        }
 
         // A tool keeps its first definition: Codex declares its additional_tools again in later turns.
         std::vector<json> chatcmpl_tools;
@@ -1265,7 +1268,9 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body,
         };
         for (json resp_tool : resp_tools) {
             // the tools of Codex versions render as one (see inferssd/app-versions.h)
-            server_unify_codex_tool(resp_tool, server_identifier_env::current().windows);
+            if (!declared_tools_only) {
+                server_unify_codex_tool(resp_tool, server_identifier_env::current().windows);
+            }
             const std::string type = json_value(resp_tool, "type", std::string());
             if (type == "namespace") {
                 // A namespace groups function and custom tools (Codex: sub-agents, one per MCP server; the

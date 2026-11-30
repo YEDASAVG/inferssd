@@ -147,6 +147,11 @@ companion at production and serving. For a hybrid model, enable at least one con
 when producing the pack. The offline prefill stops at tool-group boundaries, and the partial
 states travel inside the shared prefix file so that adding tools can restore an earlier boundary.
 
+For recognized Windows Responses clients with a canonical companion, both layouts offer only the tools
+declared by the request, including `additional_tools` and the actual exported functions of a code-mode exec.
+These clients keep the same tool set when a new or customized instruction version uses the ordinary layout.
+Use the same `--prefix-cache GLOSSARY_DIR` when building their ordinary-layout packs.
+
 For these companions the Qwen3.6 template renders the public glossary and its tool calling instructions
 before the declarations. The Gemma 4 template already puts the glossary there. Both render complete
 parameter schemas as compact JSON and retain their native tool call format. The active context follows

@@ -7,6 +7,7 @@
 #include "inferssd/app-versions.h"
 #include "inferssd/identifiers.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -437,6 +438,24 @@ static std::vector<std::string> names_of(const json & tools) {
     return names;
 }
 
+static void test_declared_responses_tools() {
+    json request = {{"input", json::array({{{"type","additional_tools"}, {"tools", json::array({
+        functions_namespace(EXEC_PREAMBLE + EXEC_CLOCK), namespace_of("mcp__codex_tui", {"fork_thread"})})}},
+        {{"role","user"},{"content","hi"}}})},
+        {"tools", json::array({exec_command(LOGIN_0_172_MACOS)})}};
+    const auto converted = server_chat_convert_responses_to_chatcmpl(request, {}, true);
+    require(names_of(converted.at("tools")) == std::vector<std::string>({"exec_command", "functions::wait",
+        "functions::send_message_to_user_async", "mcp__codex_tui::fork_thread", "clock__curr_time"}),
+        "only direct, additional, and actual code-mode declarations are callable");
+    require(converted.at(SERVER_CODE_MODE).at("tools") == json{{"clock__curr_time",false}},
+        "only the declared clock function routes through functions.exec");
+    request["tools"].push_back(namespace_of("mcp__cua_repl", {"js"}));
+    const auto sent = names_of(server_chat_convert_responses_to_chatcmpl(request, {}, true).at("tools"));
+    require(std::count(sent.begin(), sent.end(), "mcp__cua_repl::js") == 1 &&
+            std::count(sent.begin(), sent.end(), "mcp__cua_repl::js_reset") == 0,
+            "a partial namespace exposes exactly its available functions");
+}
+
 static void test_codex_requests_offer_the_common_mcp_tools() {
     const json exec = exec_command(LOGIN_0_172_MACOS);
     const std::vector<std::string> cua  = { "js", "js_reset" };
@@ -529,6 +548,7 @@ static void test_codex_requests_offer_the_common_mcp_tools() {
 }
 
 int main() {
+    test_declared_responses_tools();
     test_claude_code_prompt_variants_render_as_one();
     test_other_prompts_stay();
     test_claude_code_tool_search_requires_only_the_query();

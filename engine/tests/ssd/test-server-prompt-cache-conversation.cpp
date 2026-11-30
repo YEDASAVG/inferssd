@@ -916,6 +916,76 @@ static void test_profile_tool_layout(const std::filesystem::path & directory, co
     }
 }
 
+static void test_agent_tool_availability(const std::filesystem::path & dir, json codex, json desktop) {
+    const auto function = [](const std::string & name) {
+        return json{{"type","function"},{"name",name},{"description","Run the requested operation."},
+                    {"parameters",{{"type","object"},{"properties",json::object()}}}};
+    };
+    codex["tools"] = json::array({function("exec_command")});
+    desktop["tools"] = json::array({{{"type","namespace"},{"name","functions"},
+        {"tools",json::array({function("send_message_to_user_async")})}},
+        {{"type","namespace"},{"name","collaboration"},{"tools",json::array({function("wait")})}}});
+    std::ifstream input(std::filesystem::path(INFERSSD_TEST_TEMPLATES) / "google-gemma-4-31B-it.jinja");
+    const std::string tmpl{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+    server_chat_params opt{};
+    opt.use_jinja = true;
+    opt.tmpls = common_chat_templates_init(nullptr, tmpl);
+    for (const auto & req : {codex, desktop}) {
+        const auto legacy = server_agent_request(req, false, "");
+        require(legacy.at("tools").dump().find("mcp__cua_repl::js") != std::string::npos,
+                "without the canonical companion the old conversion stays available");
+        for (bool enabled : {false, true}) {
+            auto r = req;
+            if (enabled) {
+                r["input"].insert(r["input"].begin(), json{{"type","additional_tools"},{"tools",json::array({
+                    {{"type","namespace"},{"name","mcp__cua_repl"},{"tools",json::array({function("js")})}}})}});
+            }
+            server_agent_profile_options options;
+            const auto converted = server_agent_request(r, false, dir.u8string(), &options);
+            require(options.declared_tools_only, "both Windows Responses routes follow the request's capability set");
+            const auto as_sent = server_agent_native_request(r, false, true);
+            require(converted.at("tools") == as_sent.at("tools"), "both layouts expose identical function definitions");
+            for (bool accept : {true, false}) {
+                bool profiled = false;
+                std::vector<raw_buffer> files;
+                const auto rendered = server_agent_chat_params(r, false, dir.u8string(), opt, files, profiled,
+                    [&](const json &, const json &, bool declared_only) {
+                        require(declared_only, "native budget and warm-slot preview uses the same tool policy");
+                        return accept;
+                    });
+                const auto & prompt = rendered.at("prompt").get_ref<const std::string &>();
+                require(profiled == accept && (prompt.find("declaration:mcp__cua_repl::js{") != std::string::npos) == enabled &&
+                        prompt.find("declaration:mcp__cua_repl::js_reset{") == std::string::npos,
+                        "only offered tools are shown in the selected prompt");
+                common_chat_parser_params parser;
+                parser.format = static_cast<common_chat_format>(rendered.at("chat_format").get<int>());
+                parser.generation_prompt = rendered.at("generation_prompt").get<std::string>();
+                parser.parser.load(rendered.at("chat_parser").get<std::string>());
+                const auto reply = common_chat_parse("<|tool_call>call:mcp__cua_repl::js{}<tool_call|>", false, parser);
+                require(reply.tool_calls.size() == (enabled ? 1u : 0u),
+                        "the tool-call parser accepts the CUA action only when it can actually run");
+                if (!accept) {
+                    auto native = as_sent;
+                    const auto expected = oaicompat_chat_params_parse(native, opt, files);
+                    require(rendered.at("prompt") == expected.at("prompt") &&
+                            rendered.at("chat_parser") == expected.at("chat_parser"),
+                            "native fallback renders and parses exactly the tools sent");
+                }
+            }
+        }
+    }
+    desktop["instructions"] = "A locally customized instruction with an unrecognized stock.";
+    server_agent_profile_options options;
+    const auto customized = server_agent_request(desktop, false, dir.u8string(), &options);
+    require(options.declared_tools_only && !customized.contains(SERVER_DESKTOP_PROFILE) &&
+            customized == server_agent_native_request(desktop, false, true),
+            "a recognized Desktop with a different stock keeps its request's tools in ordinary layout");
+    desktop["input"] = "hi";
+    const auto unrelated = server_agent_request(desktop, false, dir.u8string(), &options);
+    require(!options.declared_tools_only && unrelated == server_agent_native_request(desktop, false, false),
+            "an unrelated Responses client keeps its regular conversion");
+}
+
 static void test_exact_desktop_stocks(const std::filesystem::path & dir, json request) {
     const std::string a = "First Desktop stock.\n\nUse the long report format with a summary.";
     const std::string b = "Second Desktop stock.\n\nAnswer in the short report format.";
@@ -959,7 +1029,7 @@ static void test_exact_desktop_stocks(const std::filesystem::path & dir, json re
                 {"content","<collaboration_mode>\n" + mode + "\n</collaboration_mode>"}});
             serving["input"].back()["content"] = "A different question for the report.";
             const auto consumer = server_agent_chat_params(serving, false, dir.u8string(), opt, files, profiled,
-                [](const json &, const json &) { return true; });
+                [](const json &, const json &, bool) { return true; });
             require(profiled && consumer.at("shared_prefix_chars") == prefix.size() &&
                     consumer.at("prompt").get_ref<const std::string &>().compare(0, prefix.size(), prefix) == 0,
                     "offline and selected serving requests have identical public bytes and boundary");
@@ -1132,6 +1202,7 @@ static void test_windows_agent_profiles() {
     require(family.dump().find("1..4 inclusive")!=std::string::npos && family.dump().find("Send item 7 elsewhere.")!=std::string::npos,
             "compact contiguous sibling descriptions while retaining a distinct description");
     test_profile_tool_layout(dir, request, chatgpt, claude, desktop);
+    test_agent_tool_availability(dir, request, chatgpt);
     test_exact_desktop_stocks(dir, chatgpt);
 }
 
