@@ -286,3 +286,31 @@ def test_coinstalled_desktop_profiles(publisher):
         with pytest.raises(SystemExit, match="variants installed together"):
             publisher.merged([first], [dict(other, app_version=version)])
     assert len(publisher.merged([first], [dict(other, engines=["2" * 40])])) == 2
+
+
+def test_explicit_profile_on_legacy_cache(publisher, tmp_path, monkeypatch):
+    prompt = prepare(tmp_path, monkeypatch, "")
+    entry = dict(published_entry(prompt), app="chatgpt-desktop")
+    profile = {
+        "version": 1,
+        "passages": [
+            {"field": "instructions", "text": "The public Desktop instructions for this model."}
+        ],
+    }
+    path = tmp_path / "entries.json"
+    item = dict(
+        json.loads(path.read_text())[0], app="chatgpt-desktop", desktop_profile="profile.json"
+    )
+    path.write_text(json.dumps([item]))
+    (tmp_path / "profile.json").write_text(json.dumps(profile))
+
+    def read_catalog(method, url, *_args):
+        assert method == "GET" and url.endswith("config/prefix-cache.json")
+        return 200, json.dumps({"schema": publisher.SCHEMA, "files": [entry]}).encode()
+
+    monkeypatch.setattr(publisher, "call", read_catalog)
+    with pytest.raises(SystemExit, match="previously published Desktop profile"):
+        publisher.main()
+    entry["desktop_profile"] = profile
+    set_legacy_inventory(publisher, monkeypatch, entry)
+    publisher.main()

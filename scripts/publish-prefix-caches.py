@@ -222,6 +222,8 @@ def main() -> None:
         existing = published.get(catalog_key(entry))
         if existing is None or existing["size"] != entry["size"]:
             fail(f"{path} lacks base-model provenance; regenerate the prefix with an adapter-aware engine")
+        if "desktop_profile" in entry and entry["desktop_profile"] != existing.get("desktop_profile"):
+            fail(f"{path}: a legacy cache can only retain its previously published Desktop profile")
         for engine in sorted(set(entry["engines"]) - set(existing["engines"])):
             if (entry["size"], entry["sha256"]) not in legacy_prefixes(engine):
                 fail(f"{path} is not in the legacy import inventory for engine {engine}")
