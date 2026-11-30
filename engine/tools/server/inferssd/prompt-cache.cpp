@@ -579,6 +579,25 @@ static bool server_prompt_restore(
     return true;
 }
 
+server_prompt_cache::header_result server_prompt_cache::index_writable(const std::string & path, server_prompt & prompt) const {
+    std::unique_ptr<FILE, decltype(&std::fclose)> file(ssd::platform::open_stream(path.c_str()), std::fclose);
+    if (!file) {
+        return errno == ENOENT ? header_result::rejected : header_result::retry;
+    }
+    ssd::platform::file_identity version, after;
+    if (!server_prompt_file_identity(file.get(), version)) {
+        return header_result::retry;
+    }
+    const bool valid = server_prompt_read_header(file.get(), fingerprint, prompt);
+    if (std::ferror(file.get()) || !server_prompt_file_identity(file.get(), after) || version != after) {
+        return header_result::retry;
+    }
+    prompt.writable_version = version;
+    if (!valid) { return header_result::rejected; }
+    prompt.file = path;
+    return header_result::indexed;
+}
+
 void server_prompt_cache::use_dir(const std::string & dir, const std::string & fingerprint) {
     std::lock_guard<std::recursive_mutex> index(index_mutex);
     std::error_code ec;
@@ -603,6 +622,7 @@ void server_prompt_cache::use_dir(const std::string & dir, const std::string & f
     this->fingerprint = fingerprint;
     limit_tokens      = 0;
 
+    pending_writable.clear();
     std::vector<std::pair<std::filesystem::file_time_type, server_prompt>> found;
     for (const auto & entry : std::filesystem::directory_iterator(dir, ec)) {
         const std::string path = entry.path().string();
@@ -614,19 +634,24 @@ void server_prompt_cache::use_dir(const std::string & dir, const std::string & f
             continue;
         }
         server_prompt prompt;
-        bool ok = false;
-        if (FILE * f = std::fopen(path.c_str(), "rb")) {
-            ssd::platform::file_identity version;
-            ok = server_prompt_read_header(f, fingerprint, prompt) && server_prompt_file_identity(f, version);
-            if (ok) { prompt.writable_version = version; }
-            std::fclose(f);
+        const auto result = index_writable(path, prompt);
+        if (result == header_result::retry) {
+            pending_writable.push_back(path);
         }
-        if (!ok) {
-            SRV_WRN(" - removing cached prompt %s: other model, build or format\n", path.c_str());
-            std::filesystem::remove(entry.path(), ec);
+        if (result == header_result::rejected && prompt.writable_version) {
+            // Only clean up invalid files, and only if the path still names the version we parsed.
+            std::unique_ptr<FILE, decltype(&std::fclose)> file(ssd::platform::open_stream(path.c_str()), std::fclose);
+            ssd::platform::file_identity version;
+            if (server_prompt_file_identity(file.get(), version) && prompt.writable_version == version) {
+                SRV_WRN(" - removing cached prompt %s: other model, build or format\n", path.c_str());
+                std::filesystem::remove(entry.path(), ec);
+            } else {
+                pending_writable.push_back(path);
+            }
+        }
+        if (result != header_result::indexed) {
             continue;
         }
-        prompt.file = path;
         found.emplace_back(std::filesystem::last_write_time(entry.path(), ec), std::move(prompt));
     }
     std::sort(found.begin(), found.end(), [](const auto & a, const auto & b) { return a.first < b.first; });
@@ -764,6 +789,18 @@ static bool server_prompt_compatible(server_prompt & entry, const server_prompt_
 // Rebind the token index before ranking. Another writable file at the old pathname
 // can have the same size and native layout while representing different tokens.
 void server_prompt_cache::refresh_writable_files() {
+    for (auto it = pending_writable.begin(); it != pending_writable.end();) {
+        server_prompt opened;
+        const auto result = index_writable(*it, opened);
+        if (result == header_result::retry) {
+            ++it;
+        } else {
+            if (result == header_result::indexed) {
+                states.push_back(std::move(opened));
+            }
+            it = pending_writable.erase(it);
+        }
+    }
     for (auto it = states.begin(); it != states.end();) {
         auto current = it++;
         if (current->file.empty() || current->read_only) {

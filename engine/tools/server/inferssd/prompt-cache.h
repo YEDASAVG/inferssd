@@ -480,6 +480,10 @@ private:
     void remove_obsolete(const server_prompt & prompt, common_context_seq_rm_type seq_rm_type);
     // removes the states `prompt` supersedes, except `saved`, the cache's own entry of it
     void remove_superseded(const server_prompt & prompt, const server_prompt * saved);
+    enum class header_result { indexed, retry, rejected };
+    header_result index_writable(const std::string & path, server_prompt & prompt) const;
+    // Temporarily unreadable at startup. They have no trusted metadata to rank or evict yet.
+    std::vector<std::string> pending_writable;
     void refresh_writable_files();
     bool contains(const server_prompt & prompt, common_context_seq_rm_type seq_rm_type, llama_context * ctx);
     void remove(std::list<server_prompt>::iterator it);
