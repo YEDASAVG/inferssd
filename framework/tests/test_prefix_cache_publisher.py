@@ -245,12 +245,24 @@ def test_legacy_import_inventory_is_read_at_the_advertised_engine(
     listing = json.loads(output.split(f"would write {listing_url}:\n", 1)[1])
     assert listing["files"] == [{**entry, "engines": sorted([later, "b" * 40])}]
 
+
 def test_public_desktop_glossary(tmp_path):
     import runpy
-    api = runpy.run_path(str(Path(__file__).resolve().parents[2] / "scripts" / "publish-prefix-caches.py"))
+
+    api = runpy.run_path(
+        str(Path(__file__).resolve().parents[2] / "scripts" / "publish-prefix-caches.py")
+    )
     path = tmp_path / "profile.json"
     item = {"app": "chatgpt-desktop", "os": "windows"}
-    profile = {"version": 1, "passages": [{"field": "instructions", "text": "The common Desktop instructions for this Windows model."}]}
+    profile = {
+        "version": 1,
+        "passages": [
+            {
+                "field": "instructions",
+                "text": "The common Desktop instructions for this Windows model.",
+            }
+        ],
+    }
     path.write_text(json.dumps(profile))
     assert api["desktop_profile"](path, item) == profile
     profile["passages"][0]["field"] = "permissions instructions"
