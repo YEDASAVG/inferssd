@@ -864,6 +864,30 @@ static void test_windows_agent_profiles() {
         {"base",{instruction}},{"context",{skill}}}.dump();
     require(server_agent_request(desktop,true,dir.u8string()).value(SERVER_AGENT_PREFIX_APP,std::string())=="claude-desktop",
             "the Code tab selects its own installed profile");
+    const auto scheduled = [&](const std::string & path) {
+        auto request = desktop;
+        request["tools"] = json::array({{
+            {"name", "mcp__scheduled-tasks__create_scheduled_task"},
+            {"description", "The task is stored as {taskId}/SKILL.md in " + path + "/. Each run starts fresh."},
+            {"input_schema", {{"type", "object"}, {"properties", json::object()}}}
+        }});
+        return server_agent_request(request, true, dir.u8string());
+    };
+    const std::string path_a = R"(C:\Users\Person A\.claude\scheduled-tasks)";
+    const std::string path_b = R"(D:\RemoteHome\账户\.claude\scheduled-tasks)";
+    require(scheduled(path_a).at("tools") != scheduled(path_b).at("tools"),
+            "old Desktop packs retain their tool layout");
+    std::ofstream(dir/"windows-claude-desktop-prefix.json") << json{{"version",1},{"app","claude-desktop"},
+        {"base",{instruction}},{"context",{skill}},{"portable_tool_paths",true}}.dump();
+    const auto left = scheduled(path_a);
+    const auto right = scheduled(path_b);
+    require(left.at("tools") == right.at("tools") && left.at("messages").at(0) == right.at("messages").at(0) &&
+            left.at("messages").at(1).at("content").get<std::string>().find(json(path_a).dump()) != std::string::npos &&
+            right.at("messages").at(1).at("content").get<std::string>().find(json(path_b).dump()) != std::string::npos,
+            "the public Desktop tool snapshot is portable and each request retains its own exact directory");
+    require(scheduled("unrecognized directory").at("tools").at(0).at("function").at("description")
+                .get<std::string>().find("unrecognized directory") != std::string::npos,
+            "an unrecognized tool description keeps its original meaning");
     const std::string rows = "### Available skills\n- addon-1: Locate item 1.\n- addon-2: Locate item 2.\n"
         "- addon-3: Locate item 3.\n- addon-4: Locate item 4.\n- addon-7: Send item 7 elsewhere.";
     auto family = server_agent_request(make_request(rows,perms),false,dir.u8string());

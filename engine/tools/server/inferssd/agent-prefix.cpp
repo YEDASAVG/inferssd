@@ -327,6 +327,52 @@ void normalize_claude_tool_search(json & req) {
     }
 }
 
+// Claude Desktop interpolates an absolute directory into this shipped tool's prose.
+// Keep its literal value in the request-specific turn, so a public tool snapshot
+// can be used by another account without giving the model the pack author's path.
+void move_scheduled_task_directory(json & req, std::string & tail) {
+    auto tools = req.find("tools");
+    if (tools == req.end() || !tools->is_array()) {
+        return;
+    }
+    const std::string lead = "The task is stored as {taskId}/SKILL.md in ";
+    const std::string end  = "/. Each run starts fresh";
+    const std::string marker = "[scheduled-tasks directory]";
+    for (auto & tool : *tools) {
+        if (!tool.is_object() || json_value(tool, "name", std::string()) != "mcp__scheduled-tasks__create_scheduled_task") {
+            continue;
+        }
+        auto desc = tool.find("description");
+        if (desc == tool.end() || !desc->is_string()) {
+            return;
+        }
+        auto & text = desc->get_ref<std::string &>();
+        const size_t at = text.find(lead);
+        if (at == std::string::npos || text.find(marker) != std::string::npos) {
+            return;
+        }
+        const size_t first = at + lead.size();
+        const size_t last = text.find(end, first);
+        if (last == std::string::npos) {
+            return;
+        }
+        const auto path = text.substr(first, last - first);
+        std::string normalized = path;
+        std::replace(normalized.begin(), normalized.end(), '\\', '/');
+        const std::string suffix = "/.claude/scheduled-tasks";
+        if (normalized.size() <= suffix.size() || normalized.compare(normalized.size() - suffix.size(), suffix.size(), suffix) ||
+            !(normalized.compare(0, 2, "//") == 0 ||
+              (std::isalpha(static_cast<unsigned char>(normalized[0])) && normalized.compare(1, 2, ":/") == 0)) ||
+            normalized.find_first_of("<>\"|?*") != std::string::npos ||
+            std::any_of(path.begin(), path.end(), [](unsigned char c) { return c < 32 || c == 127; })) {
+            return;
+        }
+        text.replace(first, path.size(), marker);
+        tail += "\n\nIn the scheduled task tool description, " + marker + " denotes this directory: " + json(path).dump();
+        return;
+    }
+}
+
 }  // namespace
 
 json server_agent_request(json req, bool anthropic, const std::string & directory) {
@@ -395,6 +441,8 @@ json server_agent_request(json req, bool anthropic, const std::string & director
     }
     if (app == "claude-code") {
         normalize_claude_tool_search(req);
+    } else if (app == "claude-desktop" && profile.value("portable_tool_paths", json(false)) == true) {
+        move_scheduled_task_directory(req, tail);
     }
     compact_leading_context(req, anthropic, profile);
     auto   result = convert(req);
