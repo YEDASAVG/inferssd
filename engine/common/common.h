@@ -627,6 +627,8 @@ struct common_params {
     int32_t cache_disk_mib      = 16384; // size limit of the prompt cache on disk, 0 = no limit
     std::string prefix_cache    = "";    // also restore from the prefix caches made for this model in this directory // NOLINT
 
+    std::string build_native_prefix;
+    std::string verify_prefix_with;
     std::string build_desktop_prefix; // offline Responses request used to seed a shared checkpoint
 
     std::string hostname      = "127.0.0.1";

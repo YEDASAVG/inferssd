@@ -1432,6 +1432,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params & p, const std::string & file) { p.build_desktop_prefix = file; }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--build-native-prefix"}, "REQUEST.json",
+        "build the ordinary layout offline (requires --verify-prefix-with)",
+        [](common_params & p, const std::string & file) { p.build_native_prefix = file; }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--verify-prefix-with"}, "REQUEST.json",
+        "limit an offline checkpoint to a system or tool-group boundary shared by a second fixture",
+        [](common_params & p, const std::string & file) { p.verify_prefix_with = file; }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--prefix-cache"}, "PATH",
         "also restore from the prefix caches in this directory: cached prompts of an app's shared prefix that "
         "another server made for this model, used whatever the build or the model's location, only read and never "
