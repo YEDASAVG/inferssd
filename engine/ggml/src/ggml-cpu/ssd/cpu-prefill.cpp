@@ -73,6 +73,18 @@ static void prefill_mxfp4_dot_quad(ggml_vec_dot_t dot, int n, float * out,
 #endif
 }
 
+static void prefill_bf16_dot_pair(ggml_vec_dot_t dot, int n, float * out,
+        const void * weights, const void * input0, const void * input1) {
+#ifdef GGML_BF16_AVX2_PAIR
+    (void) dot;
+    ggml_vec_dot_bf16_2x(n, out, static_cast<const ggml_bf16_t *>(weights),
+        static_cast<const ggml_bf16_t *>(input0), static_cast<const ggml_bf16_t *>(input1));
+#else
+    dot(n, out + 0, 0, weights, 0, input0, 0, 1);
+    dot(n, out + 1, 0, weights, 0, input1, 0, 1);
+#endif
+}
+
 struct prefill_column {
     int token;
     std::vector<int> slots; // original flattened token/slot positions
@@ -126,6 +138,7 @@ struct ssd_cpu_prefill {
     bool down_phase = false;
     int mxfp4_gemm = 2; // 0: scalar, 1: two columns, 2: four columns
     int active_mxfp4_gemm = 0;
+    ssd_cpu_sink_parallel_fn compute_rows = parallel_rows<false>;
     bool group_trace = false;
     ssd_cpu_prefill_stats current = {};
 
@@ -223,6 +236,11 @@ struct ssd_cpu_prefill {
 #else
         active_mxfp4_gemm = 0;
 #endif
+#ifdef GGML_BF16_AVX2_PAIR
+        const bool pair = activation_config.kind == SSD_CPU_SINK_ACTIVATION_SWIGLU_OAI_BF16 &&
+                latent % 32 == 0 && hidden % 32 == 0;
+        compute_rows = pair ? parallel_rows<true> : parallel_rows<false>;
+#endif
         dot_up = k->dot[SSD_EXPERT_UP];
         dot_gate = k->dot[SSD_EXPERT_GATE];
         dot_down = k->dot[SSD_EXPERT_DOWN];
@@ -297,13 +315,15 @@ struct ssd_cpu_prefill {
         current.workspace_bytes = workspace;
     }
 
+    template<bool Bf16Pair>
     static void parallel_rows(void * userdata, int, int) {
         auto & self = *static_cast<ssd_cpu_prefill *>(userdata);
         const auto & columns = self.active_group->columns;
         const int rows = self.down_phase ? self.latent : self.hidden;
         auto compute_range = [&](int begin, int end) {
         // Keep a weight row hot across token columns while preserving each dot's reductions.
-        const size_t tile = self.active_mxfp4_gemm == 2 ? 4 : self.active_mxfp4_gemm == 1 ? 2 : 1;
+        const size_t tile = Bf16Pair ? 2 : (self.active_mxfp4_gemm == 2 ? 4 : self.active_mxfp4_gemm == 1 ? 2 : 1);
+        constexpr auto dot_pair = Bf16Pair ? prefill_bf16_dot_pair : prefill_mxfp4_dot_pair;
         auto compute_row_columns = [&](int row, size_t first, size_t last) {
             for (size_t column = first; column < last; column += tile) {
                 const size_t count = std::min(tile, last - column);
@@ -324,8 +344,8 @@ struct ssd_cpu_prefill {
                         const void * input = self.quant_input.data() + columns[column].token * self.quant_bytes_input;
                         if (count >= 2) {
                             const void * next = self.quant_input.data() + columns[column + 1].token * self.quant_bytes_input;
-                            prefill_mxfp4_dot_pair(self.dot_up, self.latent, u, up, input, next);
-                            prefill_mxfp4_dot_pair(self.dot_gate, self.latent, g, gate, input, next);
+                            dot_pair(self.dot_up, self.latent, u, up, input, next);
+                            dot_pair(self.dot_gate, self.latent, g, gate, input, next);
                         }
                         if (count == 1 || count == 3) {
                             const size_t offset = count == 1 ? 0 : 2;
@@ -371,7 +391,7 @@ struct ssd_cpu_prefill {
                                 input + self.quant_bytes_hidden, input + 2 * self.quant_bytes_hidden,
                                 input + 3 * self.quant_bytes_hidden);
                     } else if (count >= 2) {
-                        prefill_mxfp4_dot_pair(self.dot_down, self.hidden, values,
+                        dot_pair(self.dot_down, self.hidden, values,
                                 self.down_data + row * self.row_bytes_down,
                                 input, input + self.quant_bytes_hidden);
                     }
@@ -456,7 +476,7 @@ struct ssd_cpu_prefill {
         self.down_data = self.canonical(SSD_EXPERT_DOWN, down);
         self.down_phase = false;
         self.dynamic_next.store(0, std::memory_order_relaxed);
-        ssd_cpu_sink_parallel(self.sink, parallel_rows, &self);
+        ssd_cpu_sink_parallel(self.sink, self.compute_rows, &self);
         self.current.stream.up_gate_us += elapsed_us(start);
         start = prefill_clock::now();
         for (size_t column = 0; column < self.active_group->columns.size(); ++column) {
@@ -467,7 +487,7 @@ struct ssd_cpu_prefill {
         start = prefill_clock::now();
         self.down_phase = true;
         self.dynamic_next.store(0, std::memory_order_relaxed);
-        ssd_cpu_sink_parallel(self.sink, parallel_rows, &self);
+        ssd_cpu_sink_parallel(self.sink, self.compute_rows, &self);
         if (self.activation_config.post_exp_norm) {
             for (size_t column = 0; column < self.active_group->columns.size(); ++column) {
                 float * values = self.post_exp_output.data() + column * self.latent;
