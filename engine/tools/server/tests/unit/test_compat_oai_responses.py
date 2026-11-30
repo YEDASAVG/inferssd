@@ -124,6 +124,17 @@ def test_windows_desktop_checkpoint_after_wake(tmp_path, monkeypatch, app):
     for checkpoint in checkpoints:
         shutil.copy(checkpoint, tmp_path)
     server.start()
+    # Pinned slots bypass disk lookup. The next automatic request should keep this
+    # ordinary warm slot instead of discarding it in favour of an indexed checkpoint.
+    pinned = usage(max_output_tokens=1, id_slot=0)
+    assert pinned["input_tokens"] == ordinary["input_tokens"]
+    warm = usage(max_output_tokens=1)
+    assert warm["input_tokens"] == ordinary["input_tokens"]
+    assert warm["input_tokens_details"]["cached_tokens"] >= warm["input_tokens"] - 1
+
+    # On a fresh slot the installed checkpoint really is the cheaper choice.
+    server.stop()
+    server.start()
     for after_wake in (False, True):
         if after_wake:
             deadline = time.monotonic() + 15
@@ -140,6 +151,13 @@ def test_windows_desktop_checkpoint_after_wake(tmp_path, monkeypatch, app):
     uncapped = usage()
     assert uncapped["input_tokens"] == ordinary["input_tokens"]
     assert uncapped["output_tokens"] == ordinary["output_tokens"]
+
+    server.stop()
+    monkeypatch.setenv("LLAMA_ARG_CACHE_TYPE_K", "f32")
+    server.start()
+    incompatible = usage(max_output_tokens=1)
+    assert incompatible["input_tokens"] == ordinary["input_tokens"]
+    assert incompatible["input_tokens_details"]["cached_tokens"] == 0
 
     passages.extend({"field": "skills_instructions", "text": f"- skill-{i}: " + "Inspect the example data. " * 8}
                     for i in range(64))
