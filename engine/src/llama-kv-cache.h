@@ -186,6 +186,7 @@ public:
     // whether every stream holding n cells needs more than it has allocated
     bool needs_cells(uint32_t n) const;
     // allocates n cells a stream (rounded up to n_grow, at most get_size_max()); false when there is no memory for them
+    uint32_t max_stream_used() const;
     bool grow_cells(uint32_t n, bool restoring = false);
     // gives back the cells past the first n (rounded up to n_grow) that hold nothing
     void trim_cells(uint32_t n);
