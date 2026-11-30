@@ -1,7 +1,8 @@
 """Concrete bounded-resource checks used only by an explicitly started worker.
 
-Linux observes a hard cgroup envelope and OOM counters. Darwin observes sampled
-process RSS and system memory/compression/swap; it cannot promise a hard cap.
+Linux observes a hard cgroup envelope and OOM counters: a systemd scope's, or
+without systemd the container's. Darwin observes sampled process RSS and system
+memory/compression/swap; it cannot promise a hard cap.
 """
 
 from __future__ import annotations
@@ -10,7 +11,7 @@ import re
 import socket
 import struct
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, Optional
 
@@ -28,6 +29,26 @@ def command(argv: Sequence[str]) -> str:
             f"resource command failed ({value.returncode}): {argv[0]}: {value.stderr}"
         )
     return value.stdout
+
+
+def scope_memory(read: Callable[[str], str]) -> tuple[str, str]:
+    """memory.max and memory.swap.max of the cgroup v2 directory this process runs in, as READ
+    gives them, "" for a file it cannot read.
+
+    Without systemd as the init system, as in a container, a launch runs in that cgroup, and
+    Resources.linux holds it to the memory budget and to zero swap there.
+    """
+    paths = [x[3:] for x in read("/proc/self/cgroup").splitlines() if x.startswith("0::")]
+    if len(paths) != 1:
+        return "", ""
+    directory = ("/sys/fs/cgroup/" + paths[0].strip().strip("/")).rstrip("/")
+    values = []
+    for name in ("memory.max", "memory.swap.max"):
+        try:
+            values.append(read(directory + "/" + name).strip())
+        except OSError:
+            values.append("")
+    return values[0], values[1]
 
 
 def scope_pids(root: Path) -> set[int]:

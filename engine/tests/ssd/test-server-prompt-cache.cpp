@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <initializer_list>
 #include <list>
+#include <tuple>
 #include <string>
 #include <utility>
 #include <vector>
@@ -55,7 +56,7 @@ static void test_find_checkpoint_before_tail_truncation_pos() {
     const server_prompt_checkpoint * latest = server_prompt_find_checkpoint_before_pos(prompt, 7);
     require(latest != nullptr, "expected a checkpoint before tail truncation position");
     require(latest->n_tokens == 6, "expected latest compatible checkpoint before p0");
-    require(latest->data == std::vector<uint8_t>{ 6 }, "expected latest compatible checkpoint data");
+    require(latest->data == server_state_bytes{ 6 }, "expected latest compatible checkpoint data");
 
     const server_prompt_checkpoint * earlier = server_prompt_find_checkpoint_before_pos(prompt, 5);
     require(earlier != nullptr, "expected an earlier checkpoint before p0");
@@ -176,11 +177,13 @@ static void test_full_removal_only_removes_obsolete_shorter_with_checkpoint() {
     }
 }
 
-static server_prompt_points shared_at(int64_t n_shared, int64_t n_context = 0, std::vector<int64_t> branch = {}) {
+static server_prompt_points shared_at(int64_t n_shared, int64_t n_context = 0, std::vector<int64_t> branch = {},
+                                      std::vector<int64_t> context_branch = {}) {
     server_prompt_points points;
-    points.n_shared  = n_shared;
-    points.n_context = n_context;
-    points.branch    = std::move(branch);
+    points.n_shared       = n_shared;
+    points.n_context      = n_context;
+    points.branch         = std::move(branch);
+    points.context_branch = std::move(context_branch);
     return points;
 }
 
@@ -258,7 +261,7 @@ static void test_batches_end_with_the_ubatch_of_a_point() {
 }
 
 static void test_prompt_points() {
-    const server_prompt_points points = shared_at(11000, 12500, { 6000, 7000, 12400 });
+    const server_prompt_points points = shared_at(11000, 12500, { 6000, 7000, 12400 }, { 12400 });
     require(points.all() == std::vector<int64_t>({ 6000, 7000, 11000, 12400, 12500 }), "every point, sorted");
     require(points.has(7000) && points.has(12500) && !points.has(7001), "a point is one of them");
     require(points.kept(11000) && points.kept(12500) && !points.kept(7000), "the prefixes are kept, branch points not");
@@ -269,12 +272,22 @@ static void test_prompt_points() {
     server_prompt_points moved = points;
     moved.replaced(9000, 9200, -30);
     require(moved.n_shared == 10970 && moved.n_context == 12470 &&
-                moved.branch == std::vector<int64_t>({ 6000, 7000, 12370 }),
+                moved.branch == std::vector<int64_t>({ 6000, 7000, 12370 }) &&
+                moved.context_branch == std::vector<int64_t>({ 12370 }),
             "points after the replaced tokens move with them");
     server_prompt_points inside = points;
     inside.replaced(6500, 11500, 10);
-    require(inside.n_shared == 0 && inside.n_context == 12510 && inside.branch == std::vector<int64_t>({ 6000, 12410 }),
+    require(inside.n_shared == 0 && inside.n_context == 12510 &&
+                inside.branch == std::vector<int64_t>({ 6000, 12410 }) &&
+                inside.context_branch == std::vector<int64_t>({ 12410 }),
             "points inside the replaced tokens are lost");
+
+    // where a memory that cannot save an earlier state keeps one inside a batch: the user's context's point, not the
+    // tools', also once a replaced part of the prompt has taken the shared prefix before them
+    require(points.context_branch_in(11000, 12500) == 12400 && points.context_branch_in(0, 11000) == 0 &&
+                points.context_branch_in(12400, 12500) == 0,
+            "a batch keeps the state at the context's point inside it");
+    require(inside.context_branch_in(0, 12510) == 12410, "a tool group's end stays one without the shared prefix");
 }
 
 static void test_checkpoints_at_points_are_kept_by_count() {
@@ -351,6 +364,50 @@ static void write_prompt_file(const std::string & path, const std::string & fing
     std::fclose(f);
 }
 
+// a cached prompt file with checkpoints, each (n_tokens, size, byte), and a state of n_data bytes of `state`
+static void write_prompt_file_cp(const std::string & path, const std::string & fingerprint,
+                                 const std::vector<llama_token> & t,
+                                 const std::vector<std::tuple<int64_t, uint64_t, uint8_t>> & checkpoints,
+                                 uint64_t n_data, uint8_t state) {
+    FILE * f = std::fopen(path.c_str(), "wb");
+    require(f != nullptr, "cannot write a prompt file");
+    const uint32_t magic = 0x4643504c, version = 1, n_fp = fingerprint.size(), n_tokens = t.size(),
+                   n_cp = checkpoints.size();
+    std::fwrite(&magic, sizeof(magic), 1, f);
+    std::fwrite(&version, sizeof(version), 1, f);
+    std::fwrite(&n_fp, sizeof(n_fp), 1, f);
+    std::fwrite(fingerprint.data(), 1, n_fp, f);
+    std::fwrite(&n_tokens, sizeof(n_tokens), 1, f);
+    std::fwrite(t.data(), sizeof(llama_token), t.size(), f);
+    std::fwrite(&n_cp, sizeof(n_cp), 1, f);
+    for (const auto & [n, size, byte] : checkpoints) {
+        const llama_pos pos = (llama_pos) n - 1;
+        std::fwrite(&pos, sizeof(pos), 1, f);
+        std::fwrite(&pos, sizeof(pos), 1, f);
+        std::fwrite(&n, sizeof(n), 1, f);
+        std::fwrite(&size, sizeof(size), 1, f);
+        (void) byte;
+    }
+    std::fwrite(&n_data, sizeof(n_data), 1, f);
+    for (const auto & [n, size, byte] : checkpoints) {
+        (void) n;
+        const std::vector<uint8_t> data(size, byte);
+        std::fwrite(data.data(), 1, data.size(), f);
+    }
+    const std::vector<uint8_t> data(n_data, state);
+    std::fwrite(data.data(), 1, data.size(), f);
+    std::fclose(f);
+}
+
+static std::vector<uint8_t> read_bytes(const std::string & path, size_t offset, size_t size) {
+    std::vector<uint8_t> out(size);
+    FILE * f = std::fopen(path.c_str(), "rb");
+    require(f != nullptr && std::fseek(f, (long) offset, SEEK_SET) == 0 && std::fread(out.data(), 1, size, f) == size,
+            "cannot read a prompt file");
+    std::fclose(f);
+    return out;
+}
+
 static std::filesystem::path fresh_dir(const char * name) {
     const auto dir = std::filesystem::temp_directory_path() / name;
     std::filesystem::remove_all(dir);
@@ -411,16 +468,18 @@ static void test_writable_adapter_fingerprint() {
     write_prompt_file((dir / "base.prompt").string(), current, { 1, 2, 3 }, 64);
     write_prompt_file((dir / "lora.prompt").string(), current + "|lora=0123456789abcdef", { 1, 2, 3 }, 64);
 
-    server_prompt_cache cache(4, 0);
-    cache.use_dir(dir.string(), current);
-    require(cache.states.size() == 2, "writable caches take only their adapter-aware fingerprint");
-    require(!std::filesystem::exists(dir / "legacy.prompt"), "legacy writable state has no adapter provenance");
-    require(server_prompt_cache_testing::contains(cache, make_prompt({ 1, 2, 3 }), COMMON_CONTEXT_SEQ_RM_TYPE_FULL),
-            "a base-model writable state keeps its empty adapter key");
-    auto adapted = make_prompt({ 1, 2, 3 });
-    adapted.adapter_key = "0123456789abcdef";
-    require(server_prompt_cache_testing::contains(cache, adapted, COMMON_CONTEXT_SEQ_RM_TYPE_FULL),
-            "an adapted writable state keeps its distinct adapter key");
+    {   // the cache goes before its directory
+        server_prompt_cache cache(4, 0);
+        cache.use_dir(dir.string(), current);
+        require(cache.states.size() == 2, "writable caches take only their adapter-aware fingerprint");
+        require(!std::filesystem::exists(dir / "legacy.prompt"), "legacy writable state has no adapter provenance");
+        require(server_prompt_cache_testing::contains(cache, make_prompt({ 1, 2, 3 }), COMMON_CONTEXT_SEQ_RM_TYPE_FULL),
+                "a base-model writable state keeps its empty adapter key");
+        auto adapted = make_prompt({ 1, 2, 3 });
+        adapted.adapter_key = "0123456789abcdef";
+        require(server_prompt_cache_testing::contains(cache, adapted, COMMON_CONTEXT_SEQ_RM_TYPE_FULL),
+                "an adapted writable state keeps its distinct adapter key");
+    }
     std::filesystem::remove_all(dir);
 }
 
@@ -572,6 +631,238 @@ static void test_model_identity_ignores_path_and_time() {
     std::filesystem::remove_all(dir);
 }
 
+// A large state block freed is kept for the next state of its size, and released when the server is idle.
+static void test_state_bytes_reuse_freed_blocks() {
+    server_state_bytes_release();
+    const size_t size = (size_t(3) << 20) + 5;
+    const uint8_t * first = nullptr;
+    {
+        server_state_bytes a(size);
+        a[0] = 1;
+        a[size - 1] = 2;
+        first = a.data();
+    }
+    {
+        server_state_bytes b(size);
+        require(b.data() == first, "a freed block is used again for a state of its size");
+        server_state_bytes c(size);
+        require(c.data() != first, "a block in use is not given out again");
+        server_state_bytes d(size + (size_t(4) << 20));
+        require(d.data() != first, "a block is used again only for a state of its size");
+    }
+    require(server_state_bytes_release() >= 3*size, "the release frees the blocks kept");
+    require(server_state_bytes_release() == 0, "nothing is kept after a release");
+    server_state_bytes small(64);
+    small.clear();
+    small.shrink_to_fit();
+    require(server_state_bytes_release() == 0, "a small state is not kept");
+}
+
+// The kept checkpoint goes into a file the cache saved, as a checkpoint more in its place, the rest as it was; a
+// file that changed since its save stays as it is.
+static void test_kept_checkpoint_added_to_a_saved_file() {
+    const auto dir = fresh_dir("inferssd-test-kept-checkpoint");
+    const std::string fp = "prefix-cache 1|this model|unknown|adapter-cache=1";
+    const std::string file = (dir / "x.prompt").string();
+    const std::vector<llama_token> tokens = { 1, 2, 3, 4, 5, 6, 7, 8 };
+    write_prompt_file_cp(file, fp, tokens, { { 2, 40, 0x22 }, { 7, 30, 0x77 } }, 64, 0x5a);
+
+    const std::vector<uint8_t> kept(50, 0x44);
+    size_t entry_data_offset = 0, entry_checkpoints = 0;
+    {
+        server_prompt_cache cache(4, 0);
+        cache.use_dir(dir.string(), fp);
+        require(cache.states.size() == 1 && cache.states.front().checkpoints.size() == 2, "the cache has the saved file");
+        require(server_prompt_cache_testing::add_kept(cache, file, nullptr, 4, kept), "the file gets the checkpoint");
+
+        const auto & entry = cache.states.front();
+        std::vector<int64_t> order;
+        for (const auto & cp : entry.checkpoints) {
+            order.push_back(cp.n_tokens);
+        }
+        require(order == std::vector<int64_t>({ 2, 4, 7 }), "the checkpoint goes in its place among the others");
+        entry_data_offset = entry.file_data_offset;
+        entry_checkpoints = entry.checkpoints.size();
+    }
+    {   // the cache goes before its directory
+        server_prompt_cache again(4, 0);   // the next server on the directory
+        again.use_dir(dir.string(), fp);
+        require(again.states.size() == 1 && again.states.front().checkpoints.size() == 3,
+                "a cache that reads the directory again finds the file with the checkpoint");
+        const auto & read = again.states.front();
+        auto cp = read.checkpoints.begin();
+        require(read_bytes(file, cp->file_offset, cp->file_size) == std::vector<uint8_t>(40, 0x22),
+                "the checkpoint before it is the one saved");
+        ++cp;
+        require(cp->n_tokens == 4 && read_bytes(file, cp->file_offset, cp->file_size) == kept,
+                "the kept checkpoint is the memory's state");
+        ++cp;
+        require(read_bytes(file, cp->file_offset, cp->file_size) == std::vector<uint8_t>(30, 0x77),
+                "the checkpoint after it is the one saved");
+        require(read.file_data_size == 64 &&
+                read_bytes(file, read.file_data_offset, read.file_data_size) == std::vector<uint8_t>(64, 0x5a),
+                "the state is the one saved");
+        require(entry_data_offset == read.file_data_offset && entry_checkpoints == 3,
+                "the index had the file's new layout");
+
+        // a file that changed since the cache saved it (another state size) keeps what it has
+        server_prompt before;
+        before.tokens = server_tokens(tokens, false);
+        before.file_data_size = 64;
+        write_prompt_file_cp(file, fp, tokens, { { 2, 40, 0x22 } }, 80, 0x5b);
+        const auto size = std::filesystem::file_size(file);
+        require(!server_prompt_cache_testing::add_kept(again, file, &before, 5, kept),
+                "a file that changed since its save does not get the checkpoint");
+        require(std::filesystem::file_size(file) == size, "it stays as it is");
+        size_t tmp = 0;
+        for (const auto & e : std::filesystem::directory_iterator(dir)) {
+            tmp += e.path().extension() == ".tmp";
+        }
+        require(tmp == 0, "no file is left behind");
+    }
+    std::filesystem::remove_all(dir);
+}
+
+// An upgrade is of the file the cache saved: a file that replaced it by a rename, with the same fingerprint, tokens,
+// checkpoints and state size but other bytes, gets no checkpoint and keeps its own bytes.
+static void test_kept_checkpoint_skips_a_replaced_file() {
+    const auto dir = fresh_dir("inferssd-test-kept-checkpoint-replaced");
+    const std::string fp = "prefix-cache 1|this model|unknown|adapter-cache=1";
+    const std::string file = (dir / "a.prompt").string();
+    const std::vector<llama_token> tokens = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 };
+    write_prompt_file_cp(file, fp, tokens, { { 2, 40, 0x22 }, { 7, 30, 0x77 } }, 64, 0x5a);
+    {   // the cache goes before its directory
+        server_prompt_cache cache(0, 0);
+        cache.use_dir(dir.string(), fp);
+        const std::string other = (dir / "other.prompt").string(), expect = (dir / "expect.bin").string();
+        write_prompt_file_cp(expect, fp, tokens, { { 2, 40, 0x22 }, { 7, 30, 0x77 } }, 64, 0x6b);
+        const auto replace = [&]() {
+            write_prompt_file_cp(other, fp, tokens, { { 2, 40, 0x22 }, { 7, 30, 0x77 } }, 64, 0x6b);
+            std::filesystem::rename(other, file);
+        };
+        require(!server_prompt_cache_testing::add_kept(cache, file, nullptr, 5, std::vector<uint8_t>(32, 0x33),
+                                                       replace),
+                "a file that replaced the saved one does not get the checkpoint");
+        const auto bytes = [](const std::string & path) {
+            std::FILE * f = std::fopen(path.c_str(), "rb");
+            std::vector<uint8_t> out;
+            for (int c; f != nullptr && (c = std::fgetc(f)) != EOF;) {
+                out.push_back((uint8_t) c);
+            }
+            if (f != nullptr) {
+                std::fclose(f);
+            }
+            return out;
+        };
+        require(bytes(file) == bytes(expect), "the replacement keeps its own checkpoints and state bytes");
+        size_t tmp = 0;
+        for (const auto & e : std::filesystem::directory_iterator(dir)) {
+            tmp += e.path().extension() == ".tmp";
+        }
+        require(tmp == 0, "no file is left behind");
+    }
+    std::filesystem::remove_all(dir);
+}
+
+// A directory is one cache's while it has it: another cache, of this process or another server, cannot open it, so
+// each file of it changes only through its cache; once the cache is gone the directory opens again.
+static void test_cache_dir_has_one_owner() {
+    const auto dir = fresh_dir("inferssd-test-cache-dir-owner");
+    const std::string fp = "prefix-cache 1|this model|unknown|adapter-cache=1";
+    write_prompt_file_cp((dir / "a.prompt").string(), fp, { 1, 2, 3 }, {}, 16, 0x11);
+    {
+        server_prompt_cache owner(0, 0);
+        owner.use_dir(dir.string(), fp);
+        bool refused = false;
+        try {
+            server_prompt_cache other(0, 0);
+            other.use_dir(dir.string(), fp);
+        } catch (const std::runtime_error & e) {
+            refused = std::string(e.what()).find("in use by another server") != std::string::npos;
+        }
+        require(refused, "a second cache cannot open a directory a cache has");
+        require(owner.states.size() == 1 && std::filesystem::exists(dir / "a.prompt"),
+                "the refused cache changed nothing in it");
+    }
+    {   // the cache goes before its directory
+        server_prompt_cache next(0, 0);
+        next.use_dir(dir.string(), fp);
+        require(next.states.size() == 1, "the directory opens again once its cache is gone");
+    }
+    std::filesystem::remove(dir / "cache.lock");
+    std::filesystem::create_directory(dir / "cache.lock");
+    bool reported_lock_error = false;
+    try {
+        server_prompt_cache cache(0, 0);
+        cache.use_dir(dir.string(), fp);
+    } catch (const std::runtime_error & e) {
+        reported_lock_error = std::string(e.what()).find("cannot lock the prompt cache directory") != std::string::npos;
+    }
+    require(reported_lock_error, "a filesystem error opening the lock identifies the failed operation");
+    std::filesystem::remove_all(dir);
+}
+
+// The handles the cache reads its files through (ssd::platform::open_stream) let the file be removed while they are
+// open, also on Windows, so an eviction removes a file the kept-checkpoint writer is copying.
+static void test_open_file_can_be_removed() {
+    const auto dir = fresh_dir("inferssd-test-open-file-removed");
+    const std::string file = (dir / "a.prompt").string();
+    write_prompt_file_cp(file, "prefix-cache 1|this model|unknown", { 1, 2 }, {}, 16, 0x11);
+    std::FILE * f = ssd::platform::open_stream(file.c_str());
+    require(f != nullptr, "the file opens");
+    std::error_code ec;
+    std::filesystem::remove(file, ec);
+    require(!ec, "a file open for reading can be removed");
+    std::fclose(f);
+    require(!std::filesystem::exists(file), "it is gone");
+    std::filesystem::remove_all(dir);
+}
+
+// A checkpoint at a state the memory kept is in no entry of the cache (a memory entry leaves it out), so it does not
+// make an entry of its prefix obsolete: a fresh slot finds the shorter entry.
+static void test_kept_checkpoint_keeps_the_shorter_entry() {
+    server_prompt_cache cache(0, 0);
+    server_prompt short_prompt = make_prompt({ 1, 2, 3, 4 });
+    server_prompt long_prompt  = make_prompt({ 1, 2, 3, 4, 5, 6 });
+    add_checkpoint(long_prompt, short_prompt.n_tokens());
+    long_prompt.checkpoints.back().kept = true; // the slot took it from the memory: it has its data
+    require(server_prompt_cache_testing::alloc_metadata(cache, short_prompt, 8, COMMON_CONTEXT_SEQ_RM_TYPE_FULL) != nullptr,
+            "failed to allocate the short prompt");
+    require(server_prompt_cache_testing::alloc_metadata(cache, long_prompt, 8, COMMON_CONTEXT_SEQ_RM_TYPE_FULL) != nullptr,
+            "failed to allocate the long prompt");
+    require(cache.states.size() == 2, "a kept checkpoint does not make the shorter entry obsolete");
+}
+
+// A file that gets the kept checkpoint takes its room in the cache's size limit, as after any save: of two 3 MiB
+// files under a 7 MiB limit, the older goes when the newer gets 3 MiB more, with no request after it; the state the
+// writer held goes with its work.
+static void test_kept_checkpoint_counts_against_the_limit() {
+    const auto dir = fresh_dir("inferssd-test-kept-checkpoint-limit");
+    const std::string fp = "prefix-cache 1|this model|unknown|adapter-cache=1";
+    const std::string older = (dir / "a.prompt").string(), newer = (dir / "b.prompt").string();
+    const uint64_t mib = 1024*1024;
+    write_prompt_file_cp(older, fp, { 1, 2, 3, 4 }, {}, 3*mib, 0x11);
+    std::filesystem::last_write_time(older, std::filesystem::file_time_type::clock::now() - std::chrono::seconds(10));
+    write_prompt_file_cp(newer, fp, { 5, 6, 7, 8 }, {}, 3*mib, 0x22);
+
+    {   // the cache goes before its directory
+        server_prompt_cache cache(7, 0);
+        cache.use_dir(dir.string(), fp);
+        require(cache.states.size() == 2 && cache.size() <= 7*mib, "both files fit under the limit");
+        server_state_bytes_release();
+        require(server_prompt_cache_testing::add_kept(cache, newer, nullptr, 2, std::vector<uint8_t>(3*mib, 0x33)),
+                "the newer file gets the checkpoint");
+        require(server_state_bytes_release() == 0,
+                "the writer gives the state's memory back to the system, not to the blocks kept for reuse");
+        require(cache.size() <= 7*mib && cache.states.size() == 1 && cache.states.front().file == newer,
+                "the older file gives it room");
+        require(!std::filesystem::exists(older) && std::filesystem::file_size(newer) > 6*mib,
+                "on disk, the older file is gone and the newer one has the checkpoint");
+        require(server_prompt_cache_testing::kept_bytes(cache) == 0, "the writer holds no state once it is done");
+    }
+    std::filesystem::remove_all(dir);
+}
+
 int main() {
     test_prefix_dir_takes_only_this_models_files();
     test_writable_adapter_fingerprint();
@@ -584,6 +875,13 @@ int main() {
     test_prompt_points();
     test_batches_end_with_the_ubatch_of_a_point();
     test_checkpoints_at_points_are_kept_by_count();
+    test_state_bytes_reuse_freed_blocks();
+    test_kept_checkpoint_added_to_a_saved_file();
+    test_kept_checkpoint_counts_against_the_limit();
+    test_kept_checkpoint_skips_a_replaced_file();
+    test_kept_checkpoint_keeps_the_shorter_entry();
+    test_cache_dir_has_one_owner();
+    test_open_file_can_be_removed();
     test_shared_prefix_serves_a_new_conversation();
     test_a_state_that_cannot_roll_back_is_saved_when_left();
     test_find_checkpoint_before_tail_truncation_pos();
