@@ -10,6 +10,8 @@
 #include "../../ggml/src/ggml-ssd/gpu/provider.h"
 #include "../../ggml/src/ggml-ssd/settings/settings.h"
 #include "../../ggml/src/ggml-ssd/store/index.h"
+#include <array>
+#include <filesystem>
 #include <set>
 #include <limits>
 #include <algorithm>
@@ -1150,11 +1152,158 @@ static void checkpoint_bf16_experts(const std::string & alias, const std::string
     std::fflush(stdout);
 }
 
+
+static void nvfp4_checkpoint_test(int threads) {
+    namespace fs = std::filesystem;
+    constexpr int side = 256, experts = 2, layer = 2, tokens = 3;
+    const std::string temporary = test_resources::temp_file("ssd-nvfp4-checkpoint");
+    test_resources::remove_file(temporary);
+    const auto directory = fs::u8path(temporary);
+    require(fs::create_directory(directory), "NVFP4 test directory");
+    struct cleanup {
+        fs::path path;
+        ~cleanup() { std::error_code error; fs::remove_all(path, error); }
+    } files{directory};
+
+    const std::array<uint8_t, 8> scale_codes{0x00, 0x01, 0x28, 0x30, 0x38, 0x40, 0x44, 0x7e};
+    const std::array<float, 8> scale_values{0, 1.0f/512, 0.25f, 0.5f, 1, 2, 3, 448};
+    const std::array<float, 16> fp4{0, .5f, 1, 1.5f, 2, 3, 4, 6, -0.0f, -.5f, -1, -1.5f, -2, -3, -4, -6};
+    const std::array<float, experts> global{1.0f/2048, 1.0f/8192};
+    const std::string marker = R"({"format": "nvfp4", "num_experts": 2})";
+
+    std::vector<ssd::store::safetensor_expert_tensor> specs;
+    for (int role = 0; role < SSD_EXPERT_ROLES; ++role) {
+        specs.push_back({tensor_name(layer, role), experts, side, side});
+    }
+
+    auto write_fixture = [&](const std::string & stem, bool quantized, bool bad_marker = false) {
+        const std::string shard = stem + ".safetensors";
+        std::string header = "{", manifest = R"({"weight_map":{)";
+        std::vector<char> bytes;
+        auto append = [&](const std::string & name, const char * dtype, const std::string & shape,
+                          const void * data, size_t size) {
+            if (!bytes.empty()) { header += ','; manifest += ','; }
+            header += "\"" + name + "\":{\"dtype\":\"" + dtype + "\",\"shape\":" + shape +
+                ",\"data_offsets\":[" + std::to_string(bytes.size()) + "," + std::to_string(bytes.size() + size) + "]}";
+            manifest += "\"" + name + "\":\"" + shard + "\"";
+            const auto * begin = static_cast<const char *>(data);
+            bytes.insert(bytes.end(), begin, begin + size);
+        };
+        for (int role = 0; role < SSD_EXPERT_ROLES; ++role) {
+            const std::string & name = specs[role].name;
+            std::vector<uint8_t> packed, scales;
+            std::vector<ggml_bf16_t> plain(size_t(experts) * side * side);
+            for (int expert = 0; expert < experts; ++expert) {
+                auto scale_index = [&](int row, int group) {
+                    return (row / 3 + group * 3 + int(row >= 128) + expert * 5 + role) % scale_codes.size();
+                };
+                for (int tile_row = 0; tile_row < side; tile_row += 128) {
+                    for (int tile_group = 0; tile_group < side/16; tile_group += 4) {
+                        for (int lane = 0; lane < 32; ++lane) {
+                            for (int warp = 0; warp < 4; ++warp) {
+                                for (int group = 0; group < 4; ++group) {
+                                    scales.push_back(scale_codes[scale_index(tile_row + warp*32 + lane, tile_group + group)]);
+                                }
+                            }
+                        }
+                    }
+                }
+                for (int row = 0; row < side; ++row) {
+                    for (int column = 0; column < side; column += 2) {
+                        const int high = (row + column / 3 + 3 * role + expert * 7) % 16;
+                        const int low = (high + 5 + column / 17) % 16;
+                        packed.push_back(uint8_t(high * 16 + low));
+                        const float scale = scale_values[scale_index(row, column / 16)];
+                        const size_t offset = (size_t(expert) * side + column) * side + row;
+                        plain[offset] = ggml_fp32_to_bf16(fp4[high] * scale * global[expert]);
+                        plain[offset + side] = ggml_fp32_to_bf16(fp4[low] * scale * global[expert]);
+                    }
+                }
+            }
+            if (quantized) {
+                const std::string tag = bad_marker ? R"({"format":"other","num_experts":2})" : marker;
+                append(name + ".comfy_quant", "U8", "[" + std::to_string(tag.size()) + "]", tag.data(), tag.size());
+                append(name + ".weight", "U8", "[2,256,128]", packed.data(), packed.size());
+                append(name + ".weight_scale", "F8_E4M3", "[2,256,16]", scales.data(), scales.size());
+                append(name + ".weight_scale_2", "F32", "[2]", global.data(), sizeof(float) * global.size());
+            } else {
+                append(name, "BF16", "[2,256,256]", plain.data(), plain.size() * sizeof(ggml_bf16_t));
+            }
+        }
+        header += '}';
+        header.append((8 - header.size() % 8) % 8, ' ');
+        std::ofstream out(directory / shard, std::ios::binary);
+        for (int bit = 0; bit < 64; bit += 8) { out.put(char(uint64_t(header.size()) >> bit)); }
+        out << header;
+        out.write(bytes.data(), std::streamsize(bytes.size()));
+        out.close();
+        require(bool(out), "NVFP4 fixture close");
+        const auto index = directory / (stem + ".json");
+        std::ofstream(index) << manifest << "}}\n";
+        return index.u8string();
+    };
+
+    const auto bad_index = write_fixture("wrong-marker", true, true);
+    require(!ssd::store::source_index::open_safetensors(bad_index, specs, {}, true), "wrong NVFP4 marker accepted");
+    const auto packed_index = write_fixture("packed", true);
+    require(!ssd::store::source_index::open_safetensors(packed_index, specs), "NVFP4 admission without adapter opt-in");
+    const auto raw_index = write_fixture("raw", false);
+
+    auto infer = [&](const std::string & index, bool quantized) {
+        auto source = ssd::store::source_index::open_safetensors(index, specs, {}, true);
+        require(bool(source), source.error);
+        std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx(
+            ggml_init({ggml_tensor_overhead() * 4, nullptr, true}), ggml_free);
+        ssd::store::expert_layout::routed_layer routed{layer, {}, 7};
+        for (int role = 0; role < SSD_EXPERT_ROLES; ++role) {
+            routed.role[role] = ggml_set_name(ggml_new_tensor_3d(ctx.get(), GGML_TYPE_BF16, side, side, experts),
+                specs[role].name.c_str());
+        }
+        auto layout = std::make_shared<ssd::store::expert_layout>(
+            ssd::store::expert_layout::build({routed}, source.value->view()));
+        require(bool(layout->abi()->nvfp4) == quantized, "incorrect NVFP4 storage marker");
+        char error[512] = {};
+        fixture_inputs inputs;
+        auto sink = inputs.create(threads, 2, layout, error, sizeof(error));
+        require(bool(sink), error);
+        prefill_ptr prefill(ssd_cpu_prefill_create(sink.get(), error, sizeof(error)), ssd_cpu_prefill_destroy);
+        require(bool(prefill), error);
+        const ssd_cpu_sink_activation activation = {SSD_CPU_SINK_ACTIVATION_SWIGLU_OAI_BF16, 0, 0, 7, nullptr, 0};
+        const std::array<int32_t, 6> ids{0, 1, 1, 0, 0, 1};
+        const std::array<float, 6> weights{0.25f, 0.75f, 0.625f, 0.375f, 0.75f, 0.25f};
+        std::vector<float> x(side * tokens), output(x.size());
+        for (size_t i = 0; i < x.size(); ++i) { x[i] = std::sin(float(i) * 0.013f) * 0.25f; }
+        ssd_cpu_prefill_stats stats{};
+        require(ssd_cpu_prefill_run_activation(prefill.get(), layer, x.data(), ids.data(), weights.data(),
+                    2, tokens, &activation, output.data(), &stats, error, sizeof(error)), error);
+        require(stats.ssd_experts == experts && stats.stream.read_requests == experts * SSD_EXPERT_ROLES,
+            "test did not route both experts through the SSD ring");
+        require(stats.stream.ring_read_bytes + stats.stream.cache_fill_read_bytes == stats.stream.read_bytes,
+            "NVFP4 scale bytes were omitted from SSD read accounting");
+        return std::make_pair(std::move(output), stats.stream.read_bytes);
+    };
+    const auto raw = infer(raw_index, false);
+    const auto packed = infer(packed_index, true);
+    require(std::any_of(raw.first.begin(), raw.first.end(), [](float v) { return v != 0; }), "empty BF16 result");
+    require(raw.first.size() == packed.first.size() &&
+        std::memcmp(raw.first.data(), packed.first.data(), raw.first.size() * sizeof(float)) == 0,
+        "NVFP4 and its BF16 reconstruction are not byte-identical");
+    require(packed.second < raw.second / 2, "NVFP4 read expanded payload from disk");
+    std::printf("NVFP4_CHECKPOINT_PASS packed_bytes=%llu bf16_bytes=%llu\n",
+        (unsigned long long)packed.second, (unsigned long long)raw.second);
+}
+
 int main(int argc, char ** argv) {
     // As llama_backend_init does: on Windows ggml_time_us divides by the timer frequency this records.
     ggml_time_init();
     fixture_inputs inputs;
     try {
+        if (argc == 2 && std::string(argv[1]) == "--nvfp4") {
+            test_resources::cpu_participants(1, 1);
+            test_resources::io_ring();
+            nvfp4_checkpoint_test(2);
+            return 0;
+        }
         options o; bool ring_set = false, cache_lifecycle = false, cache_retention = false,
             cache_prefill_read = false;
         std::string shard_alias, shard_manifest, shard_prefix, shard_telemetry;

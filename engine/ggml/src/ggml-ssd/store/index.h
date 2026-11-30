@@ -29,6 +29,9 @@ public:
     [[nodiscard]] static result<std::unique_ptr<source_index>> open_safetensors(const std::string & manifest,
         const std::vector<safetensor_expert_tensor> & tensors,
         const std::vector<safetensor_resident_tensor> & resident = {}) noexcept;
+    [[nodiscard]] static result<std::unique_ptr<source_index>> open_safetensors(const std::string & manifest,
+        const std::vector<safetensor_expert_tensor> & tensors,
+        const std::vector<safetensor_resident_tensor> & resident, bool allow_nvfp4) noexcept;
     ~source_index();
     source_index(const source_index &) = delete;
     source_index & operator=(const source_index &) = delete;

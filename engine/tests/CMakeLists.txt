@@ -790,6 +790,8 @@ if (TARGET ggml-cpu)
     target_include_directories(test-ssd-cpu-prefill PRIVATE ../ggml/src ../ggml/src/ggml-cpu)
     target_link_libraries(test-ssd-cpu-prefill PRIVATE ggml-ssd-host ggml-ssd-settings ggml-ssd-c0-store ggml-cpu ggml-base ggml Threads::Threads)
     add_test(NAME ssd_cpu_prefill COMMAND test-ssd-cpu-prefill)
+    add_test(NAME ssd_cpu_prefill_nvfp4 COMMAND test-ssd-cpu-prefill --nvfp4)
+    inferssd_ci_test(test-ssd-cpu-prefill ssd_cpu_prefill_nvfp4)
     # A manual x86 kernel benchmark; not on Windows, where ggml-cpu.dll does not export the kernels it calls.
     if (CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64" AND NOT WIN32)
         add_executable(test-ssd-mxfp4-gemm ssd/test-ssd-mxfp4-gemm.cpp)

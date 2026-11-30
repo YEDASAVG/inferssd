@@ -684,7 +684,7 @@ struct expert_cache {
     }
     // A role by its file, its first byte and its bytes (the expert layout's), whatever its read.
     static source_key key(const ssd_cpu_sink_source & s) {
-        const auto v = ssd_vram_source_identity(s.file, s.offset + s.data_offset, s.payload_nbytes);
+        const auto v = ssd_vram_source_identity(s.file, s.offset + s.source_offset(), s.payload_nbytes);
         return { v.device, v.inode, v.size, v.offset, v.bytes, v.mtime_s, v.mtime_ns, v.ctime_s, v.ctime_ns, v.inode_hi };
     }
     static bool matches(const entry & e, const expert_request & r) {

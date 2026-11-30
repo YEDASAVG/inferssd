@@ -32,6 +32,7 @@ struct description {
     struct safetensor_shard {
         std::string path;
         std::vector<safetensor_span> tensors;
+        std::vector<std::pair<std::string, uint32_t>> nvfp4_markers;
     };
     std::vector<safetensor_shard> safetensors = {};
     bool (*read_safetensors)(parser_state &, const safetensor_shard &, std::vector<expert_pack_entry> &, bool) = nullptr;
@@ -49,7 +50,7 @@ bool append_gguf_source(parser_state & state, const char * path, std::vector<exp
         bool direct_required, source_open_hooks hooks = {});
 std::vector<description::safetensor_shard> safetensor_shards(const std::string & manifest,
     const std::vector<ssd::store::safetensor_expert_tensor> & tensors,
-    const std::vector<ssd::store::safetensor_resident_tensor> & resident);
+    const std::vector<ssd::store::safetensor_resident_tensor> & resident, bool allow_nvfp4, bool & nvfp4);
 bool append_safetensor_shard(parser_state &, const description::safetensor_shard &, std::vector<expert_pack_entry> &, bool);
 bool finalize_entries(std::vector<expert_pack_entry> & entries, bool replace_duplicates);
 } // namespace c0

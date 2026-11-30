@@ -22,7 +22,8 @@ constexpr uint64_t max_manifest_bytes = 10000000;
 uint64_t element_bytes(const std::string & dtype) {
     if (dtype == "F32") { return 4; }
     if (dtype == "BF16" || dtype == "F16") { return 2; }
-    throw std::runtime_error("unsupported Safetensors resident type " + dtype);
+    if (dtype == "U8" || dtype == "F8_E4M3") { return 1; }
+    throw std::runtime_error("unsupported Safetensors type " + dtype);
 }
 
 const node & field(const node & object, const std::string & name, char type) {
@@ -88,7 +89,7 @@ bool same_shape(const node & metadata, const std::string & key, const std::vecto
 
 std::vector<description::safetensor_shard> safetensor_shards(const std::string & manifest,
         const std::vector<ssd::store::safetensor_expert_tensor> & tensors,
-        const std::vector<ssd::store::safetensor_resident_tensor> & resident) {
+        const std::vector<ssd::store::safetensor_resident_tensor> & resident, bool allow_nvfp4, bool & nvfp4) {
     if (manifest.empty() || (tensors.empty() && resident.empty())) {
         throw std::runtime_error("Safetensors manifest or tensor list is empty");
     }
@@ -99,6 +100,9 @@ std::vector<description::safetensor_shard> safetensor_shards(const std::string &
     }
     const auto metadata = read_json(file.get(), size, "manifest");
     const auto & map = field(metadata, "weight_map", 'o');
+    nvfp4 = allow_nvfp4 && std::any_of(tensors.begin(), tensors.end(), [&](const auto & t) {
+        return map.object.count(t.name + ".weight") != 0;
+    });
     std::map<std::string, description::safetensor_shard> by_file;
     std::map<std::string, safetensor_header> headers;
     std::set<std::string> seen;
@@ -160,7 +164,23 @@ std::vector<description::safetensor_shard> safetensor_shards(const std::string &
                 !tensor.second || tensor.second > 16384) {
             throw std::runtime_error("invalid Safetensors expert declaration");
         }
-        append({tensor.name, {tensor.experts, tensor.first, tensor.second}, "BF16"}, tensor.experts);
+        if (!nvfp4) {
+            append({tensor.name, {tensor.experts, tensor.first, tensor.second}, "BF16"}, tensor.experts);
+            continue;
+        }
+        const std::string weight = tensor.name + ".weight";
+        const std::string blocks = tensor.name + ".weight_scale";
+        const std::string scale = tensor.name + ".weight_scale_2";
+        const std::string marker = tensor.name + ".comfy_quant";
+        const std::string path = path_for(weight);
+        if (map.object.count(tensor.name) || tensor.first % 64 || tensor.second % 128 ||
+                path_for(blocks) != path || path_for(scale) != path || path_for(marker) != path) {
+            throw std::runtime_error("invalid NVFP4 expert layout: " + tensor.name);
+        }
+        append({weight, {tensor.experts, tensor.second, tensor.first / 2}, "U8"}, tensor.experts);
+        append({blocks, {tensor.experts, tensor.second, tensor.first / 16}, "F8_E4M3"}, tensor.experts);
+        append({scale, {tensor.experts}, "F32"}, tensor.experts);
+        by_file.at(path).nvfp4_markers.emplace_back(marker, tensor.experts);
     }
     for (const auto & tensor : resident) { append(tensor, 1); }
     std::vector<description::safetensor_shard> shards;
@@ -177,6 +197,27 @@ bool append_safetensor_shard(parser_state & state, const description::safetensor
     const auto & metadata = header.metadata;
     const uint64_t data_start = header.data_start;
     std::vector<std::pair<uint64_t, uint64_t>> ranges;
+    for (const auto & marker : shard.nvfp4_markers) {
+        const auto & tensor = field(metadata, marker.first, 'o');
+        const auto & shape = field(tensor, "shape", 'a').array;
+        const auto & offsets = field(tensor, "data_offsets", 'a').array;
+        if (field(tensor, "dtype", 's').text != "U8" || shape.size() != 1 || offsets.size() != 2) {
+            throw std::runtime_error("invalid NVFP4 marker tensor: " + marker.first);
+        }
+        const uint64_t first = number(offsets[0]), end = number(offsets[1]);
+        char json[512];
+        if (end <= first || end - first != number(shape[0]) || end - first > sizeof(json) ||
+                end > source.file_size - data_start || !ssd::platform::pread_exact(
+                    ssd::platform::stream_fd(source.file), json, size_t(end - first), data_start + first)) {
+            throw std::runtime_error("invalid NVFP4 marker extent: " + marker.first);
+        }
+        const auto settings = ssd::json::parse(std::string(json, size_t(end - first)));
+        if (!settings || field(settings.value, "format", 's').text != "nvfp4" ||
+                number(field(settings.value, "num_experts", 'd')) != marker.second) {
+            throw std::runtime_error("invalid NVFP4 marker format: " + marker.first);
+        }
+        ranges.emplace_back(first, end);
+    }
     for (const auto & span : shard.tensors) {
         const auto & spec = span.tensor;
         const auto & tensor = field(metadata, span.checkpoint_name, 'o');

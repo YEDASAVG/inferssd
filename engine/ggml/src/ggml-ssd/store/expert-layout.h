@@ -7,8 +7,9 @@
 // lifetime of the context that built it.
 #include <stddef.h>
 #include <stdint.h>
+#include "source.h"
 
-#define SSD_EXPERT_LAYOUT_VERSION 2
+#define SSD_EXPERT_LAYOUT_VERSION 3
 enum { SSD_EXPERT_UP = 0, SSD_EXPERT_GATE = 1, SSD_EXPERT_DOWN = 2, SSD_EXPERT_ROLES = 3 };
 // A direct read starts and ends on this unit (platform::open_direct).
 #define SSD_EXPERT_READ_UNIT 4096u
@@ -29,6 +30,7 @@ struct ssd_expert_format {
 struct ssd_expert_extent {
     int32_t fd;      // the direct-read descriptor of the role's file, borrowed from the source index
     uint64_t offset; // the role's first byte in that file
+    struct ssd_nvfp4_extent scales;
 };
 struct ssd_expert_layer {
     int32_t id;     // the model's layer number
@@ -45,7 +47,8 @@ struct ssd_expert_layout {
     const struct ssd_expert_format * formats; // in the order their first layers come
     int32_t n_layers;
     const struct ssd_expert_layer * layers;   // the routed layers in model order
-    uint64_t read_bytes[SSD_EXPERT_ROLES];    // each role's largest read (ssd_expert_read) over all layers and experts
+    uint32_t nvfp4; // stored packed; the declared BF16 format is materialized before cache or compute consumes it
+    uint64_t read_bytes[SSD_EXPERT_ROLES];    // largest role buffer, including aligned input and any decoding space
 };
 
 // The read of a role whose bytes start at `offset`: whole units from the unit that holds its first byte; the role's
@@ -61,7 +64,6 @@ static inline struct ssd_expert_read ssd_expert_read_of(uint64_t offset, uint64_
 
 #ifdef __cplusplus
 #include "ggml.h"
-#include "source.h"
 
 #include <algorithm>
 #include <limits>
@@ -131,6 +133,7 @@ public:
         if (layers.empty()) { throw std::runtime_error("the model has no routed expert layers"); }
         if (!source.resolve) { throw std::runtime_error("routed experts need a source index"); }
         expert_layout out;
+        out.c_.nvfp4 = source.resolve_nvfp4 != nullptr;
         out.layers_.reserve(layers.size());
         for (size_t i = 0; i < layers.size(); ++i) {
             const routed_layer & in = layers[i];
@@ -175,20 +178,31 @@ public:
             std::vector<ssd_expert_extent> extents(size_t(out.c_.experts) * SSD_EXPERT_ROLES);
             for (int32_t e = 0; e < out.c_.experts; ++e) {
                 for (int r = 0; r < SSD_EXPERT_ROLES; ++r) {
-                    const uint64_t bytes = f.role[r].bytes;
+                    const auto & role = f.role[r];
+                    const uint64_t bytes = role.bytes;
                     int fd = -1; uint64_t offset = 0; size_t logical = 0;
-                    if (!source.resolve(source.userdata, in.role[r]->name, e, size_t(bytes), out.c_.experts,
-                            &fd, &offset, &logical) || logical != bytes || fd < 0) {
+                    ssd_nvfp4_extent scales = {};
+                    const char * name = in.role[r]->name;
+                    const bool found = out.c_.nvfp4 ?
+                        role.type == GGML_TYPE_BF16 && output_inner(f.output_inner_roles, r) &&
+                            role.columns % 64 == 0 && role.rows % 128 == 0 &&
+                            source.resolve_nvfp4(source.userdata, name, e, size_t(bytes), out.c_.experts,
+                                &fd, &offset, &scales) && scales.scales_fd >= 0 :
+                        source.resolve(source.userdata, name, e, size_t(bytes), out.c_.experts,
+                            &fd, &offset, &logical) && logical == bytes;
+                    if (!found || fd < 0) {
                         throw std::runtime_error(where + ": the source index does not hold expert " + std::to_string(e) +
                             " of " + in.role[r]->name);
                     }
-                    const ssd_expert_read read = ssd_expert_read_of(offset, bytes);
+                    const ssd_expert_read read = ssd_expert_read_of(offset, out.c_.nvfp4 ? bytes / 4 : bytes);
                     if (read.bytes > uint64_t(std::numeric_limits<int>::max()) ||
                             read.offset > uint64_t(std::numeric_limits<int64_t>::max()) - read.bytes) {
                         throw std::runtime_error(where + ": an expert's read is out of range");
                     }
-                    out.c_.read_bytes[r] = std::max(out.c_.read_bytes[r], read.bytes);
-                    extents[size_t(e) * SSD_EXPERT_ROLES + size_t(r)] = { int32_t(fd), offset };
+                    // BF16 destination, direct-read scratch, and the per-block scale array.
+                    const uint64_t size = read.bytes + (out.c_.nvfp4 ? bytes + bytes / 32 : 0);
+                    out.c_.read_bytes[r] = std::max(out.c_.read_bytes[r], ssd_expert_read_of(0, size).bytes);
+                    extents[size_t(e) * SSD_EXPERT_ROLES + size_t(r)] = { int32_t(fd), offset, scales };
                 }
             }
             out.extents_.push_back(std::move(extents));

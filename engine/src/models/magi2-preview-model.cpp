@@ -80,7 +80,8 @@ llama_magi2_preview_model::~llama_magi2_preview_model() = default;
 
 std::unique_ptr<llama_magi2_preview_model> llama_magi2_preview_model::open(const std::string & manifest) {
     const auto & schema = llama_magi2_preview_tensor_schema();
-    auto opened = ssd::store::source_index::open_safetensors(manifest, schema.experts, schema.resident);
+    auto opened = ssd::store::source_index::open_safetensors(manifest, schema.experts, schema.resident,
+            /*allow_nvfp4=*/true);
     if (!opened) { throw std::runtime_error("MAGI-2 Preview model source: " + opened.error); }
 
     auto model = std::unique_ptr<llama_magi2_preview_model>(new llama_magi2_preview_model());

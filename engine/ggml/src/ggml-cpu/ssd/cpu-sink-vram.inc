@@ -539,8 +539,8 @@ struct sink_vram {
             const auto & r = source[i];
             auto & x = items[i];
             x.routes = routes(i);
-            x.mb = double(r.role[0].nbytes + r.role[1].nbytes + r.role[2].nbytes) / 1e6;
-            x.mb_early = double(r.role[0].nbytes + r.role[1].nbytes) / 1e6;
+            x.mb = double(r.role[0].disk_bytes() + r.role[1].disk_bytes() + r.role[2].disk_bytes()) / 1e6;
+            x.mb_early = double(r.role[0].disk_bytes() + r.role[1].disk_bytes()) / 1e6;
             x.resident = r.vram_slot >= 0;
             if (x.resident || x.routes <= 0) { continue; }
             x.read = r.cache_hit < 0;
@@ -707,12 +707,12 @@ struct sink_vram {
     // if any (ssd_vram_prefill_api v10). seed_wait returns once the copy is done, before the payload's ring slot or
     // RAM cache lease goes back.
     void seed_host(size_t request, const void * const * data) {
-        if (!context || !prefill_api) { return; }
+        if (!context || !prefill_api || prefill_lane.engine == SSD_VRAM_PREFILL_ENGINE_NONE) { return; }
         char error[512] = {};
         check(prefill_api->seed_host(context, int32_t(request), data[0], data[1], data[2], error, sizeof(error)), error);
     }
     void seed_wait(size_t request) {
-        if (!context || !prefill_api) { return; }
+        if (!context || !prefill_api || prefill_lane.engine == SSD_VRAM_PREFILL_ENGINE_NONE) { return; }
         char error[512] = {};
         check(prefill_api->seed_wait(context, int32_t(request), error, sizeof(error)), error);
     }

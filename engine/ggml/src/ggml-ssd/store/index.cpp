@@ -12,6 +12,7 @@ struct close_probe { void operator()(FILE * file) const noexcept { std::fclose(f
 struct source_index::implementation {
     std::unique_ptr<c0::expert_index> index;
     std::unordered_set<std::string> resident_names;
+    bool nvfp4 = false;
 };
 
 source_index::source_index(std::unique_ptr<implementation> state) : state_(std::move(state)) {}
@@ -81,13 +82,19 @@ result<std::unique_ptr<source_index>> source_index::open(const std::vector<std::
 result<std::unique_ptr<source_index>> source_index::open_safetensors(const std::string & manifest,
         const std::vector<safetensor_expert_tensor> & tensors,
         const std::vector<safetensor_resident_tensor> & resident) noexcept {
+    return open_safetensors(manifest, tensors, resident, false);
+}
+
+result<std::unique_ptr<source_index>> source_index::open_safetensors(const std::string & manifest,
+        const std::vector<safetensor_expert_tensor> & tensors,
+        const std::vector<safetensor_resident_tensor> & resident, bool allow_nvfp4) noexcept {
     try {
         c0::description description;
         description.io_backend = 1;
         description.require_direct = true;
-        description.safetensors = c0::safetensor_shards(manifest, tensors, resident);
-        description.read_safetensors = c0::append_safetensor_shard;
         auto state = std::make_unique<implementation>();
+        description.safetensors = c0::safetensor_shards(manifest, tensors, resident, allow_nvfp4, state->nvfp4);
+        description.read_safetensors = c0::append_safetensor_shard;
         for (const auto & tensor : resident) { state->resident_names.insert(tensor.name); }
         state->index = c0::expert_index::open(description);
         return from_parsed(std::move(state));
@@ -117,7 +124,7 @@ bool source_index::read_resident(const std::string & name, size_t tensor_bytes,
 }
 
 source_view source_index::view() noexcept {
-    return {this, [](void * opaque, const char * name, int expert, size_t bytes, int64_t experts,
+    source_view view{this, [](void * opaque, const char * name, int expert, size_t bytes, int64_t experts,
                     int * fd, uint64_t * offset, size_t * logical_bytes) noexcept {
         if (!opaque || !name || expert < 0 || experts <= 0 || expert >= experts || !bytes || !fd || !offset || !logical_bytes) {
             return false;
@@ -146,5 +153,31 @@ source_view source_index::view() noexcept {
         if (block_bytes) { *block_bytes = block; }
         return count;
     }};
+    if (state_->nvfp4) {
+        view.resolve_nvfp4 = [](void * opaque, const char * name, int expert, size_t bytes, int64_t experts,
+                int * fd, uint64_t * offset, ssd_nvfp4_extent * scales) noexcept {
+            if (!opaque || !name || expert < 0 || expert >= experts || !bytes || bytes % 32 ||
+                    !fd || !offset || !scales) { return false; }
+            const auto & index = *static_cast<source_index *>(opaque)->state_->index;
+            const auto locate = [&](const char * suffix, size_t count, c0::extent & extent) {
+                char key[sizeof(c0::expert_pack_entry::tensor)];
+                const int written = std::snprintf(key, sizeof(key), "%s%s", name, suffix);
+                return written > 0 && size_t(written) < sizeof(key) &&
+                        index.locate(key, expert, count, extent, false) && extent.logical_bytes == count;
+            };
+            c0::extent weight, block, global;
+            if (!locate(".weight", bytes / 4, weight) || !locate(".weight_scale", bytes / 32, block) ||
+                    !locate(".weight_scale_2", sizeof(float), global) || weight.source_id != block.source_id ||
+                    weight.source_id != global.source_id) { return false; }
+            const int direct = index.borrowed_direct_fd(weight.source_id);
+            const int buffered = index.borrowed_fd(weight.source_id);
+            if (!platform::is_direct(direct) || buffered < 0) { return false; }
+            *fd = direct;
+            *offset = weight.offset;
+            *scales = {buffered, block.offset, global.offset};
+            return true;
+        };
+    }
+    return view;
 }
 } }

@@ -15,6 +15,7 @@
 #include "ggml-ssd/platform/file.h"
 #include "ggml-ssd/platform/memory.h"
 #include "ggml-ssd/platform/threads.h"
+#include "ggml-ssd/store/nvfp4.h"
 #include "vec.h"
 
 #include <algorithm>
@@ -65,6 +66,46 @@ namespace {
 using sink_clock = std::chrono::steady_clock;
 static double elapsed_us(sink_clock::time_point start) {
     return std::chrono::duration<double, std::micro>(sink_clock::now() - start).count();
+}
+
+struct nvfp4_read_timing {
+    uint64_t roles = 0;
+    double scale_read_us = 0;
+    double unpack_us = 0;
+};
+
+struct nvfp4_scale_row {
+    const uint8_t * blocks = nullptr;
+    float expert = 0;
+};
+
+static bool complete_expert_read(const ssd_cpu_sink_source & source, void * target, int64_t result,
+        size_t & scale_bytes, nvfp4_read_timing * timing = nullptr, nvfp4_scale_row scale = {}) {
+    scale_bytes = 0;
+    if (result < 0 || uint64_t(result) < source.required_bytes() || uint64_t(result) > source.nbytes) { return false; }
+    if (!source.nvfp4) { return true; }
+    const char * packed = source.read_target(target);
+    if (!scale.blocks) {
+        auto * blocks = reinterpret_cast<uint8_t *>(source.read_target(target) + source.nbytes);
+        const size_t bytes = source.payload_nbytes / 32;
+        const auto & extent = *source.nvfp4;
+        const auto read_start = timing ? sink_clock::now() : sink_clock::time_point();
+        if (!ssd::platform::pread_exact(extent.scales_fd, blocks, bytes, extent.block_scales)) { return false; }
+        scale_bytes += bytes;
+        if (!ssd::platform::pread_exact(extent.scales_fd, &scale.expert, sizeof(float), extent.expert_scale)) { return false; }
+        scale_bytes += sizeof(float);
+        scale.blocks = blocks;
+        if (timing) { timing->scale_read_us += elapsed_us(read_start); }
+    }
+    const auto unpack_start = timing ? sink_clock::now() : sink_clock::time_point();
+    const bool decoded = ssd::store::unpack_nvfp4(source.format->columns, source.format->rows,
+            reinterpret_cast<const uint8_t *>(packed + source.packed_offset),
+            scale.blocks, scale.expert, static_cast<ggml_bf16_t *>(target));
+    if (timing) {
+        ++timing->roles;
+        timing->unpack_us += elapsed_us(unpack_start);
+    }
+    return decoded;
 }
 
 template <typename Predicate>
@@ -629,11 +670,18 @@ struct ssd_cpu_sink {
     bool source_of(int index, int32_t expert, int role, ssd_cpu_sink_source * source) {
         const ssd_expert_layer & l = layout.layers[index];
         const ssd_expert_extent & x = l.extents[size_t(expert) * SSD_EXPERT_ROLES + size_t(role)];
-        const uint64_t bytes = layout.formats[l.format].role[role].bytes;
-        const ssd_expert_read read = ssd_expert_read_of(x.offset, bytes);
+        const auto & format = layout.formats[l.format].role[role];
+        const uint64_t bytes = format.bytes;
+        const ssd_expert_read read = ssd_expert_read_of(x.offset, layout.nvfp4 ? bytes / 4 : bytes);
         *source = {};
         source->fd_direct = x.fd; source->offset = read.offset; source->nbytes = size_t(read.bytes);
         source->data_offset = size_t(read.data_offset); source->payload_nbytes = size_t(bytes);
+        if (layout.nvfp4) {
+            source->nvfp4 = &x.scales;
+            source->format = &format;
+            source->packed_offset = source->data_offset;
+            source->data_offset = 0;
+        }
         for (const auto & known : file_identities) {
             if (known.first == source->fd_direct) { source->file = known.second; return true; }
         }
@@ -755,6 +803,14 @@ struct ssd_cpu_sink {
     bool io_failed = false, io_by_run = false;
     sink_clock::time_point io_start;
     ssd_cpu_sink_stats current = {};
+    nvfp4_read_timing nvfp4_io;
+    struct {
+        std::array<std::vector<uint8_t>, SSD_EXPERT_ROLES> roles;
+        int first = 0;
+        size_t count = 0;
+        uint64_t read_bytes = 0;
+        double read_us = 0;
+    } nvfp4_scales;
     // The ring's counters when a run's own reads ended, before any read-ahead (io_mutex): a grouped-prefill call reports
     // its completions from them, as the next layer's read-ahead runs on the ring beside its tail.
     uint64_t io_completed_end = 0, io_pending_end = 0;
@@ -1191,18 +1247,19 @@ struct ssd_cpu_sink {
             lock.unlock();
             bool ok = !inject;
             size_t done = 0;
-            while (ok && done < source.nbytes) {
-                const int64_t got = ssd::platform::pread_some(source.fd_direct, target + done, source.nbytes - done,
-                    source.offset + done);
+            while (ok && done < source.required_bytes()) {
+                const int64_t got = ssd::platform::pread_some(source.fd_direct, source.read_target(target) + done,
+                    source.nbytes - done, source.offset + done);
                 if (got <= 0) { ok = false; break; }
                 done += size_t(got);
-                if (source.payload_nbytes && done >= source.data_offset + source.payload_nbytes) { break; }
             }
+            size_t scale_bytes = 0;
+            ok = ok && complete_expert_read(source, target, int64_t(done), scale_bytes);
             lock.lock();
             if (self.spill) { prefetch_end_spill(self, sink_clock::now()); }
             self.job = nullptr;
             if (ok) { if (++job.done == 3) { prefetch.read_time.add(elapsed_us(job.started_at)); } } else { job.failed = true; }
-            prefetch.reader_bytes += done;
+            prefetch.reader_bytes += done + scale_bytes;
             if (!--prefetch.running) { prefetch.reader_busy_us += elapsed_us(prefetch.busy_since); }
             --job.running;
             prefetch_settle(job);
@@ -2083,7 +2140,8 @@ struct ssd_cpu_sink {
             for (; next < total && inflight + queued < depth; ++next, ++queued) {
                 const auto & r = batch[next / 3];
                 const auto & source = r.expert.role[next % 3];
-                sink_io_value(ring_.queue({ source.fd_direct, source.offset, source.nbytes }, r.target[next % 3], next, false));
+                sink_io_value(ring_.queue({ source.fd_direct, source.offset, source.nbytes },
+                    source.read_target(r.target[next % 3]), next, false));
             }
             if (queued) { sink_io_value(ring_.submit(queued)); inflight += queued; }
             sink_completion cqe;
@@ -2093,10 +2151,10 @@ struct ssd_cpu_sink {
                 if (cqe.user_data >= total || !inflight) { throw std::runtime_error("invalid CPU sink preload CQE"); }
                 --inflight; ++done;
                 auto & r = batch[size_t(cqe.user_data / 3)];
-                const auto & range = r.expert.role[cqe.user_data % 3];
-                const size_t required = range.payload_nbytes ? range.data_offset + range.payload_nbytes : range.nbytes;
-                if (cqe.res < 0 || size_t(cqe.res) < required || size_t(cqe.res) > range.nbytes) { r.failed = true; }
-                else { r.ready |= 1u << (cqe.user_data % 3); bytes += uint64_t(cqe.res); }
+                const size_t role = cqe.user_data % 3;
+                size_t scale_bytes;
+                if (!complete_expert_read(r.expert.role[role], r.target[role], cqe.res, scale_bytes)) { r.failed = true; }
+                else { r.ready |= 1u << role; bytes += uint64_t(cqe.res) + scale_bytes; }
                 popped = sink_io_value(ring_.pop(cqe));
             }
         }
@@ -2127,6 +2185,7 @@ struct ssd_cpu_sink {
         scratch = sink_cache::add(scratch, quant_input.capacity());
         scratch = sink_cache::add(scratch, quant_hidden.capacity());
         scratch = sink_cache::add(scratch, staged_quant_hidden.capacity());
+        for (const auto & role : nvfp4_scales.roles) { scratch = sink_cache::add(scratch, role.capacity()); }
         scratch = sink_cache::add(scratch, sink_cache::multiply(vram.prefill_policy_experts.capacity(),
             sizeof(ssd::place::prefill_expert)));
         return sink_add(sink_add(vram.host_bytes(), cache.stats.committed_bytes), sink_add(ring_bytes, scratch));
@@ -2216,7 +2275,7 @@ struct ssd_cpu_sink {
             const prefetch_job & job = *p.second;
             if (job.state.load() != 0) { continue; }
             uint64_t bytes = 0;
-            for (int role = std::max(0, job.done); role < 3; ++role) { bytes += job.role[role].nbytes; }
+            for (int role = std::max(0, job.done); role < 3; ++role) { bytes += job.role[role].disk_bytes(); }
             for (size_t i = 0; i < requests.size(); ++i) {
                 if (requests[i].cache_hit == p.first) { mb[i] = double(bytes) / 1e6; }
             }
@@ -2380,7 +2439,7 @@ struct ssd_cpu_sink {
             const auto & request = requests[index];
             const auto & slot = slots[request.io_slot];
             for (int role = 0; role < 3; ++role) {
-                if (slot.request != index || !(slot.ready_roles & (1u << role))) { left += double(request.role[role].nbytes); }
+                if (slot.request != index || !(slot.ready_roles & (1u << role))) { left += double(request.role[role].disk_bytes()); }
             }
         }
         host_lock.offer(left / learning.read_bytes_per_us, double(cache.stride) / 13600.0, cache.arena, cache.offsets.data(),
@@ -2684,7 +2743,7 @@ struct ssd_cpu_sink {
             for (size_t i = 0; i < requests.size(); ++i) {
                 const auto & r = requests[i];
                 out.append("%s%llu", i ? "," : "", (unsigned long long)
-                    (r.role[0].nbytes + r.role[1].nbytes + r.role[2].nbytes));
+                    (r.role[0].disk_bytes() + r.role[1].disk_bytes() + r.role[2].disk_bytes()));
             }
             out.append("],\"cache_hit\":[");
             for (size_t i = 0; i < requests.size(); ++i) {
@@ -2742,15 +2801,16 @@ struct ssd_cpu_sink {
         out.flush();
     }
 
-    void account_read_bytes(const sink_completion & cqe) {
+    void account_read_bytes(const sink_completion & cqe, size_t scale_bytes = 0) {
         if (cqe.user_data >= sink_lookahead_tag) { return; } // a read-ahead's: not this run's read
         if (cqe.user_data >= 3 * slots.size()) { throw std::runtime_error("invalid CPU sink CQE target"); }
         if (cqe.res <= 0) { return; }
+        const uint64_t bytes = uint64_t(cqe.res) + scale_bytes;
         auto & request = requests[slots[cqe.user_data / 3].request];
-        if (trace_enabled) { request.read_bytes += static_cast<uint64_t>(cqe.res); }
-        current.read_bytes += static_cast<uint64_t>(cqe.res);
-        if (request.cache_admit >= 0) { current.cache_fill_read_bytes += cqe.res; }
-        else { current.ring_read_bytes += cqe.res; }
+        if (trace_enabled) { request.read_bytes += bytes; }
+        current.read_bytes += bytes;
+        if (request.cache_admit >= 0) { current.cache_fill_read_bytes += bytes; }
+        else { current.ring_read_bytes += bytes; }
     }
 
     void io_loop() {
@@ -2838,9 +2898,10 @@ struct ssd_cpu_sink {
             const bool consumed = io_reap();
             if (io_failed && !io_inflight) { return; }
             if (io_inflight && !consumed) {
-                const auto wait_start = profile_enabled ? sink_clock::now() : sink_clock::time_point();
+                const bool time_wait = profile_enabled || layout.nvfp4;
+                const auto wait_start = time_wait ? sink_clock::now() : sink_clock::time_point();
                 sink_io_value(ring.wait());
-                if (profile_enabled) { current.io_wait_us += elapsed_us(wait_start); }
+                if (time_wait) { current.io_wait_us += elapsed_us(wait_start); }
             } else if (!io_inflight && io_next < io_requests.size()) {
                 // Always timed: the drive is idle here, and the prefill cost model takes the drive rate
                 // from the read bytes over the I/O time without these waits.
@@ -2866,8 +2927,9 @@ struct ssd_cpu_sink {
                 const bool external_target = cache_fill ||
                     (request.vram_ssd_transient && !request.vram_ssd_streaming);
                 const bool fixed = ring.read_fixed() && !external_target;
-                sink_io_value(ring.queue({request.role[role].fd_direct, request.role[role].offset, request.role[role].nbytes},
-                    request.read_target[role], 3 * index + role, fixed));
+                const auto & source = request.role[role];
+                sink_io_value(ring.queue({source.fd_direct, source.offset, source.nbytes},
+                    source.read_target(request.read_target[role]), 3 * index + role, fixed));
                 ++queued;
                 ++current.read_requests;
                 if (cache_fill) { ++current.cache_fill_read_requests; }
@@ -2927,19 +2989,29 @@ struct ssd_cpu_sink {
             std::lock_guard<std::mutex> lock(io_mutex);
             sink_slot & slot = slots[index];
             if (timeline_active) { timeline[slot.request].io[3 + role] = ggml_time_us(); }
-            const auto & range = requests[slot.request].role[role];
-            const size_t expected = range.nbytes;
-            const size_t required = range.payload_nbytes ? range.data_offset + range.payload_nbytes : expected;
-            account_read_bytes(cqe);
+            const auto & request = requests[slot.request];
+            const auto & range = request.role[role];
             // A final GGUF payload may end before the rounded physical
             // read does. Accept only a complete logical payload, never a
             // truncated weight, and preserve the actual CQE byte count.
-            if (cqe.res < 0 || size_t(cqe.res) < required || size_t(cqe.res) > expected) {
+            size_t scale_bytes;
+            nvfp4_scale_row scale;
+            if (nvfp4_scales.count) {
+                const size_t expert = size_t(request.id - nvfp4_scales.first);
+                const size_t bytes = range.payload_nbytes / 32;
+                const auto * data = nvfp4_scales.roles[role].data();
+                scale.blocks = data + expert * bytes;
+                std::memcpy(&scale.expert, data + nvfp4_scales.count * bytes + expert * sizeof(float), sizeof(float));
+            }
+            const bool ok = complete_expert_read(range, request.read_target[role], cqe.res, scale_bytes, &nvfp4_io, scale);
+            account_read_bytes(cqe, scale_bytes);
+            if (!ok) {
                 ++current.read_errors;
                 io_failed = true;
                 if (io_error.empty()) {
-                    io_error = "direct expert read failed/short: result=" + std::to_string(cqe.res) +
-                               " expected=" + std::to_string(expected);
+                    io_error = std::string(range.nvfp4 ? "NVFP4 expert read/decode failed: result=" :
+                        "direct expert read failed/short: result=") + std::to_string(cqe.res) +
+                               " expected=" + std::to_string(range.nbytes);
                 }
             } else {
                 slot.ready_roles |= 1u << role;
@@ -3064,7 +3136,8 @@ struct ssd_cpu_sink {
             for (const auto & item : batch) {
                 const auto & read = lookahead.plan[item.first];
                 const auto & source = read.role[item.second];
-                sink_io_value(ring.queue({ source.fd_direct, source.offset, source.nbytes }, read.target[item.second],
+                sink_io_value(ring.queue({ source.fd_direct, source.offset, source.nbytes },
+                    source.read_target(read.target[item.second]),
                     sink_lookahead_tag + 3 * item.first + unsigned(item.second), false));
             }
             if (!batch.empty()) {
@@ -3099,13 +3172,12 @@ struct ssd_cpu_sink {
         auto & read = lookahead.plan[index];
         if (!read.issued || !read.remaining) { throw std::runtime_error("CPU sink read-ahead CQE for an expert not being read"); }
         const auto & range = read.role[role];
-        const size_t expected = range.nbytes;
-        const size_t required = range.payload_nbytes ? range.data_offset + range.payload_nbytes : expected;
         const bool injected = lookahead.fail_every && ++lookahead.completions % lookahead.fail_every == 0;
-        if (injected || cqe.res < 0 || size_t(cqe.res) < required || size_t(cqe.res) > expected) {
+        size_t scale_bytes;
+        if (injected || !complete_expert_read(range, read.target[role], cqe.res, scale_bytes)) {
             if (!read.failed) {
                 std::fprintf(stderr, "[ssd_cpu_prefill_lookahead] event=read_failed layer=%d expert=%d role=%d result=%d"
-                    " expected=%zu injected=%d\n", lookahead.layer, read.expert, role, int(cqe.res), expected, int(injected));
+                    " expected=%zu injected=%d\n", lookahead.layer, read.expert, role, int(cqe.res), range.nbytes, int(injected));
             }
             read.failed = true;
         } else {
@@ -3364,7 +3436,7 @@ struct ssd_cpu_sink {
         std::vector<double> worths;
         size_t skipped = 0;
         auto worth = [&](double gain, const sink_lookahead_read & read) {
-            const double mb = double(read.role[0].nbytes + read.role[1].nbytes + read.role[2].nbytes) / 1e6;
+            const double mb = double(read.role[0].disk_bytes() + read.role[1].disk_bytes() + read.role[2].disk_bytes()) / 1e6;
             const double read_us = mb * drive_us_per_mb;
             if (!(read_us > 0)) { return gain; }
             const size_t j = plan.size();
@@ -3451,7 +3523,7 @@ struct ssd_cpu_sink {
                 continue;
             }
             ++r.used;
-            r.bytes += request.role[0].nbytes + request.role[1].nbytes + request.role[2].nbytes;
+            r.bytes += request.role[0].disk_bytes() + request.role[1].disk_bytes() + request.role[2].disk_bytes();
         }
         r.unused = lookahead.landed_entries.size() - std::min<uint64_t>(r.used, lookahead.landed_entries.size());
         lookahead.landed_entries.clear();
@@ -3528,6 +3600,77 @@ struct ssd_cpu_sink {
         values.swap(next);
         ticket.value.commit();
     }
+
+    // Safetensors keeps the scales for a matrix together. A dense prefill
+    // can read that span before publishing the weight reads to the shared
+    // ring. Sparse or separately stored scales still use per-expert reads.
+    void batch_nvfp4_scales(int index) {
+        if (!layout.nvfp4 || io_requests.size() < 2) { return; }
+        int first = layout.experts, last = -1;
+        for (size_t i : io_requests) {
+            first = std::min(first, requests[i].id);
+            last = std::max(last, requests[i].id);
+        }
+        const size_t count = size_t(last - first + 1);
+        // Limit extra file traffic when the chosen experts are scattered.
+        if (count > 4 * io_requests.size()) { return; }
+        const auto & layer = layout.layers[index];
+        const auto * start = layer.extents + size_t(first) * SSD_EXPERT_ROLES;
+        size_t bytes[SSD_EXPERT_ROLES];
+        for (int role = 0; role < SSD_EXPERT_ROLES; ++role) {
+            bytes[role] = size_t(layout.formats[layer.format].role[role].bytes / 32);
+        }
+        for (size_t i : io_requests) {
+            const auto & request = requests[i];
+            const uint64_t delta = uint64_t(request.id - first);
+            for (int role = 0; role < SSD_EXPERT_ROLES; ++role) {
+                const auto & base = start[role].scales;
+                const auto & part = *request.role[role].nvfp4;
+                if (part.scales_fd != base.scales_fd || part.block_scales != base.block_scales + delta * bytes[role] ||
+                        part.expert_scale != base.expert_scale + delta * sizeof(float)) { return; }
+            }
+        }
+        try {
+            for (int role = 0; role < SSD_EXPERT_ROLES; ++role) {
+                auto & buffer = nvfp4_scales.roles[role];
+                if (count > buffer.max_size() / (bytes[role] + sizeof(float))) { return; }
+                resize_scratch(buffer, count * (bytes[role] + sizeof(float)));
+            }
+        } catch (const std::exception & error) {
+            for (auto & role : nvfp4_scales.roles) { std::vector<uint8_t>().swap(role); }
+            std::fprintf(stderr, "[ssd_nvfp4_io] layer=%d scale_batch_refused=%s\n", layer.id, error.what());
+            return;
+        }
+        const auto load_start = sink_clock::now();
+        const auto read = [&](int fd, uint8_t * dst, size_t size, uint64_t offset) {
+            if (!ssd::platform::pread_exact(fd, dst, size, offset)) {
+                nvfp4_scales.read_us = elapsed_us(load_start);
+                return false;
+            }
+            nvfp4_scales.read_bytes += size;
+            current.ring_read_bytes += size;
+            current.read_bytes += size;
+            return true;
+        };
+        for (int role = 0; role < SSD_EXPERT_ROLES; ++role) {
+            const auto & base = start[role].scales;
+            auto * data = nvfp4_scales.roles[role].data();
+            const size_t block_bytes = count * bytes[role];
+            if (!read(base.scales_fd, data, block_bytes, base.block_scales) ||
+                    !read(base.scales_fd, data + block_bytes, count * sizeof(float), base.expert_scale)) { return; }
+        }
+        nvfp4_scales.read_us = elapsed_us(load_start);
+        nvfp4_scales.first = first;
+        nvfp4_scales.count = count;
+    }
+
+    void reset_nvfp4_read_timing() {
+        nvfp4_io = {};
+        nvfp4_scales.count = 0;
+        nvfp4_scales.read_bytes = 0;
+        nvfp4_scales.read_us = 0;
+    }
+
     // The read ring's role buffers, each the layout's largest read of its role.
     size_t reserve_ring(bool resident) {
         const size_t * max_bytes = reads;
@@ -3608,7 +3751,7 @@ struct ssd_cpu_sink {
                         if (!source_of(index, ids[at], role, &r.role[role])) {
                             throw std::runtime_error("CPU sink cannot identify an expert file of routed layer " + std::to_string(layer));
                         }
-                        current.demand_bytes += r.role[role].nbytes;
+                        current.demand_bytes += r.role[role].disk_bytes();
                     }
                     requests.push_back(r);
                     if (shared) { expert_request[size_t(r.id)] = int32_t(request); }
@@ -4104,6 +4247,7 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
     sink->io_completed_end = completed_before;
     sink->io_pending_end = sink->ring.pending();
     sink->current = {};
+    sink->reset_nvfp4_read_timing();
     sink->requests.clear();
     sink->begin_observation(layer, false);
     try {
@@ -4328,6 +4472,7 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
             if (source.cache_hit >= 0) { ++batch->ram_routes; }
             else { ++batch->ssd_routes; }
         }
+        sink->batch_nvfp4_scales(index);
         if (ssd_transient_requests.empty()) {
             sink->vram.launch_prefill(batch->f32_input, batch->f32_stride, batch->route_request_index,
                 batch->weights, batch->nslots, batch->ntokens, batch->activation);
@@ -4433,14 +4578,22 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
             sink->vram.finish_prefill(batch->output, size_t(sink->latent), *batch);
         }
         sink->slot_import_release_pass();
-        sink->vram.calibrate_prefill(sink->current.compute_us, *batch, sink->current.read_bytes,
-            sink->current.io_us - sink->current.io_credit_wait_us, elapsed_us(start),
+        const double input_us = sink->current.io_us - sink->current.io_credit_wait_us + sink->nvfp4_scales.read_us;
+        sink->vram.calibrate_prefill(sink->current.compute_us, *batch, sink->current.read_bytes, input_us, elapsed_us(start),
             [&] { return sink->place_table(batch->ntokens, route_bytes); });
         if (!sink->requests.empty()) { sink->vram.set_host_demand(sink->host_demand()); }
         // CPU-consumed RAM leases were released immediately. Transient GPU
         // sources remain leased until finish drained H2D and compute.
         sink->cache.release_prefill_leases(sink->requests);
         batch->ssd_bytes = sink->current.read_bytes;
+        if (sink->layout.nvfp4) {
+            const auto & io = sink->nvfp4_io;
+            std::fprintf(stderr, "[ssd_nvfp4_io] layer=%d roles=%llu ring_wall_us=%.1f ring_wait_us=%.1f "
+                        "credit_wait_us=%.1f scale_read_us=%.1f unpack_us=%.1f scale_batch_us=%.1f scale_batch_bytes=%llu\n", layer,
+                (unsigned long long) io.roles, sink->current.io_us, sink->current.io_wait_us,
+                sink->current.io_credit_wait_us, io.scale_read_us + sink->nvfp4_scales.read_us, io.unpack_us,
+                sink->nvfp4_scales.read_us, (unsigned long long) sink->nvfp4_scales.read_bytes);
+        }
         std::fprintf(stderr,
             "[ssd_cpu_prefill_sources] layer=%d vram_experts=%llu vram_routes=%llu "
             "ram_gpu_experts=%llu ram_gpu_routes=%llu ram_gpu_upload_bytes=%llu ram_gpu_upload_us=%.3f "
@@ -4466,7 +4619,7 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
             (unsigned long long) batch->ram_routes,
             (unsigned long long) batch->ram_bytes, (unsigned long long) batch->ssd_experts,
             (unsigned long long) batch->ssd_routes,
-            (unsigned long long) batch->ssd_bytes, sink->current.io_us - sink->current.io_credit_wait_us);
+            (unsigned long long) batch->ssd_bytes, input_us);
         sink->lookahead_print();
         if (sink->timeline_active) { sink->timeline_call[5] = ggml_time_us(); }
         sink->current.total_us = elapsed_us(start);
@@ -4900,6 +5053,7 @@ static bool sink_run_decode(
     const auto start = sink_clock::now();
     const uint64_t completed_before = sink->ring.completed();
     sink->current = {};
+    sink->reset_nvfp4_read_timing();
     sink->requests.clear();
     sink->routes.clear();
     sink->run_rows = ntokens;
