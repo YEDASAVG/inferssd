@@ -17,21 +17,37 @@ computes the same values up to rounding, as a GPU and a CPU do, and the server t
 them between its own prompt passes. A prefix cache is a file of a server's prompt cache on disk, whose fingerprint
 is
 
-    prefix-cache 1|<size>:<header hash>,...|<model description>|<build>|adapter-cache=1
+    prefix-cache 1|[settings=<hash>|]<size>:<header hash>,...|<model description>|<build>|settings-cache=1|adapter-cache=1
 
 with the size and an FNV-1a hash of the header (the metadata and the tensor list) of each file the model is loaded
 from, the other files of a split model included, and the build that saved it. A server takes a file of its own prompt
 cache only from its own build, and a prefix cache from any build: it compares the fingerprint up to the build. Where
-the files are and when they were written are not in it. A
-state saved with another layout (another KV type, or flash attention on where it was off) fails to restore; the
-server then leaves that file and processes the prefix itself.
+the files are and when they were written are not in it. A state saved with another layout (another KV type, or flash
+attention on where it was off) fails to restore; the server then leaves that file and processes the prefix itself.
+
+The `settings=<hash>|` field names what else a state's values depend on, so that its states serve only servers that
+compute the same: GGUF metadata overrides, RoPE or YaRN settings, an attention type, control vectors, a quantized KV
+cache stored without its rotation by `LLAMA_ATTN_ROT_DISABLE`, and for a model with long and short RoPE factors
+(LongRoPE) the factors the server's context selects, the long ones when a sequence's context is past the model's
+original one. A server that runs the model as its files describe it, without LongRoPE factors, has no field. The
+publisher refuses a file with the field, and so takes no prefix cache of a LongRoPE model.
+
+`settings-cache=1` says that the writer named those settings, and is in every file of a server that does. A file
+without it, of a server before it, says nothing of the settings that computed it, which may have been others: it
+serves as a prefix cache only when it is one of the published files, which are of the model's own settings: those
+that `tools/server/inferssd/prompt-cache-legacy.inc` names by size and SHA-256, every file the published list named
+before the marker. Reading the directory reads only the headers, where the size of a published file is enough; the
+first request that would restore such a file hashes it, once for each version of it (about 2 seconds for a 1 GB file
+on an Apple M5), and a file that is not a published one goes, the request processing the prefix itself. A writable
+prompt cache takes only files of its own build, and so drops those of its model and settings that a server before it
+wrote.
 
 Writable prompt caches keep base-model and ordinary LoRA states separate. Reuse with active LoRA requires
 matching adapter contents and exact scales. Active aLoRA states stay local to their slot, where activation
 position governs reuse. Older writable files without adapter provenance are rebuilt on the first launch
-with the new cache fingerprint. New published prefixes must carry the adapter-aware base fingerprint
-(ending in `|adapter-cache=1`). Previously published base prefixes remain readable after verification
-against their published sizes and SHA-256 digests.
+with the new cache fingerprint. New published prefixes must carry the fingerprint of a server that records its
+settings and adapters (ending in `|settings-cache=1|adapter-cache=1`). Previously published prefixes remain readable
+after verification against their published sizes and SHA-256 digests.
 
 Explicit slot saves also record the model, build, and effective adapter key. Restoring a compatible
 save keeps its state available to automatic or pinned slot selection. A request with a different
@@ -43,6 +59,41 @@ adapter recomputes the prompt. The server rejects older explicit slot files with
 whose fingerprint is the model's, and looks for a state among them as among its own cached prompts. It never writes,
 removes or evicts them, and they do not count against `--cache-disk-mib`. It reads the directory again when the
 directory changes, so a file that arrives while the server runs serves the next request.
+
+A server that wakes from sleep loads the model again from its active parameters, the adapter scales set through the
+adapter API included, and derives its cache from that load, as a server that starts does: its fingerprint, its
+settings, its attention mode and its checkpoints, and a prompt cache of that fingerprint. What an earlier load turned
+off for its model or context (context checkpoints without causal attention, caching idle slots without a prompt cache
+or a unified KV cache, a context shift or `--cache-reuse` that the memory cannot do) the load decides again from what
+was asked.
+
+Every restore reads the fingerprint and the layout of the file it opened, from that file: one that another server,
+with this directory or another fingerprint, wrote or replaced since the server indexed it is a miss. A server writes
+its states under names of its fingerprint, and each file under a name of its own until it renames it into place.
+
+Servers with different model or settings fingerprints can share a `--cache-disk` directory. Each holds a lock
+for its configuration until its background checkpoint writer has stopped. A second server with the same configuration,
+or an older server that needs an exclusive lock on the whole directory, must use a separate directory to run concurrently.
+On startup each server indexes its own files and cleans up its own unfinished writes. It removes obsolete builds of
+its configuration and unreadable files. Files belonging to other configurations stay in place. Each server applies
+`--cache-disk-mib` to its own files.
+
+A server with full-size sliding windows (`--swa-full`) can restore a compact writer's cache with the same
+fingerprint. It checks the rows needed by the first token it will evaluate, including a replay of the last prompt
+token. For chunked attention, the first token in a new chunk can start without sliding-layer rows from the previous
+chunk. If the restored window lacks required rows, the server searches its checkpoints for a usable prefix. It
+reprocesses the prompt from the beginning when no checkpoint qualifies.
+
+A server whose attention is not causal (`--attention non-causal`, or a model or metadata override that turns causal
+attention off) takes no prefix cache and keeps no prompt cache or context checkpoints: each row of its state depends on
+every token of the batch that computed it, the tokens after the row too, so the state serves no other request. Its
+slots evaluate every prompt in full, in the ids it was sent in.
+
+A context shift (`--context-shift`) moves the rows after the tokens it discards to their places, and those rows still
+depend on the discarded tokens; so do the chunks `--cache-reuse` moves into place. The server saves no state with
+moved rows, in its prompt cache or as a prefix, drops the slot's checkpoints at a shift, and a later prompt on the slot
+reuses none of the moved rows, nor takes their ids for its text. An explicit slot save of such a state is restored
+without reuse.
 
 `inferssd serve` passes `<cache directory>/prefix-cache/<model>`, beside the prompt caches
 (`<cache directory>/prompts/<model>`), `<model>` being the model's first file name without the shard suffix and
@@ -107,9 +158,10 @@ more than two backends differ, the file is kept and the new engine is added to i
 is published for it. A state computed twice on one GPU is not the same bytes either, so the comparison is by size of
 difference, not equality.
 
-The publisher updates the entry for the requested system, model, app, app version, and file SHA-256. It can add an
-engine to an existing legacy entry when the size and SHA-256 match both that entry and the native import inventory
-in the named engine commit. Fetch the engine commits before publishing so the publisher can inspect their source.
+The publisher updates the entry for the requested system, model, app, app version, and file SHA-256. A new file must
+end in `|settings-cache=1|adapter-cache=1`. It can add an engine to an existing entry of a file without that when the
+size and SHA-256 match both that entry and the native import inventory in the named engine commit. Fetch the engine
+commits before publishing so the publisher can inspect their source.
 The publisher keeps the existing download and verifies the bytes it serves before writing the updated list.
 
 ## Windows Desktop glossary for local Responses requests

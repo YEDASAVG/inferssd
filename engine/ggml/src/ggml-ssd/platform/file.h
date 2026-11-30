@@ -30,6 +30,8 @@ void close_fd(int fd);
 // the descriptor is open (close_fd releases it, as does the process's exit):
 // -1 if another open of it holds the lock, in this process or another.
 int lock_exclusive(const char * utf8_path, std::string * error = nullptr);
+// Shared holders coexist and exclude an exclusive holder.
+int lock_file(const char * utf8_path, bool shared, std::string * error = nullptr);
 // open_buffered as a binary stdio stream, for metadata parsed with stdio.
 // fclose releases it.
 std::FILE * open_stream(const char * utf8_path, std::string * error = nullptr);

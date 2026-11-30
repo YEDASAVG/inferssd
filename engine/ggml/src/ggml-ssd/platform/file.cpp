@@ -206,7 +206,7 @@ int open_direct(const char * utf8_path, std::string * error) {
 
 int open_buffered(const char * utf8_path, std::string * error) { return open_windows(utf8_path, 0, error); }
 
-int lock_exclusive(const char * utf8_path, std::string * error) {
+int lock_file(const char * utf8_path, bool shared, std::string * error) {
     try {
         std::wstring wide;
         if (!utf8_path || !widen(utf8_path, wide)) {
@@ -225,7 +225,7 @@ int lock_exclusive(const char * utf8_path, std::string * error) {
         }
         // a lock of the handle (as flock is of the open file), which closing it or the process's exit releases
         OVERLAPPED at {};
-        if (!LockFileEx(handle, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &at)) {
+        if (!LockFileEx(handle, (shared ? 0 : LOCKFILE_EXCLUSIVE_LOCK) | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &at)) {
             const DWORD win32 = GetLastError();
             CloseHandle(handle);
             describe(error, utf8_path, win32 == ERROR_LOCK_VIOLATION ? "locked by another open" : "LockFileEx",
@@ -352,7 +352,7 @@ int open_direct(const char * utf8_path, std::string * error) {
 
 int open_buffered(const char * utf8_path, std::string * error) { return open_posix(utf8_path, 0, error); }
 
-int lock_exclusive(const char * utf8_path, std::string * error) {
+int lock_file(const char * utf8_path, bool shared, std::string * error) {
     const int fd = ::open(utf8_path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
     if (fd < 0) {
         const int code = errno;
@@ -361,7 +361,7 @@ int lock_exclusive(const char * utf8_path, std::string * error) {
         return -1;
     }
     // flock locks the open file, so another open of it conflicts also in this process
-    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+    if (flock(fd, (shared ? LOCK_SH : LOCK_EX) | LOCK_NB) != 0) {
         const int code = errno;
         ::close(fd);
         describe(error, utf8_path, code == EWOULDBLOCK ? "locked by another open" : "flock",
@@ -485,6 +485,10 @@ bool pread_exact(int fd, void * data, size_t bytes, uint64_t offset, int * error
     }
     if (error) { *error = 0; }
     return true;
+}
+
+int lock_exclusive(const char * utf8_path, std::string * error) {
+    return lock_file(utf8_path, false, error);
 }
 
 } } // namespace ssd::platform
