@@ -49,7 +49,7 @@ function Remove-StagedDirectory([string]$Path) {
 try {
   $configure = @('-S', $root, '-B', $build, '-DGGML_NATIVE=OFF', '-DGGML_BACKEND_DL=OFF',
     '-DGGML_CPU_ALL_VARIANTS=OFF', '-DGGML_OPENMP=OFF', '-DLLAMA_OPENSSL=OFF', '-DLLAMA_BUILD_TESTS=OFF')
-  $targets = @('inferssd-server', 'inferssd-cpuprobe', 'inferssd-ssdprobe')
+  $targets = @('inferssd-server', 'inferssd-cpuprobe', 'inferssd-ssdprobe', 'inferssd-magi2-preview')
   if ($Backend -eq 'cuda') {
     $cuda = $env:CUDA_PATH.Replace('\', '/')
     # The package runs on every GPU its toolkit compiles for: its first architecture is the toolkit's
@@ -72,6 +72,9 @@ try {
   Get-ChildItem -LiteralPath (Join-Path $build 'bin') -Filter '*.dll' | Copy-Item -Destination (Join-Path $package 'bin')
   foreach ($name in $targets) {
     Copy-Item -LiteralPath (Join-Path $build "bin\$name.exe") -Destination (Join-Path $package 'bin')
+  }
+  foreach ($name in 'run-magi2-preview.py', 'encode-magi2-preview-media.py') {
+    Copy-Item -LiteralPath (Join-Path $build "bin\$name") -Destination (Join-Path $package 'bin')
   }
   # The GPU runtime is redistributable; no SDK or GPU development tools are installed by users.
   # Descriptor generation validates the original build-side server too, so it gets the runtime as well.

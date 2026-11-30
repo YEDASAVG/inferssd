@@ -53,17 +53,14 @@ Keep the following native path:
 
 ## Normal launch and model intake
 
-The native model fact query in engine/src/ssd/model-facts.cpp and the
-framework typed launch in framework/src/inferssd/launch/typed.py currently
-describe GGUF model intake. A native Safetensors expert index alone does not
-add the whole MAGI model intake. Add architecture facts and model graphs at the
-supported engine entry, supplying the existing runtime context and typed
-settings. Keep classifier-free conditional/unconditional branches as a packed
-single workload with the right attention boundaries; do not reinterpret them
-as two simultaneous server requests (the current SSD context admits one).
-Do not implement a second Python runner or sidecar cache as a shortcut.
+The [Preview command](../magi2-preview.md) loads the original Safetensors
+index through the native engine. Its frontend supplies the checkpoint,
+conditioning and generation parameters to the same typed SSD settings,
+resource accounting and dispatch interfaces that serve GGUF models.
+The two classifier-free guidance branches are packed in one workload
+with isolated attention ranges and one output owner.
 
-## Missing contracts
+## Expert storage and activation
 
 The common expert format now declares raw storage orientation separately from
 logical dimensions. MAGI's raw
@@ -72,7 +69,8 @@ needs input inner. A native shared Metal graph-lane fixture now verifies both
 layouts produce bit-identical output after a contiguous transpose, priced
 in the same workspace lease. The default layout is unchanged. The CPU grouped
 sink normalizes that storage in one ledger-charged reusable workspace; CPU
-decode and the CUDA tier refuse it explicitly. A registered, read-only BF16
+decode refuses it explicitly. The CUDA tier serves it with the grouped BF16
+engine and keeps the vector path for its existing decode formats. A registered, read-only BF16
 transform input can use a narrower backend-reported offset alignment than a
 GEMM operand or general graph allocation (see
 [Metal buffer offsets](https://developer.apple.com/documentation/metal/mtlcomputecommandencoder/setbuffer(_:offset:index:))).

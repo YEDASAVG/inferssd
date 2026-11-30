@@ -132,10 +132,10 @@ build_source() {
     cmake --preset "$preset" $vulkan
     if [ "$preset" = linux-cuda ] || [ "$preset" = linux-rocm ]; then
         cmake --build "build-$preset" --parallel "$jobs" \
-            --target inferssd-server inferssd-cpuprobe inferssd-ssdprobe inferssd-memprobe
+            --target inferssd-server inferssd-cpuprobe inferssd-ssdprobe inferssd-magi2-preview inferssd-memprobe
     else
         cmake --build "build-$preset" --parallel "$jobs" \
-            --target inferssd-server inferssd-cpuprobe inferssd-ssdprobe
+            --target inferssd-server inferssd-cpuprobe inferssd-ssdprobe inferssd-magi2-preview
     fi
     "$py" scripts/engine-resources.py --build "build-$preset" \
         --output "$release/engine-resources.json"

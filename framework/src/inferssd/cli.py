@@ -1,4 +1,4 @@
-"""The inferssd command: serve, cli and profile."""
+"""The inferssd command-line entry point."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from typing import Optional
 
 from inferssd.app.command import add_commands as add_app_commands
 from inferssd.app.command import run as run_app
+from inferssd.app.magi2 import launch as launch_magi2
 from inferssd.machine.command import add_command as add_profile_command
 from inferssd.machine.command import run as run_profile
 from inferssd.version import line, report
@@ -32,7 +33,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         value = report()
         print(json.dumps(value) if "--json" in arguments else line(value))
         return 0
-    parser = argparse.ArgumentParser(description="Run large GGUF models from SSD")
+    if arguments and arguments[0] == "magi2-preview":
+        try:
+            return launch_magi2(arguments[1:])
+        except KeyboardInterrupt:
+            return 130
+        except (OSError, ValueError, RuntimeError) as error:
+            print(f"inferssd: {error}", file=sys.stderr)
+            return 2
+    parser = argparse.ArgumentParser(description="Run large models from SSD")
     parser.add_argument(
         "--version",
         action="store_true",
@@ -42,7 +51,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     add_app_commands(commands)
     add_profile_command(commands)
-    args = parser.parse_args(argv)
+    commands.add_parser("magi2-preview", help="generate a video and audio from a text prompt")
+    args = parser.parse_args(arguments)
     if args.command == "profile":
         try:
             return run_profile(args)
