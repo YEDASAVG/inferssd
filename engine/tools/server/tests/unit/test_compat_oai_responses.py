@@ -148,3 +148,41 @@ def test_windows_desktop_checkpoint_after_wake(tmp_path, monkeypatch, app):
     else:
         profile.write_text(json.dumps({"version": 1, "passages": passages}))
     assert usage(max_output_tokens=1)["input_tokens"] == ordinary["input_tokens"]
+
+
+def test_verified_native_prefix(tmp_path, monkeypatch):
+    monkeypatch.setenv("LLAMA_CACHE", os.environ.get("LLAMA_CACHE", "tmp"))
+    monkeypatch.setenv("LLAMA_ARG_PREFIX_CACHE", str(tmp_path))
+    server.n_ctx = 512
+    server.n_slots = 1
+    server.start()
+    args = server.process.args
+    server.stop()
+
+    a = {"instructions": "Read each entry in order. " * 22, "input": "private-first-question"}
+    b = {**a, "input": "different-private-verification-question"}
+    first, second = tmp_path / "first.json", tmp_path / "second.json"
+    first.write_text(json.dumps(a))
+    second.write_text(json.dumps(b))
+    staging = tmp_path / "staging"
+
+    def build(*options):
+        return subprocess.run([*args, "--build-native-prefix", str(first), "--cache-disk", str(staging), *options],
+                              capture_output=True, text=True, errors="replace", timeout=120)
+
+    assert build().returncode != 0
+    assert build("--verify-prefix-with", str(first)).returncode != 0
+    assert not list(staging.glob("*.prompt"))
+    # A failed producer can have created its cache lock file. Give the successful producer its own empty directory.
+    staging = tmp_path / "verified"
+    producer = build("--verify-prefix-with", str(second))
+    assert producer.returncode == 0, producer.stderr
+    checkpoints = list(staging.glob("*.prompt"))
+    assert checkpoints
+    for checkpoint in checkpoints:
+        shutil.copy(checkpoint, tmp_path)
+    server.start()
+    # Only the shared system span is needed to resume a third request.
+    result = server.make_request("POST", "/v1/responses", data={**a, "input": "third", "max_output_tokens": 1})
+    assert result.status_code == 200, result.body
+    assert result.body["usage"]["input_tokens_details"]["cached_tokens"] >= 64
