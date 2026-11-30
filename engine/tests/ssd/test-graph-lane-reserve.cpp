@@ -84,15 +84,15 @@ int main() {
 #if defined(__APPLE__) || defined(_WIN32)
     const auto owner = std::make_shared<ssd::host::process_arbiter>();
 #else
-    // Leave the same pass budget as on native platforms after the arbiter's Linux cgroup margin.
+    // Leave the same pass budget as on native platforms after the arbiter's cgroup reserve.
     const auto owner = std::make_shared<ssd::host::process_arbiter>([](const std::string & path, std::string & out) {
         if (path == "/proc/self/cgroup") { out = "0::/fixture\n"; }
         else if (path == "/sys/fs/cgroup/fixture/memory.max") {
             const ssd::host::client_config defaults;
-            out = std::to_string(defaults.margin_bytes + pass_budget);
+            out = std::to_string(defaults.reserve_bytes + pass_budget);
         }
         else if (path == "/sys/fs/cgroup/fixture/memory.current") { out = "0"; }
-        else if (path == "/sys/fs/cgroup/fixture/memory.stat") { out = "file 0\nworkingset_refault_file 0\n"; }
+        else if (path == "/sys/fs/cgroup/fixture/memory.stat") { out = "active_file 0\ninactive_file 0\nfile 0\nworkingset_refault_file 0\n"; }
         else if (path == "/proc/meminfo") { out = "MemAvailable: 8388608 kB\n"; }
         else { return false; }
         return true;

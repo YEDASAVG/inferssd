@@ -38,7 +38,9 @@ are outside the command's current coverage.
      checkpoints/stable-audio-open-1.0/model.safetensors audio-decoder
    ```
 
-FFmpeg with H.264 (`libx264`) and AAC is required for MP4. Supply its path
+Use FFmpeg with H.264 (`libx264`) and AAC for MP4. FFmpeg 9 has passed
+the exact decoded-sample check. FFmpeg 7.1 can expose AAC tail padding
+during decode, which fails the ten-second check. Supply the executable
 with `--ffmpeg` if it is absent from PATH. Optional `--ffprobe` adds a
 container metadata cross-check.
 
