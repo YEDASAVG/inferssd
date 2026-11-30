@@ -288,7 +288,6 @@ def test_coinstalled_desktop_profiles(publisher):
     assert len(publisher.merged([first], [dict(other, engines=["2" * 40])])) == 2
 
 
-
 def test_agent_profile_conflicts_across_reasoning_variants(publisher, tmp_path):
     item = {
         "app": "claude-code",
@@ -353,4 +352,3 @@ def test_explicit_profile_on_legacy_cache(publisher, tmp_path, monkeypatch):
     entry["desktop_profile"] = profile
     set_legacy_inventory(publisher, monkeypatch, entry)
     publisher.main()
-
