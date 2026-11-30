@@ -80,6 +80,10 @@ static void test_memory_cache() {
     };
 
     require(add({ 1, 2, 3, 4 }, 0), "the shared prefix is cached");
+    require(cache.reusable_tokens(server_tokens({1, 2, 3, 4, 5}, false), FULL) == 4,
+            "a whole prefix can pay for a longer profiled rendering");
+    require(cache.reusable_tokens(server_tokens({1, 2, 9, 4, 5}, false), FULL) == 0,
+            "matching leading tokens alone do not pay for a glossary without a restorable checkpoint");
     require(add({ 1, 2, 3, 4, 5, 6, 10, 11, 12 }, 6), "the first conversation is cached");
     require(add({ 1, 2, 3, 4, 7, 8, 30, 31, 32 }, 6), "the second conversation is cached");
     require(cache.states.size() == 3, "two conversations behind one shared prefix do not replace each other");
