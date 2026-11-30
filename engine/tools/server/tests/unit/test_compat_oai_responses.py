@@ -1,4 +1,5 @@
 import json
+from concurrent.futures import ThreadPoolExecutor
 import os
 import shutil
 import subprocess
@@ -223,9 +224,10 @@ def test_windows_desktop_live_layout(tmp_path, monkeypatch):
         {"role": "developer", "content": "<app-context>\n# Codex desktop context\n</app-context>"},
         {"role": "developer", "content": skills},
         {"role": "user", "content": "hi"}], "temperature": 0, "max_output_tokens": 1}
-    server.n_slots = 2
+    server.n_slots = 1
     server.kv_unified = True
-    server.n_ctx = 4096
+    server.n_ctx = 2048
+    server.n_predict = 900
     server.n_batch = 256
     server.n_ubatch = 256
     server.chat_template = "chatml"
@@ -278,7 +280,22 @@ def test_windows_desktop_live_layout(tmp_path, monkeypatch):
     assert warm["input_tokens"] == expanded
     assert warm["input_tokens_details"]["cached_tokens"] >= expanded - 1
 
+    # Submit the repeat after the only slot has started its long answer. When it
+    # becomes idle, its expanded state should beat the ordinary disk checkpoint.
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        stream = server.make_stream_request("POST", "/v1/responses", data={
+            **request, "stream": True, "max_output_tokens": 850, "ignore_eos": True})
+        assert next(stream)["type"] == "response.created"
+        repeat = pool.submit(reply)
+        last = list(stream)[-1]
+        assert last["response"]["usage"]["output_tokens"] == 850
+        deferred = repeat.result(timeout=30)["usage"]
+    assert deferred["input_tokens"] == expanded
+    assert deferred["input_tokens_details"]["cached_tokens"] >= expanded - 1
+
     server.stop()
+    server.n_slots = 2
+    server.n_ctx = 4096
     server.start()
     constrained = {"max_output_tokens": 32, "grammar": 'root ::= "r3/doc/0.0.0/skills"'}
     expected = "r3/doc/2.4.1/skills"

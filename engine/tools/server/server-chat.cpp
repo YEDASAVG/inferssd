@@ -1216,7 +1216,11 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body,
     }
 
     size_t context_data_chars = 0;
-    const bool desktop_profile = server_identifier_env::current().windows &&
+    const bool windows = server_identifier_env::current().windows;
+    if (windows) {
+        server_restore_source_turns(chatcmpl_body, chatcmpl_messages);
+    }
+    const bool desktop_profile = windows &&
                                  responses_desktop_passages(chatcmpl_messages, profile, response_body);
     if (desktop_profile) {
         chatcmpl_body[SERVER_DESKTOP_PROFILE] = true;
@@ -1686,6 +1690,11 @@ json server_chat_convert_anthropic_to_oai(const json & body) {
 
     const size_t first_user_context_chars = anthropic_join_environment(oai_messages);
     anthropic_demote_mid_conversation_system_messages(oai_messages);
+    if (server_identifier_env::current().windows) {
+        // The billing nonce changes between turns of the same Claude session.
+        server_strip_anthropic_billing_header(oai_messages);
+        server_restore_source_turns(oai_body, oai_messages.get_ref<json::array_t &>());
+    }
     oai_body["messages"] = oai_messages;
     if (first_user_context_chars > 0) {
         // read and removed by oaicompat_chat_params_parse

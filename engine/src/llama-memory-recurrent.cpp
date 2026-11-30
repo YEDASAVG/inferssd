@@ -839,6 +839,16 @@ size_t llama_memory_recurrent::size_s_bytes() const {
     return size_s_bytes;
 }
 
+void llama_memory_recurrent::state_check(llama_state_format_reader & io, llama_state_seq_flags flags) const {
+    GGML_UNUSED(flags);
+    const uint32_t count = io.next_u32();
+    if (count > 1) {
+        throw std::runtime_error("too many recurrent cells in sequence state");
+    }
+    io.cells(count, 0, 0);
+    state_write_data(io, { { 0, count } });
+}
+
 void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
     GGML_UNUSED(flags);
 

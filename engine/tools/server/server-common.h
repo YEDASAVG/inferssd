@@ -320,6 +320,10 @@ json oaicompat_completion_params_parse(const json & body);
 // the request's "turn_context" (set by oaicompat_chat_params_parse): the turn is found after the same messages.
 void server_turn_memory_record(const common_chat_msg & msg, const std::string & context);
 
+// A local Responses conversation is keyed on the client's messages before either prompt layout rewrites them.
+inline constexpr char SERVER_SOURCE_HISTORY[] = "__inferssd_source_turns";
+void server_restore_source_turns(json & body, std::vector<json> & messages);
+
 // Select Desktop tool grouping for a local flat-tool request using a published Desktop glossary.
 static constexpr const char * SERVER_COMPACT_TOOL_SCHEMAS = "__inferssd_compact_tool_schemas";
 static constexpr const char * SERVER_CANONICAL_TOOL_ORDER = "__inferssd_canonical_tool_order";

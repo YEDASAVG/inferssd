@@ -487,6 +487,20 @@ json server_agent_request(json req, bool anthropic, const std::string & director
                                           { "content", tail     }
         });
     }
+    // Only leading client context changed. Keep assistant turns restored from
+    // the original conversation, even if compacting references changed its render.
+    auto source_turn = source.cbegin();
+    for (auto & msg : msgs) {
+        if (json_value(msg, "role", std::string()) == "assistant") {
+            while (source_turn != source.cend() && json_value(*source_turn, "role", std::string()) != "assistant") {
+                ++source_turn;
+            }
+            if (source_turn == source.cend()) {
+                return original;
+            }
+            msg = *source_turn++;
+        }
+    }
     msgs[0]["content"]                         = std::move(glossary);
     result[SERVER_AGENT_PREFIX_APP]            = app;
     if (canonical) {
@@ -494,6 +508,7 @@ json server_agent_request(json req, bool anthropic, const std::string & director
         result[SERVER_COMPACT_TOOL_SCHEMAS] = profile.contains("compact_tool_schemas") && profile["compact_tool_schemas"] == true;
     }
     result[SERVER_USER_CONTEXT_SYSTEM_MESSAGE] = true;
+    result[SERVER_SOURCE_HISTORY] = original.at(SERVER_SOURCE_HISTORY);
     return result;
 }
 
