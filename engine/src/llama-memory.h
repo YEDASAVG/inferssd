@@ -1,6 +1,7 @@
 #pragma once
 
 #include "llama.h"
+#include "llama-io.h"
 
 #include <map>
 #include <memory>
@@ -216,6 +217,8 @@ struct llama_memory_i {
 
     // Read only the native layout fields; never reserve cells, decode, or transfer tensors.
     virtual void state_check(llama_state_format_reader & io, llama_state_seq_flags flags) const = 0;
+    // Reserve all required backing storage before replacing any sequence membership or tensor data.
+    virtual void state_admit(const llama_state_rows & rows, llama_seq_id dest) = 0;
 
     virtual void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const = 0;
     virtual void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) = 0;

@@ -244,6 +244,11 @@ bool llama_kv_cache_iswa::get_can_shift() const {
            kv_base->get_size_max() == kv_swa->get_size_max();
 }
 
+void llama_kv_cache_iswa::state_admit(const llama_state_rows & rows, llama_seq_id dest) {
+    kv_base->state_admit(rows, dest);
+    kv_swa->state_admit(rows, dest);
+}
+
 void llama_kv_cache_iswa::state_check(llama_state_format_reader & io, llama_state_seq_flags flags) const {
     if ((flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == 0) {
         kv_base->state_check(io, flags);

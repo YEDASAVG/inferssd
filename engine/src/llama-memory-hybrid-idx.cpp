@@ -121,13 +121,13 @@ uint32_t llama_memory_hybrid_idx::get_generation() const {
 
 // The indexer holds the cells the attention cache holds, cell j one token in both: grown to them, and the ones past them
 // given back. Without memory for its growth, the attention cache gives back the cells it just took, which hold nothing.
-bool llama_memory_hybrid_idx::idx_follow() {
+bool llama_memory_hybrid_idx::idx_follow(bool restoring) {
     if (!mem_idx) {
         return true;
     }
     const uint32_t n = get_mem_attn()->get_size();
     mem_idx->trim_cells(n);
-    if (mem_idx->grow_cells(n)) {
+    if (mem_idx->grow_cells(n, restoring)) {
         return true;
     }
     get_mem_attn()->trim_cells(mem_idx->get_size());
@@ -313,6 +313,13 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid_idx::memory_bre
     return mb;
 }
 
+void llama_memory_hybrid_idx::state_admit(const llama_state_rows & rows, llama_seq_id dest) {
+    llama_memory_hybrid::state_admit(rows, dest);
+    if (rows.count(mem_idx.get()) && !idx_follow(true)) {
+        throw llama_state_capacity_error("no memory for the indexer cache's cells");
+    }
+}
+
 void llama_memory_hybrid_idx::state_check(llama_state_format_reader & io, llama_state_seq_flags flags) const {
     llama_memory_hybrid::state_check(io, flags);
     if (mem_idx && (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == 0) {
@@ -361,8 +368,8 @@ void llama_memory_hybrid_idx::state_read(llama_io_read_i & io, llama_seq_id seq_
         if ((flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == 0) {
             if (mem_idx) {
                 // the attention restore may have grown its cells, which the mirrored layout points into
-                if (!idx_follow()) {
-                    throw std::runtime_error("no memory for the indexer cache's cells");
+                if (!idx_follow(true)) {
+                    throw llama_state_capacity_error("no memory for the indexer cache's cells");
                 }
                 mem_idx->state_read_sinfo(io, seq_id, flags, nullptr, &sinfos_attn);
                 // a restore that rewrites cells does it behind the pool layout's back

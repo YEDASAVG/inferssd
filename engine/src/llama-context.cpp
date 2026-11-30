@@ -4806,6 +4806,30 @@ uint64_t llama_ssd_state_resource_refusals(const llama_context * ctx) {
     return ctx->state_resource_refusals();
 }
 
+llama_ssd_state_admission llama_ssd_state_admit(llama_context * ctx, llama_seq_id dest, FILE * file,
+                                              const uint8_t * bytes, size_t size, llama_state_seq_flags flags) {
+    if (!ctx || !ctx->get_memory() || dest < 0 || uint32_t(dest) >= ctx->n_seq_max() ||
+        ((file == nullptr) == (bytes == nullptr)) || !size) {
+        return LLAMA_SSD_STATE_INVALID;
+    }
+    try {
+        llama_state_rows rows;
+        llama_state_format_reader io(file, size, bytes, &rows);
+        ctx->get_memory()->state_check(io, flags);
+        if (io.n_bytes() != size) {
+            return LLAMA_SSD_STATE_INVALID;
+        }
+        ctx->get_memory()->state_admit(rows, dest);
+        return LLAMA_SSD_STATE_ADMITTED;
+    } catch (const llama_state_capacity_error &) {
+        return LLAMA_SSD_STATE_REFUSED;
+    } catch (const std::bad_alloc &) {
+        return LLAMA_SSD_STATE_REFUSED;
+    } catch (const std::exception &) {
+        return LLAMA_SSD_STATE_INVALID;
+    }
+}
+
 bool llama_ssd_state_admits_before_replace(const llama_context * ctx) {
     return dynamic_cast<llama_kv_cache *>(ctx->get_memory()) != nullptr;
 }

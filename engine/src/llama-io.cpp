@@ -5,9 +5,21 @@
 #include <cstring>
 #include <stdexcept>
 
+void llama_state_format_reader::note_rows(const llama_memory_i * memory, uint32_t count) {
+    if (rows) {
+        auto & needed = (*rows)[memory];
+        needed = std::max(needed, count);
+    }
+}
+
 void llama_state_format_reader::read_to(void * dst, size_t size) {
     if (size > limit - pos) {
         throw std::runtime_error("truncated sequence state format");
+    }
+    if (bytes) {
+        std::memcpy(dst, bytes + pos, size);
+        pos += size;
+        return;
     }
     if (skipped) {
 #if defined(_WIN32)

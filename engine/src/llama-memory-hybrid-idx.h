@@ -92,6 +92,7 @@ public:
     // state write/load
 
     void state_check(llama_state_format_reader & io, llama_state_seq_flags flags) const override;
+    void state_admit(const llama_state_rows & rows, llama_seq_id dest) override;
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0)       override;
 
@@ -135,7 +136,7 @@ public:
 private:
     // the indexer cache's cells set to the attention cache's; false (the attention cache back to the indexer's) when
     // there is no memory for them
-    bool idx_follow();
+    bool idx_follow(bool restoring = false);
 
     // forget seq_id (all of it if seq_id < 0) in every cache at once, so a failed restore cannot leave the caches out of step
     // seq_id < 0 drops the whole context, as the caches themselves do on a failed restore

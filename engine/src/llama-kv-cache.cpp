@@ -2376,6 +2376,42 @@ ggml_cgraph * llama_kv_cache::build_graph_shift(llm_graph_result * res, llama_co
     return gf;
 }
 
+void llama_kv_cache::reserve_state_cells(llama_seq_id dest, uint32_t count) {
+    const auto & cells = v_cells[seq_to_stream.at(dest)];
+    uint32_t retained = cells.get_used();
+    for (const auto & position : cells.seq_pos_get(dest)) {
+        if (cells.seq_count(position.second) == 1) {
+            --retained;
+        }
+    }
+    const uint64_t needed = uint64_t(retained) + count;
+    if (!grow_cells(std::min<uint64_t>(size_max, needed), true)) {
+        throw llama_state_capacity_error("cannot commit KV rows for the saved sequence");
+    }
+    if (needed <= cells.size()) {
+        return;
+    }
+    // find_slot can also reuse single-owner rows outside another sequence's attention window.
+    uint64_t reusable = cells.size() - retained;
+    for (uint32_t i = 0; i < cells.size() && reusable < count; ++i) {
+        if (!cells.is_empty(i) && cells.seq_count(i) == 1 && !cells.seq_has(i, dest) &&
+            llama_hparams::is_masked_swa(n_swa, swa_type, cells.pos_get(i), cells.seq_pos_max(cells.seq_get(i)) + 1)) {
+            ++reusable;
+        }
+    }
+    if (reusable < count) {
+        throw llama_state_capacity_error("not enough free KV cells for the saved sequence");
+    }
+}
+
+void llama_kv_cache::state_admit(const llama_state_rows & rows, llama_seq_id dest) {
+    const auto it = rows.find(this);
+    if (it == rows.end()) {
+        return;
+    }
+    reserve_state_cells(dest, it->second);
+}
+
 void llama_kv_cache::state_check(llama_state_format_reader & io, llama_state_seq_flags flags) const {
     GGML_UNUSED(flags);
     io.write(&n_stream, sizeof(n_stream));
@@ -2387,6 +2423,7 @@ void llama_kv_cache::state_check(llama_state_format_reader & io, llama_state_seq
         if (cells > get_size_max()) {
             throw std::runtime_error("too many cells in sequence state");
         }
+        io.note_rows(this, cells);
         io.cells(cells, 1, has_cell_ext() ? sizeof(llama_kv_cell_ext) : 0);
         // One logical range has the same byte layout as the writer's possibly fragmented ranges.
         state_write_data(io, { s, { { 0, cells } } });
@@ -2683,14 +2720,7 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
             }
         } else {
             // the cells the sequence takes, where the cache allocates them as they are used
-            uint32_t retained = cells.get_used();
-            for (const auto & position : cells.seq_pos_get(dest_seq_id)) {
-                if (cells.seq_count(position.second) == 1) { --retained; }
-            }
-            const auto needed = std::min<uint64_t>(size_max, uint64_t(retained) + cell_count);
-            if (!grow_cells(needed, true)) {
-                throw llama_state_capacity_error("cannot commit KV rows for the saved sequence");
-            }
+            reserve_state_cells(dest_seq_id, cell_count);
             sinfo = find_slot(ubatch, false, dest_seq_id);
             if (sinfo.empty()) {
                 throw llama_state_capacity_error("not enough free KV cells for the saved sequence");

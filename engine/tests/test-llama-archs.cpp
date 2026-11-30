@@ -1081,9 +1081,9 @@ static std::vector<float> decode_range(llama_context * lctx, const std::vector<l
     return ret;
 }
 
-static std::vector<uint8_t> seq_state(llama_context * lctx) {
-    std::vector<uint8_t> ret(llama_state_seq_get_size(lctx, 0));
-    if (llama_state_seq_get_data(lctx, ret.data(), ret.size(), 0) != ret.size()) {
+static std::vector<uint8_t> seq_state(llama_context * lctx, llama_seq_id seq = 0, llama_state_seq_flags flags = 0) {
+    std::vector<uint8_t> ret(llama_state_seq_get_size_ext(lctx, seq, flags));
+    if (llama_state_seq_get_data_ext(lctx, ret.data(), ret.size(), seq, flags) != ret.size()) {
         throw std::runtime_error("failed to save the sequence state");
     }
     return ret;
@@ -1139,12 +1139,16 @@ static int test_keep_at(const size_t seed, const ggml_log_level log_level) {
         // another prompt of the same length
         const std::vector<llama_token> other = get_tokens(n + 1, n_vocab, seed + 1);
 
-        const auto make_ctx = [&](uint32_t n_ubatch, uint32_t n_seq = 1) {
+        const auto make_ctx = [&](uint32_t n_ubatch, uint32_t n_seq = 1, uint32_t capacity = 0, uint32_t planes = 0) {
             llama_context_params ctx_params = llama_context_default_params();
-            ctx_params.n_ctx           = n_ctx;
+            ctx_params.n_ctx           = capacity ? capacity : n_ctx;
             ctx_params.n_batch         = 512;
             ctx_params.n_ubatch        = n_ubatch;
             ctx_params.n_seq_max       = n_seq;
+            ctx_params.n_rs_seq        = planes;
+            if (planes) {
+                ctx_params.offload_kqv = false; // exercise CPU rollback planes
+            }
             ctx_params.kv_unified      = n_seq > 1; // a copy shares the cells
             ctx_params.n_threads       = KEEP_TEST_THREADS;
             ctx_params.n_threads_batch = KEEP_TEST_THREADS;
@@ -1156,10 +1160,10 @@ static int test_keep_at(const size_t seed, const ggml_log_level log_level) {
         };
         // tokens [i0, i1) of the prompt at positions pos[i0 .. i1), in one batch; the last token's logits
         const auto decode_at = [&](llama_context * lctx, const std::vector<llama_token> & toks,
-                                   const std::vector<llama_pos> & pos, uint32_t i0, uint32_t i1) {
+                                   const std::vector<llama_pos> & pos, uint32_t i0, uint32_t i1, llama_seq_id seq = 0) {
             llama_batch batch = llama_batch_init(i1 - i0, 0, 1);
             for (uint32_t i = i0; i < i1; i++) {
-                common_batch_add(batch, toks[i], pos[i], {0}, i == i1 - 1);
+                common_batch_add(batch, toks[i], pos[i], {seq}, i == i1 - 1);
             }
             const int32_t ret = llama_decode(lctx, batch);
             llama_batch_free(batch);
@@ -1224,6 +1228,42 @@ static int test_keep_at(const size_t seed, const ggml_log_level log_level) {
             // Its indexer follows the bounded export. Its model graph does not keep an in-batch state.
             failures += ok ? 0 : 1;
             continue;
+        }
+
+        if (arch == LLM_ARCH_QWEN35MOE) {
+            // Both consumers have live recurrent states. The sibling rolled back one token
+            // and can roll back once more; a whole-context restore would destroy that history.
+            constexpr uint32_t capacity = 256;
+            auto source = make_ctx(512, 2, capacity, 2);
+            auto live = make_ctx(512, 2, capacity, 2);
+            decode_at(source.get(), tokens, pos_index, 0, capacity);
+            const auto saved = seq_state(source.get());
+            decode_at(live.get(), other, pos_index, 0, 3);
+            decode_at(live.get(), tokens, pos_index, 0, 3, 1);
+            auto * memory = llama_get_memory(live.get());
+            if (!llama_memory_seq_rm(memory, 1, 2, -1)) {
+                throw std::runtime_error("sibling has no pending recurrent rollback");
+            }
+            const auto target_state = seq_state(live.get(), 0);
+            const auto sibling_state = seq_state(live.get(), 1);
+            const auto admit = [&] {
+                return llama_ssd_state_admit(live.get(), 0, nullptr, saved.data(), saved.size(), 0);
+            };
+            if (admit() != LLAMA_SSD_STATE_REFUSED || seq_state(live.get(), 0) != target_state ||
+                seq_state(live.get(), 1) != sibling_state || !llama_memory_seq_rm(memory, 1, 1, -1)) {
+                throw std::runtime_error("a refused hybrid import changed an active sequence or its rollback planes");
+            }
+            if (!llama_memory_seq_rm(memory, 1, -1, -1) || admit() != LLAMA_SSD_STATE_ADMITTED) {
+                throw std::runtime_error("hybrid admission failed after capacity was released");
+            }
+            if (llama_state_seq_set_data(live.get(), saved.data(), saved.size(), 0) != saved.size()) {
+                throw std::runtime_error("admitted hybrid import failed to restore");
+            }
+            if (llama_memory_seq_pos_max(memory, 0) != capacity - 1 ||
+                seq_state(live.get(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) !=
+                seq_state(source.get(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
+                throw std::runtime_error("restored hybrid prefix differs from the source");
+            }
         }
 
         if (arch == LLM_ARCH_QWEN35MOE) {
