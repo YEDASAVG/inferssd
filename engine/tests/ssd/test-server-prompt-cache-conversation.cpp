@@ -581,6 +581,15 @@ static void test_chat_request_reports_branch_points() {
         canonical["tools"].push_back(tool(name.c_str()));
         check_boundary(parse(canonical));
     }
+    canonical["tools"].insert(canonical["tools"].begin(), tool("exec_command"));
+    canonical["tools"].insert(canonical["tools"].begin(), tool("view_image"));
+    const auto with_shell = parse(canonical);
+    check_boundary(with_shell);
+    const std::string shell = required + "tool>exec_command</tool><";
+    const auto shell_points = points(with_shell);
+    require(std::find(shell_points.begin(), shell_points.end(), shell) != shell_points.end() &&
+            with_shell.at("prompt").get_ref<const std::string &>().rfind(shell + "tool>view_image</tool><tool>mcp__user", 0) == 0,
+            "the version-dependent Codex shell has its own checkpoint before optional built-ins and user MCP servers");
 
     desktop.erase(SERVER_DESKTOP_PROFILE);
     require(parse(desktop).at("prompt").get<std::string>().rfind(system + "<tool>read</tool><tool>mcp__aaa::lookup</tool>", 0) == 0,
