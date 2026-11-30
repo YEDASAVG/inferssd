@@ -184,7 +184,14 @@ private tool declarations out of the producing request. Use the same glossary du
 
     inferssd-server -m MODEL.gguf --prefix-cache GLOSSARY_DIR --cache-disk EMPTY_STAGING_DIR --build-desktop-prefix public-responses.json
 
-The fixture may be a Codex or Desktop Responses request or a Claude Messages request. The producer opens no HTTP listener and prefills only the public system turn. Inspect the staged checkpoint tokens before
+A Windows glossary generated for a new pack can set `"canonical_tool_order": true` to sort
+tool names within each group and move optional app tools behind the mandatory group. Use the same
+companion at production and serving. For a hybrid model, enable at least one context checkpoint
+when producing the pack. The offline prefill stops at tool-group boundaries, and the partial
+states travel inside the shared prefix file so that adding tools can restore an earlier boundary.
+
+The fixture may be a Codex or Desktop Responses request or a Claude Messages request.
+The producer opens no HTTP listener and prefills only the public system turn. Inspect the staged checkpoint tokens before
 publishing. Serving compares the remaining prefill for both layouts against the active cache. An explicit reply
 budget must fit, and an uncapped reply keeps at least the ordinary layout's available space. Changing the rendered glossary requires new checkpoints.
 
