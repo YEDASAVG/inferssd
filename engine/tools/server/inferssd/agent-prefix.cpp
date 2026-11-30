@@ -380,6 +380,7 @@ json server_agent_request(json req, bool anthropic, const std::string & director
         return anthropic ? server_chat_convert_anthropic_to_oai(body) : server_chat_convert_responses_to_chatcmpl(body);
     };
     req.erase(SERVER_AGENT_PREFIX_APP);
+    req.erase(SERVER_CANONICAL_TOOL_ORDER);
     if (directory.empty() || !server_identifier_env::current().windows) {
         return convert(req);
     }
@@ -395,7 +396,12 @@ json server_agent_request(json req, bool anthropic, const std::string & director
                     // A malformed companion leaves the regular Responses conversion available.
                 }
             }
-            return server_chat_convert_responses_to_chatcmpl(req, desktop);
+            auto converted = server_chat_convert_responses_to_chatcmpl(req, desktop);
+            if (converted.contains(SERVER_DESKTOP_PROFILE) && doc.contains("canonical_tool_order") &&
+                doc["canonical_tool_order"] == true) {
+                converted[SERVER_CANONICAL_TOOL_ORDER] = true;
+            }
+            return converted;
         }
         return convert(req);
     }
@@ -457,6 +463,9 @@ json server_agent_request(json req, bool anthropic, const std::string & director
     }
     msgs[0]["content"]                         = std::move(glossary);
     result[SERVER_AGENT_PREFIX_APP]            = app;
+    if (profile.contains("canonical_tool_order") && profile["canonical_tool_order"] == true) {
+        result[SERVER_CANONICAL_TOOL_ORDER] = true;
+    }
     result[SERVER_USER_CONTEXT_SYSTEM_MESSAGE] = true;
     return result;
 }

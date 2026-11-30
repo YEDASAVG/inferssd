@@ -190,14 +190,14 @@ static server_prompt_points shared_at(int64_t n_shared, int64_t n_context = 0, s
 // The batches update_slots fills for a prompt of n_prompt tokens from n_start, for a memory that is checkpointed only
 // between batches.
 static std::vector<int64_t> prompt_batches(int64_t n_start, int64_t n_prompt, const server_prompt_points & points,
-                                           int64_t n_batch) {
+                                           int64_t n_batch, bool building_profile = false) {
     std::vector<int64_t> batches;
     for (int64_t n_done = n_start; n_done < n_prompt;) {
         int64_t n = 0;
         while (n_done < n_prompt && n < n_batch) {
             ++n_done;
             ++n;
-            if (server_prompt_batch_stops(n_done, n_prompt, points, n_batch)) {
+            if (server_prompt_batch_stops(n_done, n_prompt, points, n_batch, building_profile)) {
                 break;
             }
         }
@@ -218,6 +218,9 @@ static void test_prompt_batches_stop_at_shared_prefix_and_end() {
             "a prompt resumed at its shared prefix does not stop there");
     require(prompt_batches(8669, 8673, shared_at(8503), 65536) == std::vector<int64_t>({ 4 }),
             "a prompt resumed after its shared prefix stops only at its end");
+    require(prompt_batches(0, 8673, shared_at(8503, 0, { 5000, 6500 }), 65536, true) ==
+                std::vector<int64_t>({ 5000, 1500, 2003, 166, 4 }),
+            "the offline builder captures partial states before optional tools in the public prefix");
     // batches still end at n_batch
     require(prompt_batches(0, 1200, shared_at(0), 512) == std::vector<int64_t>({ 512, 512, 172, 4 }),
             "a long prompt is still split at n_batch");

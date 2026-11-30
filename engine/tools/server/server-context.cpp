@@ -3574,6 +3574,8 @@ private:
 
                     // A disk cache for memory that can only save its current state stops at the base-model shared
                     // prefix. Save it as soon as that batch decodes, before the next batch or a cancellation.
+                    const bool building_profile = checkpoint_at_align == 0 && prompt_cache && prompt_cache->on_disk() &&
+                        !params_base.build_desktop_prefix.empty();
                     const int64_t n_shared = slot.task->points.n_shared;
                     const int64_t persist_at = checkpoint_at_align == 0 && prompt_cache && prompt_cache->on_disk() &&
                         slot.task->type == SERVER_TASK_TYPE_COMPLETION && slot.task->params.cache_prompt &&
@@ -3676,7 +3678,7 @@ private:
                         // --ctx-checkpoints 1; each extra prompt batch streams the experts again.
                         if (slot.prompt.n_tokens() == persist_at ||
                             (do_checkpoint && server_prompt_batch_stops(slot.prompt.n_tokens(), slot.task->n_tokens(),
-                                                                        slot.task->points, n_batch))) {
+                                                                        slot.task->points, n_batch, building_profile))) {
                             break;
                         }
                         // A memory checkpointed after the batch keeps a point's state only while the ubatch that went

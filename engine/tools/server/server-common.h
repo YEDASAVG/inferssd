@@ -320,6 +320,7 @@ json oaicompat_completion_params_parse(const json & body);
 void server_turn_memory_record(const common_chat_msg & msg, const std::string & context);
 
 // Select Desktop tool grouping for a local flat-tool request using a published Desktop glossary.
+static constexpr const char * SERVER_CANONICAL_TOOL_ORDER = "__inferssd_canonical_tool_order";
 static constexpr const char * SERVER_DESKTOP_PROFILE = "__inferssd_desktop_profile";
 
 // A chat request field set by the conversion of a Responses request (server_chat_convert_responses_to_chatcmpl): the

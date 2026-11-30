@@ -1291,11 +1291,13 @@ static bool server_bundled_mcp(const std::string & app, const std::string & serv
 // Keep the app tools, MCP namespaces, and custom tools in stable groups. In Code Mode the Desktop app's
 // exec expands into a large tool block. Optional MCP servers go after that block, so installing one does
 // not invalidate the checkpoint after the tools shipped by the app.
-static std::vector<size_t> server_order_tools(json & tools, const std::vector<std::string> & custom_tools, const std::string & app) {
-    enum group { own, mcp, custom, optional_mcp };
+static std::vector<size_t> server_order_tools(json & tools, const std::vector<std::string> & custom_tools,
+                                              const std::string & app, bool canonical) {
+    enum group { own, mcp, custom, optional_app, optional_mcp };
     struct ordered_tool {
         group       kind;
         std::string server;
+        std::string name;
         json        tool;
     };
     std::vector<ordered_tool> entries;
@@ -1315,10 +1317,21 @@ static std::vector<size_t> server_order_tools(json & tools, const std::vector<st
         } else if (!server.empty()) {
             kind = optional ? optional_mcp : mcp;
         }
-        entries.push_back({kind, std::move(server), std::move(tool)});
+        if (canonical && ((app == "codex" && name == "view_image") ||
+                          (app == "claude-code" && name == "ScheduleWakeup") ||
+                          (app == "chatgpt-desktop" && server_tool_mcp_server(name) == "mcp__cua_repl"))) {
+            kind = optional_app;
+        }
+        entries.push_back({kind, std::move(server), name, std::move(tool)});
     }
-    std::stable_sort(entries.begin(), entries.end(), [](const ordered_tool & a, const ordered_tool & b) {
-        return a.kind == b.kind ? a.server < b.server : a.kind < b.kind;
+    std::stable_sort(entries.begin(), entries.end(), [canonical](const ordered_tool & a, const ordered_tool & b) {
+        if (a.kind != b.kind) {
+            return a.kind < b.kind;
+        }
+        if (a.server != b.server) {
+            return a.server < b.server;
+        }
+        return canonical && a.name < b.name;
     });
 
     std::vector<size_t> ends;
@@ -1419,7 +1432,9 @@ json oaicompat_chat_params_parse(
                      json_value(body, SERVER_AGENT_PREFIX_APP, std::string());
     body.erase(SERVER_AGENT_PREFIX_APP);
     body.erase(SERVER_DESKTOP_PROFILE);
-    const auto tool_groups = has_tools ? server_order_tools(tools, custom_tools, app) : std::vector<size_t>{};
+    const bool canonical_order = !app.empty() && json_value(body, SERVER_CANONICAL_TOOL_ORDER, false);
+    body.erase(SERVER_CANONICAL_TOOL_ORDER);
+    const auto tool_groups = has_tools ? server_order_tools(tools, custom_tools, app, canonical_order) : std::vector<size_t>{};
     auto stream = json_value(body, "stream", false);
     auto tool_choice = json_value(body, "tool_choice", std::string("auto"));
 
