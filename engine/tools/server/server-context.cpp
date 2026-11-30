@@ -4376,14 +4376,17 @@ std::optional<json> server_routes::native_profile_alternative(const server_http_
             !json_value(data, "cache_prompt", params.cache_prompt)) {
         return native;
     }
+    const size_t hit = generating ? 0 : meta->prompt_cache->reusable_tokens(tokens, meta->cache_seq_rm_type);
+    if (!generating && !hit) {
+        return native;
+    }
     const server_tokens plain(tokenize_chat_prompt(ctx_server.vocab, native), false);
     if (short_on_space && plain.size() < tokens.size()) {
         return native;
     }
     if (!generating) {
-        const size_t hit = meta->prompt_cache->reusable_tokens(tokens, meta->cache_seq_rm_type);
         const size_t plain_hit = meta->prompt_cache->reusable_tokens(plain, meta->cache_seq_rm_type);
-        if (!hit || tokens.size() - hit >= plain.size() - plain_hit) {
+        if (tokens.size() - hit >= plain.size() - plain_hit) {
             return native;
         }
     }
