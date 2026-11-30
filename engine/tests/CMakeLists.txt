@@ -913,7 +913,10 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(ssd/test-server-prompt-cache-conversation.cpp)
     target_include_directories(test-server-prompt-cache-conversation PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-server-prompt-cache-conversation PRIVATE server-context)
-    inferssd_ci_test(test-server-prompt-cache-conversation test-server-prompt-cache-conversation)
+    add_test(NAME test-server-prompt-cache-conversation-windows COMMAND test-server-prompt-cache-conversation)
+    set_tests_properties(test-server-prompt-cache-conversation-windows PROPERTIES ENVIRONMENT "INFERSSD_IDENTIFIERS_OS=windows")
+    inferssd_ci_test(test-server-prompt-cache-conversation test-server-prompt-cache-conversation test-server-prompt-cache-conversation-windows)
+    target_compile_definitions(test-server-prompt-cache-conversation PRIVATE INFERSSD_TEST_TEMPLATES="${PROJECT_SOURCE_DIR}/models/templates")
     if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND TARGET ggml-cpu)
         # Requires an explicit tiny GGUF/alias and the admitted 8GiB/noSwap scope;
         # deliberately not an asset-free CTest entry.

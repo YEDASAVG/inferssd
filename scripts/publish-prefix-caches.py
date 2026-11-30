@@ -109,7 +109,7 @@ def desktop_profile(path: Path, item: dict) -> dict:
         "instructions", "instructions_alias", "app-context", "app_copy", "deferred_tool", "permission_help",
         "skills_instructions", "multi_agent_role", "multi_agent_mode", "collaboration_mode",
     }
-    if not isinstance(profile, dict) or profile.get("version") != 1:
+    if not isinstance(profile, dict) or type(profile.get("version")) is not int or profile["version"] != 1:
         fail(f"{path}: invalid Desktop profile version")
     passages = profile.get("passages")
     if not isinstance(passages, list) or not 1 <= len(passages) <= 256:
@@ -140,7 +140,8 @@ def agent_profile(path: Path, item: dict) -> dict:
     if item["os"] != "windows" or item["app"] not in AGENT_PROFILE_APPS or path.stat().st_size > 512 * 1024:
         fail(f"{path}: expected a Windows agent prefix profile under 512 KiB")
     doc = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(doc, dict) or doc.get("version") != 1 or doc.get("app") != item["app"]:
+    if (not isinstance(doc, dict) or type(doc.get("version")) is not int or doc["version"] != 1
+            or doc.get("app") != item["app"]):
         fail(f"{path}: wrong agent prefix profile")
     for group in ("base", "context"):
         blocks = doc.get(group)
@@ -170,10 +171,8 @@ def merged(current: list[dict], new: list[dict]) -> list[dict]:
             files.append(entry)
         else:
             for field in ("desktop_profile", "agent_profile"):
-                if field in entry:
-                    if field in same and same[field] != entry[field]:
-                        fail("the same prefix cache cannot use two profiles")
-                    same[field] = entry[field]
+                if same.get(field) != entry.get(field):
+                    fail("the same prefix cache cannot use two profiles")
             same["engines"] = sorted(set(same["engines"]) | set(entry["engines"]))
     kept = []
     for entry in files:
@@ -184,13 +183,12 @@ def merged(current: list[dict], new: list[dict]) -> list[dict]:
             kept.append(entry)
     profiles = {}
     for entry in kept:
-        for field in ("desktop_profile", "agent_profile"):
-            if field not in entry:
-                continue
-            for engine in entry["engines"]:
-                key = engine, entry["os"], entry["model"], entry["app"]
-                if profiles.setdefault(key, entry[field]) != entry[field]:
-                    fail("conflicting profiles for cache variants installed together")
+        field = "agent_profile" if entry["app"] in AGENT_PROFILE_APPS else "desktop_profile"
+        profile = entry.get(field)
+        for engine in entry["engines"]:
+            key = engine, entry["os"], entry["model"], entry["app"]
+            if profiles.setdefault(key, profile) != profile:
+                fail("conflicting profiles for cache variants installed together")
     return kept
 
 
@@ -235,9 +233,6 @@ def main() -> None:
     else:
         fail(f"reading {LIST} answered {status}")
 
-    # Validate co-installed variants before the first upload.
-    merged(current_files, [entry for _, _, _, entry in planned])
-
     published = {}
     for entry in current_files:
         published.setdefault(catalog_key(entry), entry)
@@ -247,12 +242,17 @@ def main() -> None:
         existing = published.get(catalog_key(entry))
         if existing is None or existing["size"] != entry["size"]:
             fail(f"{path} lacks base-model provenance; regenerate the prefix with an adapter-aware engine")
-        if "desktop_profile" in entry and entry["desktop_profile"] != existing.get("desktop_profile"):
-            fail(f"{path}: a legacy cache can only retain its previously published Desktop profile")
+        for field, label in (("desktop_profile", "Desktop"), ("agent_profile", "agent")):
+            if field in entry and entry[field] != existing.get(field):
+                fail(f"{path}: a legacy cache can only retain its previously published {label} profile")
+            if field in existing:
+                entry[field] = existing[field]
         for engine in sorted(set(entry["engines"]) - set(existing["engines"])):
             if (entry["size"], entry["sha256"]) not in legacy_prefixes(engine):
                 fail(f"{path} is not in the legacy import inventory for engine {engine}")
 
+    # Include inherited metadata when checking all retained variants, before the first upload.
+    merged(current_files, [entry for _, _, _, entry in planned])
     new = []
     for _, data, has_base_provenance, entry in planned:
         name = f"prefix-cache-{entry['sha256']}.prompt"

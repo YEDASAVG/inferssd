@@ -160,6 +160,9 @@ contains a reference dictionary. Only matching passages become references in the
 Custom tools and their complete schemas follow the built-in groups. Changed permissions and skill
 descriptions remain in the request. A longer custom suffix lowers the fraction of the whole request
 that a public prefix can cover. Unknown versions with insufficient overlap use the regular conversion.
+The renderer checks that the system prefix actually contains the active instructions after the glossary.
+Templates that skip the second system message, such as GPT-OSS, use the ordinary conversion. A glossary
+that fills the context slot also uses the ordinary conversion, including for Messages token counts.
 
 For Claude Code CLI's built-in `ToolSearch`, 2.1.332 made `max_results` optional with the existing
 default of 5. Both client versions accept an explicit value. The local model sees the older required

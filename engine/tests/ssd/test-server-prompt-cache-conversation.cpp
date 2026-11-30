@@ -788,18 +788,42 @@ static void test_windows_agent_profiles() {
     require(cc.value(SERVER_AGENT_PREFIX_APP,std::string())=="claude-code" &&
             cc["messages"].dump().find(private_skill)!=std::string::npos, "Claude retains custom instructions");
     auto modern = claude;
-    const json limit_schema = {{"type","object"},{"properties",{
-        {"query",{{"type","string"}}},{"max_results",{{"type","number"},{"default",5}}}}},
-        {"required",json::array({"query"})}};
+    const json limit_schema = {{"$schema","https://json-schema.org/draft/2020-12/schema"},{"type","object"},{"properties",{
+        {"query",{{"type","string"},{"description","Query to find deferred tools. Use \"select:<tool_name>\" for direct selection, or keywords to search."}}},
+        {"max_results",{{"type","number"},{"default",5},{"description","Maximum number of results to return (default: 5)"}}}}},
+        {"required",json::array({"query"})},{"additionalProperties",false}};
     modern["tools"] = json::array({{{"name","ToolSearch"},{"description",
         "Fetches full schema definitions for deferred tools so they can be called."},{"input_schema",limit_schema}}});
     auto older = modern;
     older["tools"][0]["input_schema"]["required"].push_back("max_results");
     require(server_agent_request(modern,true,dir.u8string())==server_agent_request(older,true,dir.u8string()),
             "both ToolSearch declarations accept the explicit result limit");
+    auto nullable = modern;
+    auto & schema = nullable["tools"][0]["input_schema"];
+    schema["properties"]["max_results"]["type"] = json::array({"number","null"});
+    require(server_agent_request(nullable,true,dir.u8string())["tools"][0]["function"]["parameters"] == schema,
+            "a nullable limit on a same-name tool preserves the supplied schema");
     modern["tools"][0]["name"]="mcp__test__ToolSearch";
     const auto custom=server_agent_request(modern,true,dir.u8string());
     require(custom["tools"][0]["function"]["parameters"]==limit_schema,"keep the complete plugin tool schema");
+    const std::string custom_rule = "Always use metric units for this project.";
+    auto personalized = claude;
+    personalized["system"].push_back({{"type","text"},{"text",custom_rule}});
+    for (const char * name : {"openai-gpt-oss-120b.jinja", "Qwen-Qwen2.5-7B-Instruct.jinja", "google-gemma-4-31B-it.jinja"}) {
+        std::ifstream file(std::filesystem::path(INFERSSD_TEST_TEMPLATES) / name);
+        require(file.good(), std::string("open shipped template ") + name);
+        const std::string tmpl{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+        server_chat_params opt{};
+        opt.use_jinja = true;
+        opt.tmpls = common_chat_templates_init(nullptr, tmpl);
+        std::vector<raw_buffer> files;
+        bool profiled = false;
+        const auto rendered = server_agent_chat_params(personalized, true, dir.u8string(), opt, files, profiled);
+        require(rendered.at("prompt").get<std::string>().find(custom_rule) != std::string::npos,
+                std::string(name) + " retains the active instruction in the rendered prompt");
+        require(profiled == (std::string(name) != "openai-gpt-oss-120b.jinja"),
+                std::string(name) + " selects the compatible layout");
+    }
     std::ofstream(dir/"windows-desktop-profile.json") << json{{"version",1},{"passages",json::array({
         {{"field","instructions"},{"text",base}}})}}.dump();
     auto chatgpt = make_request(skill,perms);

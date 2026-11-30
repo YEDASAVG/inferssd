@@ -302,24 +302,26 @@ void normalize_claude_tool_search(json & req) {
         return;
     }
     for (auto & tool : *tools) {
-        if (!tool.is_object() || tool.value("name", std::string()) != "ToolSearch" ||
-            tool.value("description", std::string())
+        if (!tool.is_object() || !tool.contains("name") || tool.at("name") != "ToolSearch" ||
+            !tool.contains("description") || !tool.at("description").is_string() ||
+            tool.at("description").get_ref<const std::string &>()
                     .rfind("Fetches full schema definitions for deferred tools so they can be called.", 0) != 0) {
             continue;
         }
         auto schema = tool.find("input_schema");
-        if (schema == tool.end() || !schema->is_object() || !schema->contains("required") ||
-            (*schema)["required"] != json::array({ "query" }) || !schema->contains("properties")) {
-            continue;
-        }
-        const auto & props = (*schema)["properties"];
-        if (!props.is_object() || props.size() != 2 || !props.contains("query") || !props.contains("max_results")) {
-            continue;
-        }
-        const auto & limit = props.at("max_results");
-        const auto & query = props.at("query");
-        if (query.is_object() && query.value("type", std::string()) == "string" && limit.is_object() &&
-            limit.value("type", std::string()) == "number" && limit.contains("default") && limit.at("default") == 5) {
+        // Match the shipped schema regardless of JSON key order. Other tools may
+        // reuse the name with union types, different defaults or additional constraints.
+        static const nlohmann::json stock = {
+            { "$schema", "https://json-schema.org/draft/2020-12/schema" }, { "type", "object" },
+            { "properties", {
+                { "query", { { "type", "string" }, { "description",
+                    "Query to find deferred tools. Use \"select:<tool_name>\" for direct selection, or keywords to search." } } },
+                { "max_results", { { "type", "number" }, { "default", 5 }, { "description",
+                    "Maximum number of results to return (default: 5)" } } },
+            } },
+            { "required", { "query" } }, { "additionalProperties", false },
+        };
+        if (schema != tool.end() && nlohmann::json(*schema) == stock) {
             (*schema)["required"].push_back("max_results");
         }
     }
@@ -409,4 +411,39 @@ json server_agent_request(json req, bool anthropic, const std::string & director
     result[SERVER_AGENT_PREFIX_APP]            = app;
     result[SERVER_USER_CONTEXT_SYSTEM_MESSAGE] = true;
     return result;
+}
+
+// Verify the active instructions in the rendered system prefix, beyond the glossary
+// and before any user input. Single-system templates can silently discard this turn.
+json server_agent_chat_params(const json & request, bool anthropic, const std::string & directory,
+                              const server_chat_params & opt, std::vector<raw_buffer> & files, bool & profiled) {
+    auto body = server_agent_request(request, anthropic, directory);
+    const bool agent = body.contains(SERVER_AGENT_PREFIX_APP);
+    profiled = agent || json_value(body, SERVER_DESKTOP_PROFILE, false);
+    if (!agent) {
+        return oaicompat_chat_params_parse(body, opt, files);
+    }
+    try {
+        auto parsed = oaicompat_chat_params_parse(body, opt, files);
+        const auto & context = body.at("messages").at(1).at("content").get_ref<const std::string &>();
+        const auto first = context.find_first_not_of(" \r\n\t");
+        const auto last = context.find_last_not_of(" \r\n\t");
+        const auto start = json_value(parsed, "shared_prefix_chars", size_t(0));
+        const auto end = json_value(parsed, "context_prefix_chars", size_t(0));
+        if (first != std::string::npos && start < end) {
+            const auto length = last - first + 1;
+            const auto & prompt = parsed.at("prompt").get_ref<const std::string &>();
+            const auto pos = prompt.find(context.data() + first, start, length);
+            if (pos < end && length <= end - pos) {
+                return parsed;
+            }
+        }
+    } catch (const std::exception &) {
+        // Some templates reject adjacent system messages. Let the native layout decide the result.
+    }
+    profiled = false;
+    files.clear();
+    auto original = anthropic ? server_chat_convert_anthropic_to_oai(request) :
+                                server_chat_convert_responses_to_chatcmpl(request);
+    return oaicompat_chat_params_parse(original, opt, files);
 }

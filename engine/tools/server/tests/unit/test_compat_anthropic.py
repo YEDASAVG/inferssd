@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import pytest
 import base64
+import json
 import requests
 
 from utils import *
@@ -90,6 +91,38 @@ def test_anthropic_messages_with_system():
     assert res.status_code == 200
     assert res.body["type"] == "message"
     assert len(res.body["content"]) > 0
+
+
+def test_windows_agent_profile_context_limit(tmp_path, monkeypatch):
+    monkeypatch.setenv("INFERSSD_IDENTIFIERS_OS", "windows")
+    monkeypatch.setenv("LLAMA_ARG_PREFIX_CACHE", str(tmp_path))
+    base = "Use the shared instructions for this coding project."
+    request = {"model": "test", "max_tokens": 1, "system": [
+        {"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."},
+        {"type": "text", "text": base}],
+        "messages": [{"role": "user", "content": "hi"}]}
+    server.n_ctx = 512
+    server.n_slots = 1
+    server.jinja = True
+    server.chat_template = "{% for m in messages %}{{ m.role }}: {{ m.content }}\n{% endfor %}"
+    server.start()
+
+    def input_tokens():
+        count = server.make_request("POST", "/v1/messages/count_tokens", data=request)
+        reply = server.make_request("POST", "/v1/messages", data=request)
+        assert count.status_code == reply.status_code == 200
+        usage = reply.body["usage"]
+        assert usage["input_tokens"] + usage["cache_read_input_tokens"] == count.body["input_tokens"]
+        return count.body["input_tokens"]
+
+    original = input_tokens()
+    profile = {"app": "claude-code", "version": 1, "base": [base], "context": []}
+    path = tmp_path / "windows-claude-code-prefix.json"
+    path.write_text(json.dumps(profile))
+    assert input_tokens() > original
+    profile["context"] = ["A public instruction for another installation. " * 128]
+    path.write_text(json.dumps(profile))
+    assert input_tokens() == original
 
 
 def test_anthropic_messages_multipart_content():

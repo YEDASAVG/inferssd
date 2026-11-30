@@ -4415,7 +4415,9 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         // The glossary can describe tools and skills absent from this installation. If it fills
         // the slot, tokenize the original request once through the ordinary route before posting a task.
         if (profile_applied && inputs.front().size() >= static_cast<size_t>(meta->slot_n_ctx)) {
-            json original = server_chat_convert_responses_to_chatcmpl(json::parse(req.body));
+            const auto original_request = json::parse(req.body);
+            json original = res_type == TASK_RESPONSE_TYPE_ANTHROPIC ? server_chat_convert_anthropic_to_oai(original_request) :
+                                                                      server_chat_convert_responses_to_chatcmpl(original_request);
             std::vector<raw_buffer> original_files;
             auto parsed = oaicompat_chat_params_parse(original, meta->chat_params, original_files);
             return handle_completions_impl(req, type, parsed, original_files, res_type, usage);
@@ -5075,14 +5077,9 @@ void server_routes::init_routes() {
         // counted before the body is read, so a request that fails to parse still counts
         return counted(req, [&](const server_usage_request_ptr & usage) {
         std::vector<raw_buffer> files;
-        json body = server_agent_request(json::parse(req.body), false, params.prefix_cache);
-        const bool profiled = json_value(body, SERVER_DESKTOP_PROFILE, false);
-        SRV_DBG("%s\n", "Request converted: OpenAI Responses -> OpenAI Chat Completions");
-        SRV_DBG("converted request: %s\n", body.dump().c_str());
-        json body_parsed = oaicompat_chat_params_parse(
-            body,
-            meta->chat_params,
-            files);
+        bool profiled = false;
+        auto body_parsed = server_agent_chat_params(json::parse(req.body), false, params.prefix_cache,
+                                                   meta->chat_params, files, profiled);
         return handle_completions_impl(
             req,
             SERVER_TASK_TYPE_COMPLETION,
@@ -5126,36 +5123,33 @@ void server_routes::init_routes() {
         // counted before the body is read, so a request that fails to parse still counts
         return counted(req, [&](const server_usage_request_ptr & usage) {
         std::vector<raw_buffer> files;
-        json body = server_agent_request(json::parse(req.body), true, params.prefix_cache);
-        SRV_DBG("%s\n", "Request converted: Anthropic -> OpenAI Chat Completions");
-        SRV_DBG("converted request: %s\n", body.dump().c_str());
-        json body_parsed = oaicompat_chat_params_parse(
-            body,
-            meta->chat_params,
-            files);
+        bool profiled = false;
+        auto body_parsed = server_agent_chat_params(json::parse(req.body), true, params.prefix_cache,
+                                                   meta->chat_params, files, profiled);
         return handle_completions_impl(
             req,
             SERVER_TASK_TYPE_COMPLETION,
             body_parsed,
             files,
             TASK_RESPONSE_TYPE_ANTHROPIC,
-            usage);
+            usage, profiled);
         });
     };
 
     this->post_anthropic_count_tokens = [this](const server_http_req & req) {
         auto res = create_response();
         std::vector<raw_buffer> files;
-        json body = server_agent_request(json::parse(req.body), true, params.prefix_cache);
-        SRV_DBG("%s\n", "Request converted: Anthropic -> OpenAI Chat Completions");
-        SRV_DBG("converted request: %s\n", body.dump().c_str());
-        json body_parsed = oaicompat_chat_params_parse(
-            body,
-            meta->chat_params,
-            files);
+        bool profiled = false;
+        auto body_parsed = server_agent_chat_params(json::parse(req.body), true, params.prefix_cache,
+                                                   meta->chat_params, files, profiled);
 
-        json prompt = body_parsed.at("prompt");
         llama_tokens tokens = tokenize_chat_prompt(ctx_server.vocab, body_parsed);
+        if (profiled && tokens.size() >= static_cast<size_t>(meta->slot_n_ctx)) {
+            files.clear();
+            auto original = server_chat_convert_anthropic_to_oai(json::parse(req.body));
+            auto parsed = oaicompat_chat_params_parse(original, meta->chat_params, files);
+            tokens = tokenize_chat_prompt(ctx_server.vocab, parsed);
+        }
         res->ok({{"input_tokens", static_cast<int>(tokens.size())}});
         return res;
     };

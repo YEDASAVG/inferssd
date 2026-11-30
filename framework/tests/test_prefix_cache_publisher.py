@@ -315,6 +315,17 @@ def test_agent_profile_conflicts_across_reasoning_variants(publisher, tmp_path):
         publisher.merged([first], [second])
     separate = dict(second, engines=["d" * 40])
     assert len(publisher.merged([first], [separate])) == 2
+    plain = {key: value for key, value in second.items() if key != "agent_profile"}
+    for a, b in ((first, plain), (plain, first)):
+        with pytest.raises(SystemExit, match="variants installed together"):
+            publisher.merged([a], [b])
+        with pytest.raises(SystemExit, match="same prefix cache"):
+            publisher.merged([a], [dict(b, sha256=a["sha256"])])
+    assert len(publisher.merged([first], [dict(plain, engines=["d" * 40])])) == 2
+    path.write_text(json.dumps({**doc, "version": True}))
+    with pytest.raises(SystemExit, match="wrong agent prefix profile"):
+        publisher.agent_profile(path, item)
+
 
 def test_explicit_profile_on_legacy_cache(publisher, tmp_path, monkeypatch):
     prompt = prepare(tmp_path, monkeypatch, "")
