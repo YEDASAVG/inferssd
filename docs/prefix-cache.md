@@ -128,7 +128,10 @@ last so adding one preserves the references of existing packs. Ordinary inputs n
 canonical instruction bytes to match reviewed passages at line boundaries.
 
 Build the glossary and the producing request from public client defaults. Keep user skills, paths, permissions and
-private tool declarations out of the producing request. Use the same glossary during generation and serving. Save
+private tool declarations out of the producing request. Use the same glossary during generation and serving. Set
+`INFERSSD_BUILD_PREFIX_PROFILE=1` only on the offline server that creates the initial checkpoints. Serving compares
+the remaining prefill tokens for the ordinary and profiled renderings using the native cache index. It chooses
+the glossary when that saves prefill and leaves room for the requested reply. Save
 the native checkpoint ending at the first system turn, before the developer context and the first user turn, and
 inspect its decoded tokens before publishing. Changing the rendered glossary requires new checkpoints.
 

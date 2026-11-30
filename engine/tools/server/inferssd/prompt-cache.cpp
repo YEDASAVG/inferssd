@@ -1072,6 +1072,18 @@ std::list<server_prompt>::iterator server_prompt_cache::best_to_load(
     return it_best;
 }
 
+size_t server_prompt_cache::reusable_tokens(const server_tokens & tokens, common_context_seq_rm_type seq_rm_type) {
+    if (tokens.empty() || seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
+        return 0;
+    }
+    std::lock_guard<std::recursive_mutex> index(index_mutex);
+    scan_prefix_dir();
+    const server_prompt_checkpoint * checkpoint = nullptr;
+    int64_t n = 0;
+    const auto candidate = best_to_load(server_prompt{}, tokens, 0, seq_rm_type, &checkpoint, &n);
+    return candidate == states.end() ? 0 : std::min<size_t>(n, tokens.size() - 1);
+}
+
 bool server_prompt_cache::load(
         server_prompt              & prompt,
         const server_tokens        & tokens_new,
