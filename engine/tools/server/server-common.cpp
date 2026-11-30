@@ -1252,9 +1252,7 @@ static reasoning_choice resolve_reasoning_effort(const std::optional<common_chat
 
 // The MCP server a tool belongs to: "mcp__<server>" for a tool named "mcp__<server>::<tool>" (a Codex namespace,
 // see server_chat_convert_responses_to_chatcmpl) or "mcp__<server>__<tool>" (Claude Code); empty for any other tool.
-static std::string server_tool_mcp_server(const json & tool) {
-    const json function = json_value(tool, "function", json::object());
-    const std::string name = function.is_object() ? json_value(function, "name", std::string()) : std::string();
+static std::string server_tool_mcp_server(const std::string & name) {
     static const std::string mcp = "mcp__";
     if (name.compare(0, mcp.size(), mcp) != 0) {
         return "";
@@ -1267,64 +1265,61 @@ static std::string server_tool_mcp_server(const json & tool) {
     return name.substr(0, sep == std::string::npos ? name.size() : sep);
 }
 
-// The tools in the order every user of an app shares the most of: the client's own tools as sent, then the tools of MCP
-// servers, plugins and apps (named mcp__...), which differ from one user or computer to the next, grouped by server in
-// the order of the servers' names, each server's tools as sent, then the request's custom tools and the tools its
-// code-mode exec declares, as sent (custom_tools, their names). A custom tool takes free-form text, and the ChatGPT
-// desktop app's exec, which runs the JavaScript the model writes, lists the JavaScript API of the app's own tools after
-// a fixed preamble, so its description changes with the tools the app has, as do the tools it declares. A tool is
-// called by its name, so the order says nothing to the model. Returns the end of each group in the new order: the
-// client's own tools, each server's, the custom tools.
+static bool server_bundled_mcp(const std::string & app, const std::string & server) {
+    if (app == "chatgpt-desktop" || app == "codex") {
+        return server == "mcp__codex_tui" || server == "mcp__node_repl" || server == "mcp__cua_repl" ||
+               (app == "chatgpt-desktop" && server == "mcp__codex_app");
+    }
+    if (app == "claude-desktop") {
+        static const std::set<std::string> bundled = {
+            "mcp__ccd_session_mgmt", "mcp__ccd_sidebar", "mcp__Claude_Browser", "mcp__ccd_host",
+            "mcp__ccd_session", "mcp__ccd_pr", "mcp__terminal", "mcp__ccd_view", "mcp__ccd_window",
+            "mcp__ccd_directory", "mcp__ccd_settings", "mcp__ccd_turn"
+        };
+        return bundled.count(server) != 0;
+    }
+    return false;
+}
+
+// Keep the app tools, MCP namespaces, and custom tools in stable groups. In Code Mode the Desktop app's
+// exec expands into a large tool block. Optional MCP servers go after that block, so installing one does
+// not invalidate the checkpoint after the tools shipped by the app.
 static std::vector<size_t> server_order_tools(json & tools, const std::vector<std::string> & custom_tools, const std::string & app) {
-    std::vector<json> own;
-    std::vector<std::pair<std::string, json>> servers; // (server, tool)
-    std::vector<json> custom;
-    std::vector<std::pair<std::string, json>> optional;
+    enum group { own, mcp, custom, optional_mcp };
+    struct ordered_tool {
+        group       kind;
+        std::string server;
+        json        tool;
+    };
+    std::vector<ordered_tool> entries;
     for (auto & tool : tools) {
         const json function = json_value(tool, "function", json::object());
         const std::string name = function.is_object() ? json_value(function, "name", std::string()) : std::string();
-        std::string server = server_tool_mcp_server(tool);
-        if (std::find(custom_tools.begin(), custom_tools.end(), name) != custom_tools.end()) {
-            custom.push_back(std::move(tool));
-        } else if (server.empty()) {
-            own.push_back(std::move(tool));
-        } else {
-            const bool stock = (app == "codex" && (server == "mcp__codex_tui" || server == "mcp__node_repl" ||
-                                server == "mcp__cua_repl")) || (app == "claude-desktop" && (server == "mcp__ccd_session_mgmt" ||
-                                server == "mcp__ccd_sidebar" || server == "mcp__Claude_Browser" ||
-                                server == "mcp__ccd_host" || server == "mcp__ccd_session" ||
-                                server == "mcp__ccd_pr" || server == "mcp__terminal" || server == "mcp__ccd_view" ||
-                                server == "mcp__ccd_window" || server == "mcp__ccd_directory" ||
-                                server == "mcp__ccd_settings" || server == "mcp__ccd_turn"));
-            (app.empty() || stock ? servers : optional).emplace_back(std::move(server), std::move(tool));
+        std::string server = server_tool_mcp_server(name);
+        group kind = own;
+        // These are Desktop's own namespaces. A third-party namespace sorts after the exec block even
+        // when it is declared inside exec or its name sorts before the bundled namespaces.
+        const bool optional = !app.empty() && !server.empty() && !server_bundled_mcp(app, server);
+        if (app == "chatgpt-desktop" && optional) {
+            kind = optional_mcp;
+        } else if (std::find(custom_tools.begin(), custom_tools.end(), name) != custom_tools.end()) {
+            kind = custom;
+            server.clear(); // keep the exec declarations in their supplied order
+        } else if (!server.empty()) {
+            kind = optional ? optional_mcp : mcp;
         }
+        entries.push_back({kind, std::move(server), std::move(tool)});
     }
-    std::stable_sort(servers.begin(), servers.end(), [](const auto & a, const auto & b) { return a.first < b.first; });
+    std::stable_sort(entries.begin(), entries.end(), [](const ordered_tool & a, const ordered_tool & b) {
+        return a.kind == b.kind ? a.server < b.server : a.kind < b.kind;
+    });
 
     std::vector<size_t> ends;
     json ordered = json::array();
-    for (auto & tool : own) {
-        ordered.push_back(std::move(tool));
-    }
-    if (!ordered.empty()) {
-        ends.push_back(ordered.size());
-    }
-    for (size_t i = 0; i < servers.size(); ++i) {
-        ordered.push_back(std::move(servers[i].second));
-        if (i + 1 == servers.size() || servers[i + 1].first != servers[i].first) {
-            ends.push_back(ordered.size());
-        }
-    }
-    for (auto & tool : custom) {
-        ordered.push_back(std::move(tool));
-    }
-    if (!custom.empty()) {
-        ends.push_back(ordered.size());
-    }
-    std::stable_sort(optional.begin(), optional.end(), [](const auto & a, const auto & b) { return a.first < b.first; });
-    for (size_t i = 0; i < optional.size(); ++i) {
-        ordered.push_back(std::move(optional[i].second));
-        if (i + 1 == optional.size() || optional[i].first != optional[i + 1].first) {
+    for (size_t i = 0; i < entries.size(); ++i) {
+        ordered.push_back(std::move(entries[i].tool));
+        if (i + 1 == entries.size() || entries[i].kind != entries[i + 1].kind ||
+                entries[i].server != entries[i + 1].server) {
             ends.push_back(ordered.size());
         }
     }
@@ -1412,9 +1407,11 @@ json oaicompat_chat_params_parse(
     for (const auto & [name, string_input] : code_mode_tools.items()) {
         custom_tools.push_back(name);
     }
-    const auto agent_app = json_value(body, SERVER_AGENT_PREFIX_APP, std::string());
+    const auto app = json_value(body, SERVER_DESKTOP_PROFILE, false) ? std::string("chatgpt-desktop") :
+                     json_value(body, SERVER_AGENT_PREFIX_APP, std::string());
     body.erase(SERVER_AGENT_PREFIX_APP);
-    const std::vector<size_t> tool_groups = has_tools ? server_order_tools(tools, custom_tools, agent_app) : std::vector<size_t>();
+    body.erase(SERVER_DESKTOP_PROFILE);
+    const auto tool_groups = has_tools ? server_order_tools(tools, custom_tools, app) : std::vector<size_t>{};
     auto stream = json_value(body, "stream", false);
     auto tool_choice = json_value(body, "tool_choice", std::string("auto"));
 

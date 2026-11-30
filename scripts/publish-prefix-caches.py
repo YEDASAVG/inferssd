@@ -100,6 +100,39 @@ def legacy_prefixes(engine: str) -> frozenset[tuple[int, str]]:
     return frozenset(entries)
 
 
+def desktop_profile(path: Path, item: dict) -> dict:
+    """A reviewed public glossary, shared by both reasoning variants of the Windows Desktop pack."""
+    if item["os"] != "windows" or item["app"] != "chatgpt-desktop" or path.stat().st_size > 512 * 1024:
+        fail(f"{path}: expected a Windows ChatGPT Desktop glossary under 512 KiB")
+    profile = json.loads(path.read_text(encoding="utf-8"))
+    fields = {
+        "instructions", "instructions_alias", "app-context", "app_copy", "deferred_tool", "permission_help",
+        "skills_instructions", "multi_agent_role", "multi_agent_mode", "collaboration_mode",
+    }
+    if not isinstance(profile, dict) or profile.get("version") != 1:
+        fail(f"{path}: invalid Desktop profile version")
+    passages = profile.get("passages")
+    if not isinstance(passages, list) or not 1 <= len(passages) <= 256:
+        fail(f"{path}: invalid Desktop passages")
+    for p in passages:
+        if (not isinstance(p, dict) or set(p) - {"field", "text", "skill_path"}
+                or p.get("field") not in fields or not isinstance(p.get("text"), str)):
+            fail(f"{path}: invalid Desktop passage")
+        if p["field"] not in {"instructions", "instructions_alias"} and re.search(
+                r"\b[A-Za-z]:[\\/](?!/)|<environment_context>|<permissions instructions>|<permission_profile", p["text"]):
+            fail(f"{path}: host-specific content in a public Desktop passage")
+        if "skill_path" in p:
+            rel = p["skill_path"]
+            if (p["field"] != "skills_instructions" or not isinstance(rel, str) or not rel or len(rel.encode()) > 512
+                    or rel.startswith("/") or ".." in rel or re.search(r"[:\\()\r\n]", rel)):
+                fail(f"{path}: invalid relative skill file")
+        if not 32 <= len(p["text"].encode()) <= 65536:
+            fail(f"{path}: invalid Desktop passage length")
+    if not any(p["field"] == "instructions" for p in passages):
+        fail(f"{path}: missing Desktop instructions")
+    return {"version": 1, "passages": passages}
+
+
 AGENT_PROFILE_APPS = {"codex", "claude-code", "claude-desktop"}
 
 
@@ -136,10 +169,11 @@ def merged(current: list[dict], new: list[dict]) -> list[dict]:
         if same is None:
             files.append(entry)
         else:
-            if "agent_profile" in entry:
-                if same.get("agent_profile", entry["agent_profile"]) != entry["agent_profile"]:
-                    fail("conflicting agent profiles for the same cache")
-                same["agent_profile"] = entry["agent_profile"]
+            for field in ("desktop_profile", "agent_profile"):
+                if field in entry:
+                    if field in same and same[field] != entry[field]:
+                        fail("the same prefix cache cannot use two profiles")
+                    same[field] = entry[field]
             same["engines"] = sorted(set(same["engines"]) | set(entry["engines"]))
     kept = []
     for entry in files:
@@ -150,12 +184,13 @@ def merged(current: list[dict], new: list[dict]) -> list[dict]:
             kept.append(entry)
     profiles = {}
     for entry in kept:
-        if "agent_profile" not in entry:
-            continue
-        for engine in entry["engines"]:
-            key = engine, entry["os"], entry["model"], entry["app"]
-            if profiles.setdefault(key, entry["agent_profile"]) != entry["agent_profile"]:
-                fail("conflicting agent profiles for cache variants installed together")
+        for field in ("desktop_profile", "agent_profile"):
+            if field not in entry:
+                continue
+            for engine in entry["engines"]:
+                key = engine, entry["os"], entry["model"], entry["app"]
+                if profiles.setdefault(key, entry[field]) != entry[field]:
+                    fail("conflicting profiles for cache variants installed together")
     return kept
 
 
@@ -180,8 +215,10 @@ def main() -> None:
         data = path.read_bytes()
         tokens, has_base_provenance = prompt_metadata(path, data)
         digest = hashlib.sha256(data).hexdigest()
-        profile = ({"agent_profile": agent_profile(base / item["agent_profile"], item)}
-                   if "agent_profile" in item else {})
+        profile = ({"desktop_profile": desktop_profile(base / item["desktop_profile"], item)}
+                   if "desktop_profile" in item else {})
+        if "agent_profile" in item:
+            profile["agent_profile"] = agent_profile(base / item["agent_profile"], item)
         planned.append((path, data, has_base_provenance,
                         {"engines": sorted(item["engines"]), "os": item["os"], "model": item["model"],
                          "app": item["app"], "app_version": item["app_version"],
@@ -198,7 +235,7 @@ def main() -> None:
     else:
         fail(f"reading {LIST} answered {status}")
 
-    # Reject incompatible co-installed profiles before sending any blobs.
+    # Validate co-installed variants before the first upload.
     merged(current_files, [entry for _, _, _, entry in planned])
 
     published = {}

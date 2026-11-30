@@ -533,6 +533,29 @@ static void test_chat_request_reports_branch_points() {
                 system + "<tool>functions::exec</tool><tool>read</tool><tool>write</tool><tool>mcp__web::fetch</tool>", 0) == 0,
             "without the field the tool is one of the app's own");
 
+    // An external MCP can be offered directly or by the exec description. Even an alphabetically first
+    // server goes after the app's exec block. Both the old and new render expose the same checkpoint.
+    json desktop = body;
+    desktop["tools"] = json::array({tool("read"), tool("mcp__cua_repl::js"), tool("mcp__codex_app__about")});
+    desktop[SERVER_CODE_MODE] = {{"exec", "functions::exec"}, {"tools", {{"mcp__codex_app__about", false}}}};
+    desktop[SERVER_DESKTOP_PROFILE] = true;
+    const auto stock = parse(desktop);
+    desktop["tools"].insert(desktop["tools"].begin(), tool("mcp__aaa::lookup"));
+    desktop["tools"].push_back(tool("mcp__zzz__search"));
+    desktop[SERVER_CODE_MODE]["tools"]["mcp__zzz__search"] = false;
+    const auto extended = parse(desktop);
+    const std::string boundary = system + "<tool>read</tool><tool>mcp__cua_repl::js</tool><tool>mcp__codex_app__about</tool><";
+    const auto stock_points = points(stock), extended_points = points(extended);
+    require(std::find(stock_points.begin(), stock_points.end(), boundary) != stock_points.end() &&
+            std::find(extended_points.begin(), extended_points.end(), boundary) != extended_points.end(),
+            "the stock and extended Code Mode tool lists share their final app-tool checkpoint");
+    require(extended.at("prompt").get<std::string>().rfind(boundary + "tool>mcp__aaa::lookup</tool><tool>mcp__zzz__search</tool>", 0) == 0,
+            "standalone and exec-declared MCP tools follow the complete public tool block");
+
+    desktop.erase(SERVER_DESKTOP_PROFILE);
+    require(parse(desktop).at("prompt").get<std::string>().rfind(system + "<tool>read</tool><tool>mcp__aaa::lookup</tool>", 0) == 0,
+            "generic Code Mode retains the stock order without a matched Desktop profile");
+
     // a Responses request's user context with the approved commands at its end
     const std::string data = "\n\n## Approved command prefixes\n- [\"git\", \"status\"]";
     json with_data = {
@@ -777,6 +800,16 @@ static void test_windows_agent_profiles() {
     modern["tools"][0]["name"]="mcp__test__ToolSearch";
     const auto custom=server_agent_request(modern,true,dir.u8string());
     require(custom["tools"][0]["function"]["parameters"]==limit_schema,"keep the complete plugin tool schema");
+    std::ofstream(dir/"windows-desktop-profile.json") << json{{"version",1},{"passages",json::array({
+        {{"field","instructions"},{"text",base}}})}}.dump();
+    auto chatgpt = make_request(skill,perms);
+    chatgpt["input"].insert(chatgpt["input"].begin(), json{{"role","developer"},
+        {"content","<app-context>\n# Codex desktop context\n</app-context>"}});
+    const auto desk = server_agent_request(chatgpt,false,dir.u8string());
+    require(desk.value(SERVER_DESKTOP_PROFILE,false) && !desk.contains(SERVER_AGENT_PREFIX_APP),
+            "co-installed Codex CLI and Desktop profiles select the desktop glossary for the Code app context");
+    require(server_agent_request(make_request(skill,perms),false,dir.u8string()) == a,
+            "the desktop glossary leaves CLI requests on the CLI profile");
     auto desktop = claude;
     desktop["system"][0]["text"] = "x-anthropic-billing-header: cc_entrypoint=claude-desktop-3p;";
     desktop["system"][1]["text"] = "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK.";

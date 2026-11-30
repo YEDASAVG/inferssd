@@ -60,8 +60,8 @@ std::string app_of(const json & request, bool anthropic) {
     return intro.rfind("You are a coding agent running in the Codex CLI", 0) == 0 ? "codex" : "";
 }
 
-json read_profile(const std::string & dir, const std::string & app) {
-    const auto    path = std::filesystem::u8path(dir) / ("windows-" + app + "-prefix.json");
+json read_profile_json(const std::string & dir, const std::string & name) {
+    const auto    path = std::filesystem::u8path(dir) / name;
     std::ifstream stream(path, std::ios::binary | std::ios::ate);
     const auto    size = stream.tellg();
     if (size <= 0 || size > 512 * 1024) {
@@ -72,7 +72,11 @@ json read_profile(const std::string & dir, const std::string & app) {
     if (!stream.read(contents.data(), size)) {
         return {};
     }
-    auto doc = json::parse(contents, nullptr, false);
+    return json::parse(contents, nullptr, false);
+}
+
+json read_profile(const std::string & dir, const std::string & app) {
+    auto doc = read_profile_json(dir, "windows-" + app + "-prefix.json");
     if (!doc.is_object() || !doc.contains("version") || doc["version"] != 1 || !doc.contains("app") ||
         doc["app"] != app) {
         return {};
@@ -333,6 +337,18 @@ json server_agent_request(json req, bool anthropic, const std::string & director
     }
     const auto app = app_of(req, anthropic);
     if (app.empty()) {
+        if (!anthropic) {
+            auto doc = read_profile_json(directory, "windows-desktop-profile.json");
+            std::vector<server_desktop_passage> desktop;
+            if (doc.is_object()) {
+                try {
+                    desktop = server_desktop_profile(doc);
+                } catch (const json::exception &) {
+                    // A malformed companion leaves the regular Responses conversion available.
+                }
+            }
+            return server_chat_convert_responses_to_chatcmpl(req, desktop);
+        }
         return convert(req);
     }
     auto profile = read_profile(directory, app);
