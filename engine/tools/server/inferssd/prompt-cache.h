@@ -2,17 +2,85 @@
 #pragma once
 
 #include "../server-common.h"
+#include "../server-ssd-reservation.h"
 #include "common.h"
 #include "llama.h"
 #include "platform/file.h"
 
 #include <algorithm>
+#include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <list>
+#include <mutex>
+#include <new>
 #include <optional>
 #include <string>
+#include <thread>
+#include <type_traits>
 #include <unordered_map>
+#include <utility>
 #include <vector>
+
+// Host memory for the bytes of a state or a checkpoint: tens or hundreds of MiB, read back from the device or copied
+// whole. A plain vector zeroes them first, which faults in every 4 KiB page: 38 ms of the 43 ms that reading back a
+// 62.8 MiB checkpoint took on an RTX 5090, where the copy itself takes 5 ms. These are not zeroed (whatever fills them
+// writes them all). A block of at least 2 MiB freed is kept for the next of its size: a request drops the checkpoints
+// of the slot's last prompt and takes new ones of the same size, which then go into pages that are there already
+// instead of fresh ones the kernel faults in and zeroes. The server releases what is left once no slot is processing.
+// On Linux such a block is a mapping of its own with transparent huge pages advised, for the first one of a size.
+void * server_state_bytes_allocate(size_t bytes);
+void   server_state_bytes_free(void * p, size_t bytes) noexcept;
+// releases the blocks kept for reuse; returns their bytes
+size_t server_state_bytes_release() noexcept;
+// A thread whose freed blocks go back to the system instead of waiting for reuse (the writer of
+// server_prompt_cache::fill_kept, which frees its states while the server sleeps).
+void   server_state_bytes_no_reuse_on_this_thread() noexcept;
+// Host memory for bytes of a state: the blocks kept for reuse are memory the server can give back, so a reservation
+// the budget refuses is tried again once they are released.
+server_ssd_reservation server_state_reserve(llama_context * ctx, size_t bytes);
+
+template <typename T>
+struct server_state_allocator {
+    using value_type = T;
+
+    server_state_allocator() noexcept = default;
+    template <typename U>
+    server_state_allocator(const server_state_allocator<U> &) noexcept {}
+
+    T * allocate(size_t n) {
+        return static_cast<T *>(server_state_bytes_allocate(n * sizeof(T)));
+    }
+    void deallocate(T * p, size_t n) noexcept {
+        server_state_bytes_free(p, n * sizeof(T));
+    }
+    // default initialization: a resize leaves the bytes as they are
+    template <typename U>
+    void construct(U * p) noexcept(std::is_nothrow_default_constructible<U>::value) {
+        ::new (static_cast<void *>(p)) U;
+    }
+    template <typename U, typename... Args>
+    void construct(U * p, Args &&... args) {
+        ::new (static_cast<void *>(p)) U(std::forward<Args>(args)...);
+    }
+};
+
+template <typename T, typename U>
+bool operator==(const server_state_allocator<T> &, const server_state_allocator<U> &) noexcept { return true; }
+template <typename T, typename U>
+bool operator!=(const server_state_allocator<T> &, const server_state_allocator<U> &) noexcept { return false; }
+
+using server_state_bytes = std::vector<uint8_t, server_state_allocator<uint8_t>>;
+
+// A request the server is reading, rendering or answering: the prompt cache adds a kept checkpoint to a file
+// (server_prompt_cache::fill_kept) only while there is none and no slot is processing. Each response of the HTTP
+// routes holds one.
+struct server_request_in_flight {
+    server_request_in_flight() noexcept;
+    ~server_request_in_flight();
+    server_request_in_flight(const server_request_in_flight &)             = delete;
+    server_request_in_flight & operator=(const server_request_in_flight &) = delete;
+};
 
 struct server_prompt_checkpoint {
     llama_pos pos_min;
@@ -20,11 +88,22 @@ struct server_prompt_checkpoint {
 
     int64_t n_tokens;
 
-    std::vector<uint8_t> data;
+    server_state_bytes data;
 
     // a checkpoint of a prompt the cache keeps on disk has its data in the prompt's file instead
     size_t file_offset = 0;
     size_t file_size   = 0;
+
+    // A slot's checkpoint at a state the memory kept inside a batch (llama_state_seq_keep_at). It has no data while
+    // the memory holds it (in_memory()), and gets them when the slot restores it, from the memory while the memory
+    // still has it (llama_state_seq_can_save_at). A save leaves it out, so that it writes what it writes without the
+    // memory's kept state; the file of a prefix the slot keeps gets it afterwards, while the server is idle
+    // (server_prompt_cache::fill_kept).
+    bool kept = false;
+
+    bool in_memory() const {
+        return kept && data.empty();
+    }
 
     size_t size() const {
         return data.empty() ? file_size : data.size();
@@ -41,13 +120,14 @@ struct server_prompt_checkpoint {
         data.clear();
         file_offset = 0;
         file_size   = 0;
+        kept        = false;
     }
 };
 
 struct server_prompt {
     server_tokens tokens;
 
-    std::vector<uint8_t> data;
+    server_state_bytes data;
 
     std::list<server_prompt_checkpoint> checkpoints;
 
@@ -114,12 +194,14 @@ int64_t server_prompt_reuse_full(
 // the environment Claude's apps send, up to the date that ends it or else the user's words), whose states go to the
 // prompt cache, and the branch points inside them, where the prompt of another user or setup is likely to part from
 // this one (where a group of tools ends, where the data in the user's context starts), which the slot keeps
-// checkpoints at when the memory can save an earlier state after a batch, and the states kept in the prompt cache
-// carry. 0 for none.
+// checkpoints at when the memory can save an earlier state after a batch (a memory that cannot, a recurrent one, keeps
+// those in the user's context inside the batch when it can: llama_state_seq_keep_at), and the states kept in the
+// prompt cache carry. 0 for none.
 struct server_prompt_points {
     int64_t              n_shared  = 0;
     int64_t              n_context = 0;
-    std::vector<int64_t> branch; // sorted, each inside the shared or the context prefix
+    std::vector<int64_t> branch;         // sorted, each inside the shared or the context prefix
+    std::vector<int64_t> context_branch; // those of branch in the user's context (where its data starts), sorted
 
     // every point, sorted
     std::vector<int64_t> all() const {
@@ -146,6 +228,17 @@ struct server_prompt_points {
         return at(n_shared) || at(n_context);
     }
 
+    // the first branch point in the user's context in (n0, n1), the tokens of a batch past its first: where a memory
+    // that cannot save an earlier state keeps one inside the batch; 0 for none
+    int64_t context_branch_in(int64_t n0, int64_t n1) const {
+        for (const int64_t n : context_branch) {
+            if (n > n0 && n < n1) {
+                return n;
+            }
+        }
+        return 0;
+    }
+
     // The prompt's tokens [n_before, replaced_end) became others, delta more (server_tokens_reuse_text): a point after
     // them moves with them, one inside them is lost.
     void replaced(int64_t n_before, int64_t replaced_end, int64_t delta) {
@@ -158,10 +251,12 @@ struct server_prompt_points {
         };
         move(n_shared);
         move(n_context);
-        for (int64_t & n : branch) {
-            move(n);
+        for (auto * points : { &branch, &context_branch }) {
+            for (int64_t & n : *points) {
+                move(n);
+            }
+            points->erase(std::remove(points->begin(), points->end(), 0), points->end());
         }
-        branch.erase(std::remove(branch.begin(), branch.end(), 0), branch.end());
     }
 };
 
@@ -179,7 +274,8 @@ inline bool server_prompt_save_before_switch(float f_keep, common_context_seq_rm
 // n_prompt tokens, so that a checkpoint can be taken there. It stops at the end of the shared and of the context prefix
 // and 4 tokens before the end of the prompt (the generation prompt may be rendered differently in the next turn). It
 // does not stop at the branch points: each stop reads the model's weights once more, a cost every new prompt pays for
-// a state that serves only some later ones; a memory that can save an earlier state keeps them after the batch.
+// a state that serves only some later ones; a memory that can save an earlier state keeps them after the batch, and a
+// recurrent one keeps those in the user's context inside it when it can (llama_state_seq_keep_at).
 inline bool server_prompt_batch_stops(int64_t n_done, int64_t n_prompt, const server_prompt_points & points,
                                       int64_t n_batch) {
     const int64_t n_end = n_prompt - std::min<int64_t>(n_batch, 4);
@@ -242,6 +338,8 @@ struct server_prompt_cache {
         this->limit_size   = 1024ull*1024ull*(limit_size_mib < 0 ? 0 : limit_size_mib);
         this->limit_tokens = limit_tokens;
     }
+    // completes the file it is adding a kept checkpoint to (fill_kept)
+    ~server_prompt_cache();
 
     // Keep the prompts in files under `dir` instead of in memory. They outlive the server: prompts saved by a server
     // with the same fingerprint (model file, build) are found again on start, other files are removed. Loading a
@@ -269,6 +367,7 @@ struct server_prompt_cache {
     size_t limit_tokens = 0;
 
     std::string dir;
+    int         dir_lock = -1;   // held while the cache has the directory (ssd::platform::lock_exclusive)
     std::string fingerprint;
 
     std::string prefix_dir;
@@ -283,13 +382,15 @@ struct server_prompt_cache {
     // The older states of the same conversation go (server_prompt_supersedes): a conversation whose history is
     // rendered or sent differently from one turn to the next leaves states that no later prompt extends.
     // The state is the current one (current = true) or the one the sequence had after prompt.tokens, which needs a
-    // memory that can save an earlier state (llama_state_seq_can_save_at).
+    // memory that can save an earlier state (llama_state_seq_can_save_at). A checkpoint at a state the memory kept is
+    // left out; the file of a prefix the slot keeps (with_kept) gets it later, while the server is idle (fill_kept).
     void save(
             const server_prompt        & prompt,
             bool                         current,
             llama_context              * ctx,
             int32_t                      id_slot,
-            common_context_seq_rm_type   seq_rm_type);
+            common_context_seq_rm_type   seq_rm_type,
+            bool                         with_kept = false);
 
     // Load into the slot the cached state that lets it skip the most of `tokens_new`, if that is more than
     // `n_reuse_slot`, the number of tokens the slot can already reuse.
@@ -303,7 +404,46 @@ struct server_prompt_cache {
 
     void update();
 
+    // A file of a prefix the slot keeps is saved as any other, without the checkpoint at the state the memory kept;
+    // the file can get it afterwards. Once the slot's request is done, this takes that state from the memory (a
+    // checkpoint the slot already took into host memory is copied at the save), and a writer thread, only while the
+    // server is idle (set_idle), writes the file with the checkpoint under another name and syncs it. If the cache
+    // still has the file as it saved it, the writer gives the new file its name, the index takes its layout and size,
+    // and the cache drops what its limits no longer hold, as after any save; the state goes with the writer's work.
+    // One state waits for the writer: a newer one takes the place of one it has not added. A state the memory no
+    // longer has (an operation changed the sequence before it) is not added, and the file stays as saved in every
+    // case but the last step. Call it for a slot once its request is done or before the slot takes another task, and
+    // for every slot (id_slot -1) before asking the memory to keep another state.
+    void fill_kept(llama_context * ctx, int32_t id_slot);
+
+    // whether no slot is processing: the writer of fill_kept works only while none is and no request is in flight
+    // (server_request_in_flight); a stopping cache completes its file
+    void set_idle(bool idle);
+
 private:
+    struct kept_file {
+        server_prompt      entry;           // the file as the cache saved it
+        ssd::platform::file_identity version; // and which file that is (server_prompt_same_file)
+        int32_t            id_slot  = -1;
+        server_prompt_checkpoint checkpoint; // the kept state's place (pos_min, pos_max, n_tokens)
+        size_t             size   = 0;
+        server_state_bytes data;            // the state, taken from the memory
+        std::string        tmp;             // the file with the checkpoint, so far
+        bool               taken     = false; // data holds the state
+        bool               abandoned = false; // a newer state took its place, or the cache removed the file
+    };
+    std::list<kept_file>    kept_files;     // the writer erases one once it is done with it
+    std::mutex              kept_mutex;     // after index_mutex, where both are taken
+    std::condition_variable kept_cv;
+    std::thread             kept_writer;
+    bool                    kept_stop  = false;
+    bool                    kept_idle  = true;
+    uint64_t                kept_count = 0;
+    // the index (states) and its limits: the public calls and the writer's last step take it
+    mutable std::recursive_mutex index_mutex;
+    void write_kept();     // the writer thread
+    bool add_kept(kept_file & kept, std::unique_lock<std::mutex> & lock); // the writer's work on one file
+
     friend struct server_prompt_cache_testing; // Explicit metadata-only unit fixture; no production admission shortcut.
     // the cached prompt that lets the slot skip the most of tokens_new, if more than n_reuse_slot (end() if none),
     // with the checkpoint it starts from (nullptr for its whole state) and the tokens it lets the slot skip

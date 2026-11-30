@@ -279,6 +279,11 @@ def test_scope_fresh_exact_owned_unit(tmp_path):
         owned.scope_command(resolution(scope), replace(p, platform="darwin"))
 
 
+def test_linux_without_a_scope_runs_in_the_cgroup_it_starts_in(tmp_path):
+    # As in a container: no systemd unit; the worker checks that cgroup's own limits.
+    assert owned.scope_command(resolution(()), policy(tmp_path, "linux")) == ([], None)
+
+
 def test_loader_environment_only_restored_for_server():
     env = {
         "PATH": "/fixture/bin",
