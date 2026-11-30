@@ -469,6 +469,9 @@ public:
 
     ggml_tensor * self_k_rot = nullptr;
 
+    // Bound used by the graph, not a claim about the next ubatch's cache.
+    uint32_t sparse_raw_key_bound = 0;
+
     const llama_cparams cparams;
 
     const llama_kv_cache_dsv4_raw_context * mctx;

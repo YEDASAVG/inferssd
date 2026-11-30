@@ -258,6 +258,7 @@ public:
 
     uint32_t get_n_kv() const;
     uint32_t get_n_write() const;
+    uint32_t causal_swa_key_bound(const llama_ubatch & ubatch) const;
 
     ggml_tensor * get_k(ggml_context * ctx, int32_t il) const;
     ggml_tensor * cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il) const;

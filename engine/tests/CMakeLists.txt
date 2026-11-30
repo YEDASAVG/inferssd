@@ -1008,6 +1008,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_test(test-llama-archs NAME test-dsv41-engram-layouts ARGS --engram-layouts -s 42)
     llama_test(test-llama-archs NAME test-dsv41-prefill-tail ARGS --prefill-tail -s 42)
     inferssd_ci_test(test-llama-archs test-dsv41-prefill-tail)
+    llama_test(test-llama-archs NAME test-dsv41-sparse-bound ARGS --dsv41-sparse-bound -s 42)
+    inferssd_ci_test(test-llama-archs test-dsv41-sparse-bound)
     llama_test(test-llama-archs NAME test-llama-archs-dense-ssd ARGS --dense-ssd -s 42)
     # On the hosted macOS runner's paravirtual GPU it aborts on a MUL_MAT the Metal backend does not encode.
     if (NOT APPLE)

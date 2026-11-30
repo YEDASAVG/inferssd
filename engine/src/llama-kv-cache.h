@@ -234,6 +234,10 @@ public:
 
     uint32_t get_n_kv(const slot_info & sinfo) const;
 
+    // Upper bound for standard causal SWA over the current physical cells of
+    // one sequence. Zero means no bound is available.
+    uint32_t causal_swa_key_bound(llama_seq_id seq_id, uint32_t n_kv) const;
+
     // get views of the current state of the cache
     ggml_tensor * get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
     ggml_tensor * get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;

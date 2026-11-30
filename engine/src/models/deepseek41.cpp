@@ -1152,8 +1152,8 @@ ggml_tensor * llm_build_deepseek41::build_attention_v41(
     ggml_tensor * kq_mask = ggml_concat(ctx0, raw_mask, comp_mask, 0);
     cb(kq_mask, "kq_mask", il);
 
-    const int64_t n_kv_max = top_k_mask
-        ? std::min<int64_t>(raw_mask->ne[0], hparams.n_swa) + n_top_k
+    const int64_t n_kv_max = top_k_mask && raw.sparse_raw_key_bound > 0
+        ? int64_t(raw.sparse_raw_key_bound) + n_top_k
         : 0;
 
     out = build_attn_mha(q, k_all, k_all, nullptr, kq_mask, layer.attn_sinks,

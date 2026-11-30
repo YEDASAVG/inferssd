@@ -835,6 +835,10 @@ bool llm_graph_input_dsv4::can_reuse(const llm_graph_params & params) {
 
     const auto * raw_ctx = mctx->get_raw();
     inp_raw->mctx = raw_ctx;
+    const auto & cp = params.cparams;
+    const uint32_t raw_bound = cp.finite_mask_sparse_fa && cp.flash_attn && cp.causal_attn
+        ? raw_ctx->causal_swa_key_bound(params.ubatch) : 0;
+    res &= inp_raw->sparse_raw_key_bound == raw_bound;
 
     if (inp_raw->self_k_idxs && inp_raw->self_k_idxs->buffer) {
         res &= inp_raw->self_k_idxs->ne[0] == raw_ctx->get_n_write();
@@ -3241,6 +3245,9 @@ llm_graph_input_dsv4 * llm_graph_context::build_inp_dsv4() const {
     const auto * raw_ctx  = mctx_cur->get_raw();
 
     auto inp_raw = std::make_unique<llm_graph_input_dsv4_raw>(cparams, raw_ctx);
+    if (cparams.finite_mask_sparse_fa && cparams.flash_attn && cparams.causal_attn) {
+        inp_raw->sparse_raw_key_bound = raw_ctx->causal_swa_key_bound(ubatch);
+    }
 
     const int64_t n_stream = mctx_cur->get_csa_plan(ubatch).n_stream;
 

@@ -1878,6 +1878,49 @@ void llama_kv_cache::set_input_k_shift(ggml_tensor * dst) const {
     }
 }
 
+uint32_t llama_kv_cache::causal_swa_key_bound(llama_seq_id seq_id, uint32_t n_kv) const {
+    if (swa_type != LLAMA_SWA_TYPE_STANDARD || n_swa == 0 ||
+            int64_t(n_swa) + 32 >= INT32_MAX || n_kv == 0 ||
+            seq_id < 0 || size_t(seq_id) >= seq_to_stream.size()) {
+        return 0;
+    }
+
+    const auto & cells = v_cells.at(seq_to_stream[seq_id]);
+    if (n_kv > cells.size()) {
+        return 0;
+    }
+
+    std::vector<llama_pos> positions;
+    positions.reserve(n_kv);
+    for (uint32_t i = 0; i < n_kv; ++i) {
+        if (!cells.is_empty(i) && cells.seq_has(i, seq_id)) {
+            const auto pos = cells.pos_get(i);
+            // The raw mask's row-copy shortcut uses pos + n_swa + 32.
+            if (pos < 0 || int64_t(pos) + n_swa + 32 > INT32_MAX) {
+                return 0;
+            }
+            positions.push_back(pos);
+        }
+    }
+    if (!std::is_sorted(positions.begin(), positions.end())) {
+        std::sort(positions.begin(), positions.end());
+    }
+
+    // Count cells, not distinct positions. Any causal mask row keeps only
+    // positions in [query - (n_swa - 1), query]; the most populated such
+    // interval bounds all rows, irrespective of query order or graph reuse.
+    // Keep at least the usual unique-position bound so short decodes do not
+    // resize the graph whenever they add an ordinary cache cell.
+    uint32_t bound = std::min(n_kv, n_swa);
+    for (size_t first = 0, last = 0; last < positions.size(); ++last) {
+        while (int64_t(positions[last]) - positions[first] >= n_swa) {
+            ++first;
+        }
+        bound = std::max(bound, uint32_t(last - first + 1));
+    }
+    return bound;
+}
+
 struct args_set_input_kq_mask {
     const llama_hparams & hparams;
     const llama_ubatch  * ubatch;

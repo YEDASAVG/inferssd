@@ -1687,6 +1687,16 @@ uint32_t llama_kv_cache_dsv4_raw_context::get_n_kv() const {
     return n_kv;
 }
 
+uint32_t llama_kv_cache_dsv4_raw_context::causal_swa_key_bound(const llama_ubatch & ubatch) const {
+    // A reserve graph has no live ubatch. Only use the bound after the same
+    // cache metadata used by set_input_kq_mask has been staged for execution.
+    if (!precompute_swa || ubatch.n_seqs_unq != 1 || ubatch.n_pos != 1 ||
+            !ubatch.seq_id_unq || sinfos_read[i_next].n_stream() != 1) {
+        return 0;
+    }
+    return kv_swa->causal_swa_key_bound(ubatch.seq_id_unq[0], n_kv);
+}
+
 uint32_t llama_kv_cache_dsv4_raw_context::get_n_write() const {
     if (ubatches_write.empty()) {
         return 0;

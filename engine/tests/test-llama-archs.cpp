@@ -2,6 +2,7 @@
 #include "log.h"
 #include "ggml-backend.h"
 #include "ggml.h"
+#include "ggml-impl.h"
 #include "gguf.h"
 #include "ggml-cpp.h"
 #include "llama.h"
@@ -1973,6 +1974,98 @@ static int test_engram_layouts(const size_t seed, const ggml_log_level log_level
 }
 
 
+static int test_dsv41_sparse_bound(const size_t seed) {
+    auto require = [](bool ok, const char * message) {
+        if (!ok) { throw std::runtime_error(message); }
+    };
+    gguf_context_ptr metadata = get_gguf_ctx(LLM_ARCH_DEEPSEEK41, true, 256);
+    const LLM_KV kv(LLM_ARCH_DEEPSEEK41);
+    const std::vector<uint32_t> ratios = {0, 0, 1, 1, 1, 1};
+    gguf_set_arr_data(metadata.get(), kv(LLM_KV_ATTENTION_COMPRESS_RATIOS).c_str(),
+            GGUF_TYPE_UINT32, ratios.data(), ratios.size());
+    gguf_set_val_u32(metadata.get(), kv(LLM_KV_ATTENTION_SLIDING_WINDOW).c_str(), 8);
+    auto holder = get_model_and_ctx(metadata.get(), nullptr, seed, {});
+    holder.second.reset();
+    const auto & model = *holder.first;
+    require(model.hparams.n_swa == 8 && model.hparams.indexer_top_k == 8, "wrong test window or top-k");
+
+    struct mask_trace {
+        int n_ops = 0;
+        int n_hints = 0;
+        int64_t max_finite = 0;
+        bool invalid_hint = false;
+    };
+    auto trace_cb = [](ggml_tensor * t, bool ask, void * data) {
+        const auto * mask = t->src[3];
+        if (t->op != GGML_OP_FLASH_ATTN_EXT || !mask || mask->op != GGML_OP_CONCAT) {
+            return false;
+        }
+        if (ask) { return true; }
+        auto & trace = *static_cast<mask_trace *>(data);
+        ++trace.n_ops;
+        const auto bound = ggml_get_op_params_i32(t, 4);
+        trace.n_hints += bound > 0;
+        if (mask->type != GGML_TYPE_F16 || !ggml_is_contiguous(mask)) {
+            trace.invalid_hint = true;
+            return true;
+        }
+        std::vector<ggml_fp16_t> values(ggml_nelements(mask));
+        ggml_backend_tensor_get(mask, values.data(), 0, ggml_nbytes(mask));
+        for (int64_t row = 0; row < ggml_nrows(mask); ++row) {
+            int64_t finite = 0;
+            for (int64_t col = 0; col < mask->ne[0]; ++col) {
+                finite += std::isfinite(ggml_fp16_to_fp32(values[row*mask->ne[0] + col]));
+            }
+            trace.max_finite = std::max(trace.max_finite, finite);
+            trace.invalid_hint |= bound > 0 && finite > bound;
+        }
+        return true;
+    };
+
+    // Real model graphs, including already cached entries, rather than a
+    // manually manufactured FLASH_ATTN_EXT op with an assumed valid hint.
+    for (int variant = 0; variant < 3; ++variant) {
+        const bool causal = variant != 1;
+        const bool repeated = variant == 2;
+        mask_trace trace;
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx = 256;
+        cp.n_batch = cp.n_ubatch = 128;
+        cp.n_threads = cp.n_threads_batch = 1;
+        cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        cp.cb_eval = trace_cb;
+        cp.cb_eval_user_data = &trace;
+        llama_context_ptr ctx(new llama_context(model, cp, false));
+        require(bool(ctx) && ctx->get_cparams().flash_attn, "could not enable flash attention");
+        llama_set_causal_attn(ctx.get(), causal);
+        llama_batch batch = llama_batch_init(128, 0, 1);
+        const int tokens = repeated ? 112 : 96;
+        for (int i = 0; i < tokens; ++i) {
+            common_batch_add(batch, (i*7 + 3) % 128, std::min(i, 95), {0}, i == tokens - 1);
+        }
+        auto run = [&](bool expected_hint, bool exceed_old_bound, const char * label) {
+            trace = {};
+            require(llama_decode(ctx.get(), batch) == 0, "DeepSeek test decode failed");
+            require(llama_get_logits_ith(ctx.get(), -1) != nullptr, "missing test logits");
+            printf("DeepSeek sparse bound: %s, %d ops, %d hints, max finite %" PRId64 "\n",
+                    label, trace.n_ops, trace.n_hints, trace.max_finite);
+            require(trace.n_ops > 0 && !trace.invalid_hint, "unsafe sparse bound in executed graph");
+            require((trace.n_hints > 0) == expected_hint, "wrong sparse bound eligibility");
+            require(!exceed_old_bound || trace.max_finite > 16, "regression input did not exceed the old bound");
+        };
+        run(causal, variant != 0, causal ? (repeated ? "repeated prefill" : "ordinary prefill") : "noncausal prefill");
+        if (repeated) {
+            for (int i = 96; i <= 97; ++i) {
+                common_batch_clear(batch);
+                common_batch_add(batch, (i*11 + 1) % 128, i, {0}, true);
+                run(true, true, "ordinary decode with repeated cached positions");
+            }
+        }
+        llama_batch_free(batch);
+    }
+    return 0;
+}
+
 // Bounded replay exercises the real graph with shared ratio-1 keys, MXFP4
 // experts, an engram after the source, and both fresh and reused top-k masks.
 static int test_prefill_tail(const size_t seed) {
@@ -2192,6 +2285,7 @@ int main(int argc, char ** argv) {
     bool engram_layouts = false;
     bool dense_ssd = false;
     bool prefill_tail = false;
+    bool dsv41_sparse_bound = false;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--kv-grow") == 0) {
@@ -2208,6 +2302,10 @@ int main(int argc, char ** argv) {
         }
         if (strcmp(argv[i], "--prefill-tail") == 0) {
             prefill_tail = true;
+            continue;
+        }
+        if (strcmp(argv[i], "--dsv41-sparse-bound") == 0) {
+            dsv41_sparse_bound = true;
             continue;
         }
         if (strcmp(argv[i], "--dense-ssd") == 0) {
@@ -2265,6 +2363,9 @@ int main(int argc, char ** argv) {
         }
         if (prefill_tail) {
             return test_prefill_tail(seed);
+        }
+        if (dsv41_sparse_bound) {
+            return test_dsv41_sparse_bound(seed);
         }
         if (dense_ssd) {
             return test_dense_ssd(seed, log_level);
