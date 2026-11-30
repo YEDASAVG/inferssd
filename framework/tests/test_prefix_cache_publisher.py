@@ -495,3 +495,40 @@ def test_upgrade_populated_catalog_with_omitted_disabled_options(
         entries.write_text(json.dumps([item]))
         with pytest.raises(SystemExit, match=error):
             publisher.main()
+
+
+@pytest.mark.parametrize("same_digest", [True, False])
+@pytest.mark.parametrize("indent", [None, 2])
+def test_shared_profile_fits_native_reader_limit(publisher, tmp_path, same_digest, indent):
+    def encode(profile):
+        return json.dumps(
+            profile, indent=indent, separators=(",", ":") if indent is None else None
+        ).encode()
+
+    limit = 512 * 1024
+    doc = {
+        "version": 1,
+        "app": "claude-desktop",
+        "base": ["a" * 65536] * 7 + [""],
+        "context": [],
+        "canonical_tool_order": True,
+    }
+    doc["base"][-1] = "b" * (limit - len(encode({**doc, "compact_tool_schemas": False})))
+    path = tmp_path / "profile.json"
+    rows = []
+    for flag, prompt in (
+        ("compact_tool_schemas", b"first"),
+        ("portable_tool_paths", b"first" if same_digest else b"second"),
+    ):
+        row = dict(published_entry(prompt), app=doc["app"])
+        path.write_bytes(encode({**doc, flag: False}))
+        row["agent_profile"] = publisher.agent_profile(path, row)
+        rows.append(row)
+
+    retained = publisher.merged(rows[:1], rows[1:])
+    assert len(retained) == (1 if same_digest else 2)
+    shared = retained[0]["agent_profile"]
+    assert all(row["agent_profile"] == shared for row in retained)
+    assert {k: shared[k] for k in doc} == doc
+    assert not shared.get("compact_tool_schemas") and not shared.get("portable_tool_paths")
+    assert len(encode(shared)) <= limit

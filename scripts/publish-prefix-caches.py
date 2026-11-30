@@ -42,6 +42,7 @@ MAGIC, VERSION = 0x4643504C, 1
 FINGERPRINT = "prefix-cache 1|"
 BASE_PROVENANCE = "|adapter-cache=1"
 KEEP_APP_VERSIONS = 2
+MAX_PROFILE_BYTES = 512 * 1024
 LEGACY_REGISTRY = "engine/tools/server/inferssd/prompt-cache-legacy.inc"
 
 
@@ -115,7 +116,7 @@ def tool_layout_options(path: Path, profile: dict, app: str) -> dict:
 
 def desktop_profile(path: Path, item: dict) -> dict:
     """A reviewed public glossary, shared by both reasoning variants of the Windows Desktop pack."""
-    if item["os"] != "windows" or item["app"] != "chatgpt-desktop" or path.stat().st_size > 512 * 1024:
+    if item["os"] != "windows" or item["app"] != "chatgpt-desktop" or path.stat().st_size > MAX_PROFILE_BYTES:
         fail(f"{path}: expected a Windows ChatGPT Desktop glossary under 512 KiB")
     profile = json.loads(path.read_text(encoding="utf-8"))
     fields = {
@@ -153,7 +154,7 @@ AGENT_PROFILE_APPS = {"codex", "claude-code", "claude-desktop"}
 
 
 def agent_profile(path: Path, item: dict) -> dict:
-    if item["os"] != "windows" or item["app"] not in AGENT_PROFILE_APPS or path.stat().st_size > 512 * 1024:
+    if item["os"] != "windows" or item["app"] not in AGENT_PROFILE_APPS or path.stat().st_size > MAX_PROFILE_BYTES:
         fail(f"{path}: expected a Windows agent prefix profile under 512 KiB")
     doc = json.loads(path.read_text(encoding="utf-8"))
     if (not isinstance(doc, dict) or type(doc.get("version")) is not int or doc["version"] != 1
@@ -187,6 +188,16 @@ def layout_key(profile: dict | None) -> str | None:
     return json.dumps(layout, sort_keys=True, separators=(",", ":"))
 
 
+def update_companion(shared: dict, other: dict) -> None:
+    # Equivalent profiles can differ only in their explicit false options. If neither spelling
+    # contains the other, their union can exceed the native reader's limit even when both fit.
+    if shared.keys() - other.keys() and other.keys() - shared.keys():
+        combined = {**shared, **other}
+        if len(json.dumps(combined, indent=2).encode("utf-8")) > MAX_PROFILE_BYTES:
+            return  # Keep the existing reviewed spelling.
+    shared.update(other)
+
+
 def merged(current: list[dict], new: list[dict]) -> list[dict]:
     files = [dict(entry) for entry in current]
     for entry in new:
@@ -199,7 +210,8 @@ def merged(current: list[dict], new: list[dict]) -> list[dict]:
                 if layout_key(same.get(field)) != layout_key(entry.get(field)):
                     fail("the same prefix cache cannot use two profiles")
                 if entry.get(field) is not None:
-                    same[field] = {**same[field], **entry[field]}
+                    same[field] = same[field].copy()
+                    update_companion(same[field], entry[field])
             same["engines"] = sorted(set(same["engines"]) | set(entry["engines"]))
     kept = []
     for entry in files:
@@ -219,9 +231,9 @@ def merged(current: list[dict], new: list[dict]) -> list[dict]:
             if profiles.setdefault(key, layout) != layout:
                 fail("conflicting profiles for cache variants installed together")
         if profile is not None:
-            # Emit one spelling for equivalent layouts, retaining any explicit false flags.
+            # Emit one spelling for equivalent layouts across all retained variants.
             shared = companions.setdefault((entry["os"], entry["model"], entry["app"], layout), {})
-            shared.update(profile)
+            update_companion(shared, profile)
             entry[field] = shared
     return kept
 
