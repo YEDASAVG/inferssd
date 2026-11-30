@@ -467,25 +467,6 @@ if (TARGET ggml-ssd-host)
     inferssd_ci_test(test-ssd-cache-lease test-ssd-cache-lease)
 endif()
 
-# The GPU backend's grouped expert products and prefill engine against the CPU.
-# On Windows ggml-cuda.dll does not export these internal symbols: use a static
-# test build instead of exporting production internals. Both tests need an
-# owned GPU; run them explicitly, not in hosted ctest.
-if (TARGET ggml-cpu AND TARGET ssd-vram-tier
-        AND (CMAKE_SYSTEM_NAME STREQUAL "Linux" OR (WIN32 AND NOT BUILD_SHARED_LIBS AND NOT GGML_BACKEND_DL)))
-    add_executable(test-ssd-vram-mm ssd/test-ssd-vram-mm.cpp)
-    target_compile_features(test-ssd-vram-mm PRIVATE cxx_std_17)
-    target_include_directories(test-ssd-vram-mm PRIVATE ../ggml/src/ggml-cuda/ssd)
-    target_link_libraries(test-ssd-vram-mm PRIVATE ggml-cpu ggml-base ssd-vram-tier-gpu)
-    add_executable(test-ssd-vram-group ssd/test-ssd-vram-group.cpp)
-    target_compile_features(test-ssd-vram-group PRIVATE cxx_std_17)
-    target_include_directories(test-ssd-vram-group PRIVATE ../ggml/src ../ggml/src/ggml-cpu
-        ../ggml/src/ggml-cuda/ssd ../vendor)
-    target_link_libraries(test-ssd-vram-group PRIVATE ggml-ssd-host ggml-ssd-settings ggml-cpu ggml-base
-        ssd-vram-tier-gpu Threads::Threads ${CMAKE_DL_LIBS})
-    add_dependencies(test-ssd-vram-group ssd-vram-tier)
-endif()
-
 # Linux only: the fixed-route oracle (GNU C) and the remaining CUDA VRAM tier fixtures.
 if (TARGET ggml-cpu AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_executable(test-ssd-cpu-fixed-route ssd/test-cpu-fixed-route.cpp ssd/oracle/routed-math.c)
@@ -572,6 +553,26 @@ if (TARGET ggml-cpu AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
         add_test(NAME ssd_dense_stream COMMAND test-ssd-dense-stream)
         set_tests_properties(ssd_dense_stream PROPERTIES LABELS main TIMEOUT 120)
     endif()
+endif()
+
+# The GPU backend's grouped expert products and prefill engine against the CPU.
+# On Windows ggml-cuda.dll does not export these internal symbols: use a static
+# test build instead of exporting production internals. Both tests need an
+# owned GPU; run them explicitly, not in hosted ctest. Define them after the
+# Linux block so HIP inherits the backend's architecture and source language.
+if (TARGET ggml-cpu AND TARGET ssd-vram-tier
+        AND (CMAKE_SYSTEM_NAME STREQUAL "Linux" OR (WIN32 AND NOT BUILD_SHARED_LIBS AND NOT GGML_BACKEND_DL)))
+    add_executable(test-ssd-vram-mm ssd/test-ssd-vram-mm.cpp)
+    target_compile_features(test-ssd-vram-mm PRIVATE cxx_std_17)
+    target_include_directories(test-ssd-vram-mm PRIVATE ../ggml/src/ggml-cuda/ssd)
+    target_link_libraries(test-ssd-vram-mm PRIVATE ggml-cpu ggml-base ssd-vram-tier-gpu)
+    add_executable(test-ssd-vram-group ssd/test-ssd-vram-group.cpp)
+    target_compile_features(test-ssd-vram-group PRIVATE cxx_std_17)
+    target_include_directories(test-ssd-vram-group PRIVATE ../ggml/src ../ggml/src/ggml-cpu
+        ../ggml/src/ggml-cuda/ssd ../vendor)
+    target_link_libraries(test-ssd-vram-group PRIVATE ggml-ssd-host ggml-ssd-settings ggml-cpu ggml-base
+        ssd-vram-tier-gpu Threads::Threads ${CMAKE_DL_LIBS})
+    add_dependencies(test-ssd-vram-group ssd-vram-tier)
 endif()
 
 # The SSD executor on every OS: the CPU sink, grouped prefill, RAM cache and next-layer prefetch,
