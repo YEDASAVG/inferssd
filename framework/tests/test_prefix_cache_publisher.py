@@ -466,3 +466,63 @@ def test_tool_layout_options_in_multivariant_catalog(publisher, tmp_path, monkey
         profile_path.write_text(json.dumps({**profile, field: value}))
         with pytest.raises(SystemExit, match=field):
             publisher.main()
+
+
+def test_upgrade_populated_catalog_with_omitted_disabled_options(
+    publisher, tmp_path, monkeypatch, capsys
+):
+    first = prepare(tmp_path, monkeypatch, PROVENANCE)
+    old_profile = {
+        "version": 1,
+        "app": "claude-desktop",
+        "base": ["A reviewed public instruction for Desktop."],
+        "context": [],
+    }
+    published = dict(published_entry(first), app="claude-desktop", agent_profile=old_profile)
+    other = dict(published_entry(first), model="other.gguf")
+    current = {"schema": publisher.SCHEMA, "files": [published, other]}
+    listing_url = f"{publisher.SERVICE}/config/{publisher.LIST}"
+
+    def read_only(method, url, *_args):
+        assert (method, url) == ("GET", listing_url)
+        return 200, json.dumps(current).encode()
+
+    monkeypatch.setattr(publisher, "call", read_only)
+    profile = {
+        **old_profile,
+        "canonical_tool_order": False,
+        "portable_tool_paths": False,
+        "compact_tool_schemas": False,
+    }
+    profile_file = tmp_path / "profile.json"
+    profile_file.write_text(json.dumps(profile))
+    entries = tmp_path / "entries.json"
+    retry = dict(
+        json.loads(entries.read_text())[0], app="claude-desktop", agent_profile="profile.json"
+    )
+    retry["engines"] = [*published["engines"], *retry["engines"]]
+    second = first + b"public variant"
+    (tmp_path / "other.prompt").write_bytes(second)
+    variant = dict(retry, file="other.prompt")
+    for items in ([retry], [variant], [retry, variant]):
+        entries.write_text(json.dumps(items))
+        publisher.main()
+        rows = json.loads(capsys.readouterr().out.split(f"would write {listing_url}:\n")[1])[
+            "files"
+        ]
+        assert other in rows
+        installed = [row for row in rows if row["app"] == "claude-desktop"]
+        assert all(row["agent_profile"] == profile for row in installed)
+        assert [row["sha256"] for row in installed] == [
+            published["sha256"],
+            *([hashlib.sha256(second).hexdigest()] if variant in items else []),
+        ]
+        assert installed[0]["url"] == published["url"]
+    # Both same-digest retries and distinct co-installed checkpoints still reject a changed layout.
+    profile_file.write_text(json.dumps({**profile, "canonical_tool_order": True}))
+    monkeypatch.setattr(sys, "argv", sys.argv[:-1])
+    monkeypatch.setenv("APP_VERSIONING_TOKEN", "unused")
+    for item, error in ((retry, "same prefix cache"), (variant, "variants installed together")):
+        entries.write_text(json.dumps([item]))
+        with pytest.raises(SystemExit, match=error):
+            publisher.main()
