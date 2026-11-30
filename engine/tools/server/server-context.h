@@ -140,7 +140,8 @@ private:
             const std::vector<raw_buffer> & files,
             task_response_type res_type,
             server_usage_request_ptr usage = nullptr,
-            std::optional<server_tokens> prepared = std::nullopt);
+            std::optional<server_tokens> prepared = std::nullopt,
+            std::optional<server_native_prompt> native_prompt = std::nullopt);
     // the usage record of a request to a counted route, or nullptr when usage events are off
     server_usage_request_ptr begin_usage(const server_http_req & req) const;
     // Runs a counted route with its usage record. A reason it throws is kept on the record before it goes on

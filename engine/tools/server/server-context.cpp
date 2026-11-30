@@ -952,7 +952,7 @@ public:
 
     // A route holds an awake request while consulting the index. Wake can replace both cache and slots.
     size_t reusable_tokens(const server_tokens & tokens) const {
-        if (!prompt_cache || slots.empty() || !params_base.lora_adapters.empty()) {
+        if (!prompt_cache || slots.empty() || !adapter_identities.empty()) {
             return 0;
         }
         return prompt_cache->reusable_tokens(tokens, slots.front().cache_seq_rm_type);
@@ -1623,6 +1623,33 @@ private:
         SLT_INF(slot, "prompt text continues the cached tokens: shared %zu -> %zu of %zu cached tokens, prompt %zu -> %zu tokens\n",
                 n_before, n_after, slot.prompt.tokens.size(), task.tokens.size(), tokens.size());
         task.tokens = server_tokens(tokens, false);
+    }
+
+    void use_native_prompt(server_task & task) {
+        // Compute native conversation/tool checkpoints only on the path that will use them.
+        auto ordinary = std::move(*task.native_prompt);
+        task.native_prompt.reset();
+        std::vector<raw_buffer> files;
+        const json parsed = oaicompat_chat_params_parse(ordinary.body, chat_params, files);
+        GGML_ASSERT(files.empty());
+        task.tokens = std::move(ordinary.tokens);
+        const auto & ids = task.tokens.get_tokens();
+        task.points = server_prompt_points_of(vocab, parsed, ids);
+        task.n_conversation_prefix = task.points.n_shared ?
+                server_prompt_prefix_tokens(vocab, parsed, ids, "conversation_prefix_chars") : 0;
+        auto params = server_task::params_from_json_cmpl(vocab, params_base, get_slot_n_ctx(),
+                                                        params_base.sampling.logit_bias_eog, parsed);
+        params.res_type = task.params.res_type;
+        params.oaicompat_model = task.params.oaicompat_model;
+        params.oaicompat_cmpl_id = task.params.oaicompat_cmpl_id;
+        task.params = std::move(params);
+    }
+
+    // Only the inference queue owns the slot states. Compare the two layouts while it
+    // can also validate the selected slot's actual state after a disk read.
+    size_t remaining_prefill(const server_slot & slot, const server_tokens & tokens) const {
+        const size_t cached = std::min<size_t>(slot.prompt_reuse(tokens), tokens.size() - 1);
+        return tokens.size() - cached;
     }
 
     server_slot * get_available_slot(server_task & task, const server_task_lora & task_lora) {
@@ -2751,7 +2778,32 @@ private:
                         break;
                     }
 
+                    size_t native_remaining = 0;
+                    if (task.native_prompt) {
+                        const auto & ordinary = task.native_prompt->tokens;
+                        native_remaining = ordinary.size() - reusable_tokens(ordinary);
+                        size_t expanded_remaining = task.tokens.size() - reusable_tokens(task.tokens);
+                        for (auto & available : slots) {
+                            if (!available.is_processing() && available.prompt_lora_can_reuse(task_lora)) {
+                                drop_lost_kept_checkpoints(available);
+                                native_remaining = std::min(native_remaining, remaining_prefill(available, ordinary));
+                                expanded_remaining = std::min(expanded_remaining, remaining_prefill(available, task.tokens));
+                            }
+                        }
+                        if (id_slot >= 0 || !task_lora.key || !task_lora.key->empty() || expanded_remaining >= native_remaining) {
+                            use_native_prompt(task);
+                        }
+                    }
                     server_slot * slot = id_slot != -1 ? get_slot_by_id(id_slot) : get_available_slot(task, task_lora);
+                    if (slot && !slot->is_processing() && task.native_prompt) {
+                        if (!slot->prompt_lora_can_reuse(task_lora) ||
+                                remaining_prefill(*slot, task.tokens) >= native_remaining) {
+                            use_native_prompt(task);
+                            slot = get_available_slot(task, task_lora);
+                        } else {
+                            task.native_prompt.reset();
+                        }
+                    }
                     if (slot != nullptr && id_slot != -1 && !slot->is_processing() && task_lora.reuse_text &&
                             slot->prompt_lora_can_reuse(task_lora)) {
                         reuse_cached_text(*slot, task);
@@ -4370,7 +4422,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             const std::vector<raw_buffer> & files,
             task_response_type res_type,
             server_usage_request_ptr usage,
-            std::optional<server_tokens> prepared) {
+            std::optional<server_tokens> prepared,
+            std::optional<server_native_prompt> native_prompt) {
     GGML_ASSERT(type == SERVER_TASK_TYPE_COMPLETION || type == SERVER_TASK_TYPE_INFILL);
 
     auto res = create_response();
@@ -4433,6 +4486,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             task.id = rd.get_new_id();
 
             task.tokens = std::move(inputs[i]);
+            task.native_prompt = std::move(native_prompt);
             task.points = points;
             task.n_conversation_prefix = n_conversation_prefix;
             task.params = server_task::params_from_json_cmpl(
@@ -5175,6 +5229,7 @@ void server_routes::init_routes() {
         const json raw = json::parse(req.body);
         json body = server_chat_convert_responses_to_chatcmpl(raw, read_desktop_profile(params.prefix_cache));
         std::optional<server_tokens> prepared;
+        std::optional<server_native_prompt> native_prompt;
         json parsed;
         if (json_value(body, SERVER_DESKTOP_PROFILE, false)) {
             // Decide on token IDs before deriving checkpoints for either layout. Only the selected
@@ -5182,6 +5237,7 @@ void server_routes::init_routes() {
             json native = server_chat_convert_responses_to_chatcmpl(raw);
             auto choose = [&](const json & candidate) {
                 if (ctx_server.mctx || !files.empty() || body.contains("lora") ||
+                        json_value(body, "id_slot", -1) >= 0 || json_value(body, "n", 1) != 1 ||
                         !json_value(body, "cache_prompt", params.cache_prompt)) {
                     return false;
                 }
@@ -5205,6 +5261,7 @@ void server_routes::init_routes() {
                         expanded.size() - hit >= plain.size() - ctx_server.reusable_tokens(plain)) {
                     return false;
                 }
+                native_prompt.emplace(server_native_prompt{std::move(plain), std::move(native)});
                 prepared.emplace(std::move(expanded));
                 return true;
             };
@@ -5217,7 +5274,7 @@ void server_routes::init_routes() {
             parsed = oaicompat_chat_params_parse(body, meta->chat_params, files);
         }
         return handle_completions_impl(req, SERVER_TASK_TYPE_COMPLETION, parsed, files,
-                TASK_RESPONSE_TYPE_OAI_RESP, usage, std::move(prepared));
+                TASK_RESPONSE_TYPE_OAI_RESP, usage, std::move(prepared), std::move(native_prompt));
         });
     };
 
