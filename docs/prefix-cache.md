@@ -128,12 +128,13 @@ last so adding one preserves the references of existing packs. Ordinary inputs n
 canonical instruction bytes to match reviewed passages at line boundaries.
 
 Build the glossary and the producing request from public client defaults. Keep user skills, paths, permissions and
-private tool declarations out of the producing request. Use the same glossary during generation and serving. Set
-`INFERSSD_BUILD_PREFIX_PROFILE=1` only on the offline server that creates the initial checkpoints. Serving compares
-the remaining prefill tokens for the ordinary and profiled renderings using the native cache index. It chooses
-the glossary when that saves prefill and leaves room for the requested reply. Save
-the native checkpoint ending at the first system turn, before the developer context and the first user turn, and
-inspect its decoded tokens before publishing. Changing the rendered glossary requires new checkpoints.
+private tool declarations out of the producing request. Use the same glossary during generation and serving. On Windows, run the one-shot producer with the same model and template settings as serving:
+
+    inferssd-server -m MODEL.gguf --prefix-cache GLOSSARY_DIR --cache-disk EMPTY_STAGING_DIR --build-desktop-prefix public-responses.json
+
+It opens no HTTP listener and prefills only the public system turn. Inspect the staged checkpoint tokens before
+publishing. Serving compares the remaining prefill for both layouts against the active cache. An explicit reply
+budget must fit, and an uncapped reply keeps at least the ordinary layout's available space. Changing the rendered glossary requires new checkpoints.
 
 The shared turn contains the glossary and common tool declarations. The following developer context selects the
 passages that apply, in request order. Local directories, approval settings and additional tools remain request

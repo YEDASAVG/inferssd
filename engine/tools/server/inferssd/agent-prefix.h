@@ -11,4 +11,5 @@ nlohmann::ordered_json server_agent_request(nlohmann::ordered_json request,
                                             const std::string &    directory);
 
 json server_agent_chat_params(const json & request, bool anthropic, const std::string & directory,
-                              const server_chat_params & opt, std::vector<raw_buffer> & files, bool & profiled);
+                              const server_chat_params & opt, std::vector<raw_buffer> & files, bool & profiled,
+                              const std::function<bool(const json &, const json &)> & choose = {});

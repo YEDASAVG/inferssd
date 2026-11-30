@@ -41,6 +41,10 @@ namespace {
 std::atomic<int> server_requests_in_flight{ 0 };
 } // namespace
 
+bool server_request_in_flight::any() noexcept {
+    return server_requests_in_flight.load() != 0;
+}
+
 server_request_in_flight::server_request_in_flight() noexcept {
     server_requests_in_flight.fetch_add(1);
 }

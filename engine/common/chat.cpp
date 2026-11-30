@@ -2155,6 +2155,13 @@ static json common_chat_extra_context() {
 }
 
 
+static void prepare_gemma4_messages(const std::string & src, json & messages) {
+    if (src.find("{#- OpenAI Chat Completions:") == std::string::npos) {
+        LOG_WRN("%s: applying compatibility workarounds for an older Gemma 4 template\n", __func__);
+        workaround::convert_tool_responses_gemma4(messages);
+    }
+}
+
 std::optional<common_chat_params> common_chat_try_specialized_template(
         const common_chat_template &          tmpl,
         const std::string &                   src,
@@ -2237,12 +2244,7 @@ std::optional<common_chat_params> common_chat_try_specialized_template(
 
     // Gemma4 format detection
     if (src.find("'<|tool_call>call:'") != std::string::npos) {
-        if (src.find("{#- OpenAI Chat Completions:") == std::string::npos) {
-            // apply workarounds if using the older gemma4 templates
-            LOG_WRN("%s: detected an outdated gemma4 chat template, applying compatibility workarounds. "
-                    "Consider updating to the official template.\n", __func__);
-            workaround::convert_tool_responses_gemma4(params.messages);
-        }
+        prepare_gemma4_messages(src, params.messages);
         return common_chat_params_init_gemma4(tmpl, params);
     }
 
@@ -2292,6 +2294,22 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
     inferssd::chat::keep_history_stable(src, params.extra_context);
     for (auto el : inputs.chat_template_kwargs) {
         params.extra_context[el.first] = json::parse(el.second);
+    }
+
+    // A Gemma 4 checkpoint probe uses only the bytes before the generation opener.
+    // The caller has identified the format on the full render. A different template may
+    // be selected when the probe removes every tool; fall back to normal rendering then.
+    if (inputs.prompt_only && !inputs.add_generation_prompt && src.find("'<|tool_call>call:'") != std::string::npos) {
+        prepare_gemma4_messages(src, params.messages);
+        params.add_generation_prompt = false;
+        params.parallel_tool_calls = inputs.parallel_tool_calls;
+        if (!inputs.json_schema.empty()) {
+            params.json_schema = json::parse(inputs.json_schema);
+        }
+        common_chat_params probe;
+        probe.prompt = common_chat_template_direct_apply_impl(tmpl, params, std::nullopt, std::nullopt, std::nullopt,
+                &probe.prompt_input_spans);
+        return probe;
     }
 
     // The comparison owns this flag. A same-named template kwarg must not

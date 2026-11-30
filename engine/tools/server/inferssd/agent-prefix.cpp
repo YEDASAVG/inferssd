@@ -416,30 +416,41 @@ json server_agent_request(json req, bool anthropic, const std::string & director
 // A template may drop or shorten either system message. Only use references if both the
 // dictionary and the active instructions survive rendering, in order, before the first user turn.
 json server_agent_chat_params(const json & request, bool anthropic, const std::string & directory,
-                              const server_chat_params & opt, std::vector<raw_buffer> & files, bool & profiled) {
+                              const server_chat_params & opt, std::vector<raw_buffer> & files, bool & profiled,
+                              const std::function<bool(const json &, const json &)> & choose) {
     auto body = server_agent_request(request, anthropic, directory);
     const bool agent = body.contains(SERVER_AGENT_PREFIX_APP);
     profiled = agent || json_value(body, SERVER_DESKTOP_PROFILE, false);
-    if (!agent) {
+    if (!profiled) {
         return oaicompat_chat_params_parse(body, opt, files);
     }
+    bool accepted = true;
+    const auto select = [&](const json & candidate) {
+        accepted = !choose || choose(body, candidate);
+        return accepted;
+    };
     try {
-        auto parsed = oaicompat_chat_params_parse(body, opt, files);
-        const auto & messages = body.at("messages");
-        const auto & glossary = messages.at(0).at("content").get_ref<const std::string &>();
-        const auto & context = messages.at(1).at("content").get_ref<const std::string &>();
-        const auto first = context.find_first_not_of(" \r\n\t");
-        const auto last = context.find_last_not_of(" \r\n\t");
-        const auto start = json_value(parsed, "shared_prefix_chars", size_t(0));
-        const auto end = json_value(parsed, "context_prefix_chars", size_t(0));
-        if (first != std::string::npos && start < end) {
-            const auto length = last - first + 1;
-            const auto & prompt = parsed.at("prompt").get_ref<const std::string &>();
-            const auto pos = prompt.find(context.data() + first, start, length);
-            const auto glossary_length = glossary.find_last_not_of(" \r\n\t") + 1;
-            const auto glossary_pos = prompt.find(glossary.data(), 0, glossary_length);
-            if (pos < end && length <= end - pos && glossary_pos < start && glossary_length <= pos - glossary_pos) {
-                return parsed;
+        auto parsed = oaicompat_chat_params_parse(body, opt, files, true, select);
+        if (accepted && !agent) {
+            return parsed;
+        }
+        if (accepted) {
+            const auto & messages = body.at("messages");
+            const auto & glossary = messages.at(0).at("content").get_ref<const std::string &>();
+            const auto & context = messages.at(1).at("content").get_ref<const std::string &>();
+            const auto first = context.find_first_not_of(" \r\n\t");
+            const auto last = context.find_last_not_of(" \r\n\t");
+            const auto start = json_value(parsed, "shared_prefix_chars", size_t(0));
+            const auto end = json_value(parsed, "context_prefix_chars", size_t(0));
+            if (first != std::string::npos && start < end) {
+                const auto length = last - first + 1;
+                const auto & prompt = parsed.at("prompt").get_ref<const std::string &>();
+                const auto pos = prompt.find(context.data() + first, start, length);
+                const auto glossary_length = glossary.find_last_not_of(" \r\n\t") + 1;
+                const auto glossary_pos = prompt.find(glossary.data(), 0, glossary_length);
+                if (pos < end && length <= end - pos && glossary_pos < start && glossary_length <= pos - glossary_pos) {
+                    return parsed;
+                }
             }
         }
     } catch (const std::exception &) {

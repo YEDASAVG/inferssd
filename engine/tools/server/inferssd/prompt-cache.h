@@ -76,6 +76,7 @@ using server_state_bytes = std::vector<uint8_t, server_state_allocator<uint8_t>>
 // (server_prompt_cache::fill_kept) only while there is none and no slot is processing. Each response of the HTTP
 // routes holds one.
 struct server_request_in_flight {
+    static bool any() noexcept;
     server_request_in_flight() noexcept;
     ~server_request_in_flight();
     server_request_in_flight(const server_request_in_flight &)             = delete;
