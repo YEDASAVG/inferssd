@@ -3,6 +3,8 @@
 
 #include <cstddef>
 
+struct ggml_backend_device;
+
 namespace ssd {
 namespace store { struct source_view; }
 namespace gpu { struct provider_v1; }
@@ -23,5 +25,6 @@ struct runtime_services {
     const store::source_view * source = nullptr;
     void * gpu_transport = nullptr;
     size_t gpu_reserve_bytes = 0;
+    ggml_backend_device * bound_gpu_device = nullptr;
 };
 }  // namespace ssd

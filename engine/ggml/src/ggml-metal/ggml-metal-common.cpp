@@ -116,6 +116,60 @@ bool ggml_metal_op_mul_mat_use_mma(const struct ggml_tensor * op) {
         src1->nb[0] == sizeof(float) && src1->nb[1] % 16 == 0 && src1->nb[2] % 16 == 0 && src1->nb[3] % 16 == 0;
 }
 
+bool ggml_metal_op_is_ssd_indexed_bf16(const struct ggml_tensor * op) {
+    return op->op == GGML_OP_MUL_MAT && strcmp(op->name,"ssd.indexed_raw_bf16_expert_mul_mat") == 0;
+}
+
+bool ggml_metal_op_is_ssd_raw_bf16(const struct ggml_tensor * op) {
+    return (op->op == GGML_OP_MUL_MAT && strcmp(op->name,"ssd.raw_bf16_expert_mul_mat") == 0) ||
+        ggml_metal_op_is_ssd_indexed_bf16(op);
+}
+
+bool ggml_metal_op_ssd_raw_bf16_supported(const struct ggml_tensor * op) {
+    const auto * a = op->src[0];
+    const auto * b = op->src[1];
+    const auto * indices = op->src[2];
+    const bool indexed = ggml_metal_op_is_ssd_indexed_bf16(op);
+    if (!ggml_metal_op_is_ssd_raw_bf16(op) || !a || !b || !a->view_src ||
+            a->op != GGML_OP_TRANSPOSE || a->type != GGML_TYPE_BF16 ||
+            (b->type != GGML_TYPE_F32 && (b->type != GGML_TYPE_BF16 || a->ne[0] != 256)) ||
+            op->type != GGML_TYPE_F32 ||
+            a->ne[2] != 1 || a->ne[3] != 1 || b->ne[2] != 1 || b->ne[3] != 1 ||
+            op->ne[1] <= GGML_METAL_MMA_ROWS_MAX || !ggml_is_contiguous(b)) {
+        return false;
+    }
+    if (indexed ? (!indices || indices->type != GGML_TYPE_I32 || !ggml_is_contiguous(indices) ||
+                    indices->ne[0] != op->ne[1] || indices->ne[1] != 1 || indices->ne[2] != 1 ||
+                    indices->ne[3] != 1 || b->view_src || b->type != GGML_TYPE_BF16 ||
+                    b->ne[1] <= 0 || b->ne[1] > INT32_MAX || a->ne[0] != 256)
+                : (indices || op->ne[1] != b->ne[1])) {
+        return false;
+    }
+    const auto * raw = a->view_src;
+    const int64_t k = a->ne[0], m = a->ne[1];
+    return ((k==256 && m==1280) || (k==1280 && m==256)) &&
+        a->nb[0] == size_t(m)*sizeof(ggml_bf16_t) && a->nb[1] == sizeof(ggml_bf16_t) &&
+        !a->view_offs && !raw->view_src && raw->type == GGML_TYPE_BF16 &&
+        raw->ne[0] == m && raw->ne[1] == k && raw->ne[2] == 1 && raw->ne[3] == 1 &&
+        ggml_is_contiguous(raw) && b->ne[0] == k && op->ne[0] == m &&
+        op->ne[2] == 1 && op->ne[3] == 1 && ggml_is_contiguous(op);
+}
+
+bool ggml_metal_op_ssd_packed_bf16_supported(const struct ggml_tensor * op) {
+    const auto * a = op->src[0];
+    const auto * b = op->src[1];
+    if (!a || !b || b->type != GGML_TYPE_BF16) { return false; }
+    if (ggml_metal_op_is_ssd_raw_bf16(op)) {
+        return ggml_metal_op_ssd_raw_bf16_supported(op);
+    }
+    return op->op == GGML_OP_MUL_MAT && strcmp(op->name,"ssd.packed_bf16_expert_mul_mat") == 0 &&
+        a->type == GGML_TYPE_BF16 && a->ne[0] == 256 && a->ne[1] == 1280 && a->ne[2] == 1 && a->ne[3] == 1 &&
+        b->ne[0] == 256 && b->ne[1] > GGML_METAL_MMA_ROWS_MAX && b->ne[2] == 1 && b->ne[3] == 1 &&
+        op->type == GGML_TYPE_F32 && op->ne[0] == 1280 && op->ne[1] == b->ne[1] &&
+        op->ne[2] == 1 && op->ne[3] == 1 &&
+        ggml_is_contiguous(a) && ggml_is_contiguous(b) && ggml_is_contiguous(op);
+}
+
 // represents a memory range (i.e. an interval from a starting address p0 to an ending address p1 in a given buffer pb)
 // the type indicates whether it is a source range (i.e. ops read data from it) or a destination range (i.e. ops write data to it)
 struct ggml_mem_range {

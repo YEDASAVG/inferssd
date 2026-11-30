@@ -399,6 +399,9 @@ extern "C" {
     GGML_API void ggml_backend_sched_set_ssd_runtime(ggml_backend_sched_t sched,
         const struct ggml_backend_sched_ssd_hooks * hooks, void * userdata);
 
+    // Request-scoped SSD diagnostic for a resident prefix independent of the preceding custom split.
+    GGML_API void ggml_backend_sched_set_ssd_resident_prefix(ggml_backend_sched_t sched, bool overlap, bool audit);
+
     // Reset all assignments and allocators - must be called before changing the node backends or allocating a new graph.
     // This in effect deallocates all tensors that were previously allocated and leaves them with dangling pointers.
     // The correct way to use this API is to discard the deallocated tensors and create new ones.

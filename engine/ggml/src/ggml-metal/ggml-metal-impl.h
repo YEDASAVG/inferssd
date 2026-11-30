@@ -451,6 +451,7 @@ typedef struct {
     int32_t  ne1;
     int16_t  r2;
     int16_t  r3;
+    int32_t src1_rows;
 } ggml_metal_kargs_mul_mm;
 
 typedef struct {

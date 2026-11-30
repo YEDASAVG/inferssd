@@ -7108,7 +7108,36 @@ static size_t ggml_backend_cuda_buffer_get_committed(ggml_backend_buffer_t buffe
     return ctx->growable ? ctx->growable->committed() : ggml_backend_buffer_get_size(buffer);
 }
 
+// Optional same-build observation, not a new provider or allocator.
+// The exact native device buffer uses checked cudaMemcpyAsync followed by
+// cudaStreamSynchronize in the existing blocking set_tensor callback.
+static int ggml_backend_cuda_ssd_resident_window_store_v1(ggml_backend_t backend, ggml_backend_buffer_type_t buft) {
+    if (!backend || !buft || !ggml_backend_is_cuda(backend)) { return 0; }
+    const auto * ctx = (ggml_backend_cuda_context *)backend->context;
+    return buft == ggml_backend_get_default_buffer_type(backend) &&
+        buft == ggml_backend_cuda_buffer_type(ctx->device) ? 3 : 0;
+}
+static bool ggml_backend_cuda_ssd_resident_window_refs_v1(ggml_backend_t backend) {
+    if (!backend || !ggml_backend_is_cuda(backend)) { return false; }
+    // The caller already ran normal scheduler sync (CUDA_CHECK stream sync).
+    // A capture/metadata entry may retain old weight addresses even after sync.
+    // No eviction here: dedicated context's existing graph-cache phase close
+    // must remove every such entry or the resident release stays HOLD.
+#ifdef USE_CUDA_GRAPH
+    const auto * ctx = (ggml_backend_cuda_context *)backend->context;
+    return ctx->cuda_graphs.empty() && ctx->cuda_graph_keys_by_uid.empty() && ctx->graph_cache_phase == 0;
+#else
+    return true;
+#endif
+}
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
+    if (strcmp(name, "ggml_backend_ssd_resident_window_store_v1") == 0) {
+        return (void *)ggml_backend_cuda_ssd_resident_window_store_v1;
+    }
+    if (strcmp(name, "ggml_backend_ssd_resident_window_refs_v1") == 0) {
+        return (void *)ggml_backend_cuda_ssd_resident_window_refs_v1;
+    }
     GGML_UNUSED(reg);
     if (strcmp(name, "ggml_backend_dev_buffer_type_growable") == 0) {
         return (void *)ggml_backend_cuda_device_buffer_type_growable;

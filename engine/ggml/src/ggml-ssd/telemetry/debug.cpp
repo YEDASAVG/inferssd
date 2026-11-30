@@ -28,9 +28,14 @@ result<debug_channels> read_debug_environment() noexcept {
                 out.mrc = true;
             } else if (channel == "ledger") {
                 out.ledger = true;
+            } else if (channel == "main_intervals") {
+                out.main_intervals = true;
             } else {
                 return { {}, status::invalid, "unknown INFERSSD_DEBUG channel " + channel };
             }
+        }
+        if (out.main_intervals && (out.profile || out.trace)) {
+            return { {}, status::invalid, "main_intervals is a separate no-eval observer; do not combine with trace/profile" };
         }
         return { std::move(out), status::ok, {} };
     } catch (const std::bad_alloc &) {

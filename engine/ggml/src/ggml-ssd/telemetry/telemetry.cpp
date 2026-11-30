@@ -131,7 +131,14 @@ result<void> writer::event(const std::string & name, const std::string & payload
                                  (parsed.value.object.empty() ? "" : "," + body) + "}\n";
         // One mutex protects a complete line and its sequence. Flush errors are
         // reported while the runtime still owns the writer and can fail its arm.
-        if (std::fwrite(line.data(), 1, line.size(), stream_) != line.size() || std::fflush(stream_) != 0) {
+        if (private_spool_) {
+            if (line.size() > private_spool_capacity_ - private_spool_size_) {
+                failed_ = true;
+                return { status::resource, "private telemetry spool exhausted; no mid-run write" };
+            }
+            std::memcpy(private_spool_.get() + private_spool_size_, line.data(), line.size());
+            private_spool_size_ += line.size();
+        } else if (std::fwrite(line.data(), 1, line.size(), stream_) != line.size() || std::fflush(stream_) != 0) {
             failed_ = true;
             return { status::io, "telemetry write/flush failed" };
         }
@@ -152,11 +159,74 @@ result<void> writer::settings(const ssd::settings::snapshot & values) noexcept {
     return event("ssd.settings", payload.value);
 }
 
+result<void> writer::start_private_spool(
+        std::unique_ptr<char[]> buffer, size_t capacity) noexcept {
+    try {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (failed_ || private_spool_started_ || !buffer || !capacity || !stream_) {
+            return { status::invalid, "invalid private telemetry spool start" };
+        }
+        private_spool_ = std::move(buffer);
+        private_spool_capacity_ = capacity;
+        private_spool_started_ = true;
+        return {};
+    } catch (const std::exception & e) {
+        return { status::io, e.what() };
+    }
+}
+
+result<void> writer::commit_private_spool_after_drain() noexcept {
+    try {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (failed_ || !private_spool_ || !stream_) {
+            return { status::invalid, "invalid private telemetry spool terminal commit" };
+        }
+        if ((private_spool_size_ &&
+                std::fwrite(private_spool_.get(), 1, private_spool_size_, stream_) != private_spool_size_) ||
+                std::fflush(stream_) != 0) {
+            failed_ = true;
+            return { status::io, "private telemetry spool commit/flush failed" };
+        }
+        private_spool_.reset();
+        private_spool_capacity_ = private_spool_size_ = 0;
+        return {};
+    } catch (const std::exception & e) {
+        return { status::io, e.what() };
+    }
+}
+
+result<void> writer::check_provider_startup() noexcept {
+    try {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (failed_ || !stream_ || std::ferror(stream_)) {
+            return { status::io, "telemetry stream previously failed" };
+        }
+        if (private_spool_) {
+            // The stream was checked on ordinary writes before an owned spool
+            // began. Only the explicit checked terminal drain may write it now.
+            if (!private_spool_started_ || private_spool_size_ >= private_spool_capacity_) {
+                return { status::resource, "private telemetry spool unavailable at provider startup" };
+            }
+            return {};
+        }
+        if (std::fflush(stream_) != 0) {
+            failed_ = true;
+            return { status::io, "telemetry flush failed" };
+        }
+        return {};
+    } catch (const std::exception & error) {
+        return { status::io, error.what() };
+    }
+}
+
 result<void> writer::flush() noexcept {
     try {
         std::lock_guard<std::mutex> lock(mutex_);
         if (failed_) {
             return { status::io, "telemetry stream previously failed" };
+        }
+        if (private_spool_) {
+            return { status::invalid, "private telemetry flush requires native terminal drain" };
         }
         if (std::fflush(stream_) != 0) {
             failed_ = true;

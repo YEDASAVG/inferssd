@@ -5,6 +5,7 @@
 #include "ggml-backend-impl.h"
 
 #include "ggml-metal-device.h"
+#include "ggml-metal-exact-upper.h"
 #include "ggml-metal-context.h"
 #include "ggml-metal-ops.h"
 
@@ -791,6 +792,7 @@ static ggml_backend_buffer_t ggml_backend_metal_device_buffer_mapped_transient(g
     ggml_metal_device_t ctx_dev = (ggml_metal_device_t)dev->context;
 
     ggml_metal_buffer_t res = ggml_metal_buffer_map_ext(ctx_dev, ptr, size, max_tensor_size, false);
+    if (!res) { return nullptr; }
 
     const ggml_metal_device_props * props_dev = ggml_metal_device_get_props(ctx_dev);
 
@@ -972,8 +974,31 @@ static size_t ggml_backend_metal_buffer_get_committed(ggml_backend_buffer_t buff
     return ggml_metal_buffer_is_growable(ctx) ? ggml_metal_buffer_get_committed(ctx) : ggml_backend_buffer_get_size(buffer);
 }
 
+// Metal shared buffers use real host addresses for alias checks, while their
+// is_host policy remains false to preserve the normal backend copy path.
+static bool ggml_backend_metal_ssd_mapped_range(ggml_backend_buffer_t buffer, uintptr_t address, size_t length) {
+    if (!buffer || buffer->iface.free_buffer != ggml_backend_metal_buffer_shared_free_buffer || !buffer->context) {
+        return false;
+    }
+    const auto context = (ggml_metal_buffer_t) buffer->context;
+    if (!ggml_metal_buffer_is_shared(context)) {
+        return false;
+    }
+    const uintptr_t base = reinterpret_cast<uintptr_t>(ggml_metal_buffer_get_base(context));
+    const size_t capacity = ggml_backend_metal_buffer_get_committed(buffer);
+    return base && address >= base && length && length <= capacity && address - base <= capacity - length;
+}
+
 static bool ggml_backend_metal_ssd_graph_times(ggml_backend_t backend, double * active, double * scheduled, double * queued) {
     return ggml_metal_graph_times((ggml_metal_t) backend->context, active, scheduled, queued);
+}
+
+static bool ggml_backend_metal_ssd_main_intervals_begin(ggml_backend_t backend, struct ggml_ssd_main_receipt * out) {
+    return ggml_metal_main_intervals_begin((ggml_metal_t) backend->context, out);
+}
+
+static void ggml_backend_metal_ssd_main_intervals_end(ggml_backend_t backend, struct ggml_ssd_main_receipt * out) {
+    ggml_metal_main_intervals_end((ggml_metal_t) backend->context, out);
 }
 
 static size_t ggml_backend_metal_ssd_transformed_weight_alignment(ggml_backend_t backend, ggml_type type) {
@@ -983,7 +1008,51 @@ static size_t ggml_backend_metal_ssd_transformed_weight_alignment(ggml_backend_t
     return type == GGML_TYPE_BF16 && ggml_backend_metal_device_shares_host_memory(ggml_backend_get_device(backend)) ? 8 : 0;
 }
 
+// Optional same-build native resident-window observation. Do not classify
+// a private Metal blit as checked success: it waits but does not return error
+// status. Only the exact default shared-buffer identity uses blocking memcpy.
+static int ggml_backend_metal_ssd_resident_window_store_v1(ggml_backend_t backend, ggml_backend_buffer_type_t buft) {
+    if (!backend || !buft || !ggml_backend_is_metal(backend)) { return 0; }
+    auto * dev = ggml_backend_get_device(backend);
+    auto ctx_dev = (ggml_metal_device_t) dev->context;
+    const auto * props = ggml_metal_device_get_props(ctx_dev);
+    return props->use_shared_buffers && buft == ggml_backend_get_default_buffer_type(backend) &&
+        buft == ggml_backend_metal_buffer_type_shared(props->device) ? 2 : 0;
+}
+static bool ggml_backend_metal_ssd_resident_window_refs_v1(ggml_backend_t backend) {
+    if (!backend || !ggml_backend_is_metal(backend)) { return false; }
+    // Called after the existing full scheduler sync; false on a command error
+    // or missing timing/status. Existing Metal graph path has no replay cache.
+    double active = 0, scheduled = 0, queued = 0;
+    return ggml_metal_graph_times((ggml_metal_t) backend->context, &active, &scheduled, &queued) && active > 0;
+}
+
+static void * ggml_backend_metal_exact_upper_create(ggml_backend_dev_t device) {
+    return device ? ggml_metal_exact_upper_create(static_cast<ggml_metal_device_t>(device->context)) : nullptr;
+}
+
+static const ssd_exact_upper_api_v1 * ggml_backend_metal_exact_upper_api() {
+    static const ssd_exact_upper_api_v1 api = {
+        GGML_METAL_EXACT_UPPER_WORKSPACE,
+        ggml_backend_metal_exact_upper_create,
+        ggml_metal_exact_upper_destroy,
+        ggml_metal_exact_upper_input,
+        ggml_metal_exact_upper_submit,
+        ggml_metal_exact_upper_collect,
+    };
+    return &api;
+}
+
 static void * ggml_backend_metal_get_proc_address(ggml_backend_reg_t reg, const char * name) {
+    if (strcmp(name, "ggml_backend_ssd_exact_upper_v1") == 0) {
+        return (void *)ggml_backend_metal_exact_upper_api;
+    }
+    if (strcmp(name, "ggml_backend_ssd_resident_window_store_v1") == 0) {
+        return (void *)ggml_backend_metal_ssd_resident_window_store_v1;
+    }
+    if (strcmp(name, "ggml_backend_ssd_resident_window_refs_v1") == 0) {
+        return (void *)ggml_backend_metal_ssd_resident_window_refs_v1;
+    }
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_metal_get_features;
     }
@@ -992,6 +1061,12 @@ static void * ggml_backend_metal_get_proc_address(ggml_backend_reg_t reg, const 
     }
     if (strcmp(name, "ggml_backend_ssd_graph_times") == 0) {
         return (void *)ggml_backend_metal_ssd_graph_times;
+    }
+    if (strcmp(name, "ggml_backend_ssd_main_intervals_begin_v2") == 0) {
+        return (void *)ggml_backend_metal_ssd_main_intervals_begin;
+    }
+    if (strcmp(name, "ggml_backend_ssd_main_intervals_end_v2") == 0) {
+        return (void *)ggml_backend_metal_ssd_main_intervals_end;
     }
     if (strcmp(name, "ggml_backend_ssd_transformed_weight_alignment") == 0) {
         return (void *)ggml_backend_metal_ssd_transformed_weight_alignment;
@@ -1010,6 +1085,9 @@ static void * ggml_backend_metal_get_proc_address(ggml_backend_reg_t reg, const 
     }
     if (strcmp(name, "ggml_backend_ssd_dev_buffer_from_host_ptr") == 0) {
         return (void *)ggml_backend_metal_device_buffer_mapped_transient;
+    }
+    if (strcmp(name, "ggml_backend_ssd_mapped_range_v1") == 0) {
+        return (void *)ggml_backend_metal_ssd_mapped_range;
     }
 
     return NULL;

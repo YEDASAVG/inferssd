@@ -3,6 +3,14 @@ include("../cmake/common.cmake")
 
 add_compile_definitions(GGML_SCHED_MAX_COPIES=${GGML_SCHED_MAX_COPIES})
 
+set(GGML_SSD_MAGI2_WARM_CONTROL_HEADER "" CACHE FILEPATH "Local generated MAGI-2 fixed-work replay fixture")
+if (GGML_SSD_MAGI2_WARM_CONTROL_HEADER)
+    if (NOT APPLE OR NOT EXISTS "${GGML_SSD_MAGI2_WARM_CONTROL_HEADER}")
+        message(FATAL_ERROR "MAGI-2 fixed-work replay requires a local generated header on macOS")
+    endif()
+    add_compile_definitions(SSD_MAGI2_WARM_CONTROL_HEADER="${GGML_SSD_MAGI2_WARM_CONTROL_HEADER}")
+endif()
+
 # enable libstdc++ assertions for debug builds
 if (CMAKE_SYSTEM_NAME MATCHES "Linux")
     add_compile_definitions($<$<CONFIG:Debug>:_GLIBCXX_ASSERTIONS>)

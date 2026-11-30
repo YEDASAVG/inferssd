@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include "magi2-resident-gate-up.h"
 #include "ssd/cpu-runtime.h"
 #include "ssd/head-router.h"
 
@@ -26,16 +27,16 @@ inline ggml_tensor * routed_linear_bf16(ggml_context * ctx, ggml_tensor * weight
     return ggml_cast(ctx, ggml_mul_mat(ctx, weight, f32), GGML_TYPE_BF16);
 }
 
-inline ggml_tensor * routed_interleaved_swiglu7(ggml_context * ctx, ggml_tensor * fused) {
-    const int64_t inner = fused->ne[0] / 2, rows = fused->ne[1];
-    auto * f = ggml_cast(ctx, fused, GGML_TYPE_F32);
-    auto * pair = ggml_reshape_3d(ctx, f, 2, inner, rows);
-    auto * gate = ggml_view_3d(ctx, pair, 1, inner, rows, pair->nb[1], pair->nb[2], 0);
-    auto * up = ggml_view_3d(ctx, pair, 1, inner, rows, pair->nb[1], pair->nb[2], pair->nb[0]);
-    gate = ggml_reshape_2d(ctx, ggml_cont(ctx, gate), inner, rows);
-    up = ggml_reshape_2d(ctx, ggml_cont(ctx, up), inner, rows);
-    return ggml_cast(ctx, ggml_swiglu_oai(ctx, gate, up, 1.702f, 7.0f), GGML_TYPE_BF16);
-}
+// Owned full-original proof only. All pointers borrow one current graph.
+struct routed_resident_branch_view {
+    ggml_tensor * up_weight, * down_weight, * up_bf16, * glu_bf16, * down_bf16;
+};
+struct routed_resident_full40_witness {
+    bool planar = false;
+    std::array<routed_resident_branch_view,4> branches{};
+    ggml_tensor * expert_root = nullptr;
+    ggml_tensor * resident_root = nullptr;
+};
 
 inline ggml_tensor * routed_add_bf16(ggml_context * ctx, ggml_tensor * a, ggml_tensor * b) {
     return ggml_cast(ctx, ggml_add(ctx, ggml_cast(ctx, a, GGML_TYPE_F32), ggml_cast(ctx, b, GGML_TYPE_F32)), GGML_TYPE_BF16);
@@ -48,7 +49,7 @@ inline ggml_tensor * build_routed_ffn(
         ggml_context * ctx, ggml_backend_sched_t scheduler, ggml_backend_t cpu,
         std::vector<std::unique_ptr<llama_ssd_cpu_sink_node>> & owned, llama_ssd_cpu_sink_runtime & runtime,
         int32_t layer, ggml_tensor * states, const std::array<int64_t, 3> & counts, const routed_ffn_weights & w,
-        llama_ssd::head_routes * observed_routes = nullptr) {
+        llama_ssd::head_routes * observed_routes = nullptr, routed_resident_full40_witness * witness = nullptr) {
     constexpr int modalities = 3;
     const auto & geometry = *runtime.layout.abi();
     const auto * rg = w.router_gate;
@@ -99,8 +100,14 @@ inline ggml_tensor * build_routed_ffn(
     ggml_set_name(experts->view_src ? experts->view_src : experts, "magi2.phase.shared_ssd_experts");
     auto * merged = routed_linear_bf16(ctx, w.merge, ggml_reshape_2d(ctx,
         ggml_cast(ctx, experts, GGML_TYPE_BF16), routed_width, rows));
-    auto * common = routed_linear_bf16(ctx, w.shared_down,
-        routed_interleaved_swiglu7(ctx, routed_linear_bf16(ctx, w.shared_up_gate, normed)));
+    const auto resident_branch=[&](size_t group, ggml_tensor * up, ggml_tensor * down, ggml_tensor * in) {
+        auto * up_bf16 = routed_linear_bf16(ctx, up, in);
+        auto * glu_bf16 = routed_interleaved_swiglu7(ctx, up_bf16, witness && witness->planar);
+        auto * down_bf16 = routed_linear_bf16(ctx, down, glu_bf16);
+        if (witness) witness->branches[group]={up,down,up_bf16,glu_bf16,down_bf16};
+        return down_bf16;
+    };
+    auto * common = resident_branch(0, w.shared_up_gate, w.shared_down, normed);
     ggml_tensor * modal = nullptr;
     for (int m = 0; m < modalities; ++m) {
         if (!by_modality[m]) { continue; }
@@ -108,10 +115,14 @@ inline ggml_tensor * build_routed_ffn(
             size_t(m) * 2 * modal_inner * w.modality_up_gate->nb[1]);
         auto * down = ggml_view_2d(ctx, w.modality_down, modal_inner, width, w.modality_down->nb[1],
             size_t(m) * width * w.modality_down->nb[1]);
-        auto * out = routed_linear_bf16(ctx, down,
-            routed_interleaved_swiglu7(ctx, routed_linear_bf16(ctx, up, by_modality[m])));
+        auto * out = resident_branch(size_t(m+1), up, down, by_modality[m]);
         modal = modal ? ggml_concat(ctx, modal, out, 1) : out;
     }
-    return routed_add_bf16(ctx, merged, routed_add_bf16(ctx, common, modal));
+    auto * resident = routed_add_bf16(ctx, common, modal);
+    if (witness) {
+        witness->expert_root=experts;
+        witness->resident_root=resident;
+    }
+    return routed_add_bf16(ctx, merged, resident);
 }
 } // namespace llama_magi2

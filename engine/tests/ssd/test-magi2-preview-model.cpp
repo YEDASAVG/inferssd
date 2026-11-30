@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "llama-magi2.h"
+#include "../../src/ssd/magi2-private-lowram-budget.h"
 
 #if defined(LLAMA_MAGI2_TEST_SCHEMA)
 #include "models/magi2-preview-model.h"
 #include "models/magi2-preview-pipeline.h"
 #include "ssd/options.h"
 #include "ssd/cpu-runtime.h"
+#if defined(__APPLE__)
+#include "ggml-ssd/telemetry/same-run-window.h"
+#endif
 #endif
 
 #include "nlohmann/json.hpp"
@@ -14,6 +18,8 @@ extern "C" {
 }
 
 #include <algorithm>
+#include <array>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -29,6 +35,15 @@ extern "C" {
 
 #ifdef __APPLE__
 #include <libproc.h>
+#include <poll.h>
+#include <fcntl.h>
+#include <cerrno>
+#include <cstdlib>
+#include <thread>
+#include <sys/stat.h>
+#if defined(LLAMA_MAGI2_TEST_SCHEMA)
+#include "ggml-ssd/host/ledger-native.h"
+#endif
 #include <sys/resource.h>
 #include <unistd.h>
 #endif
@@ -404,8 +419,254 @@ static native_smoke_conditioning read_native_conditioning(const char * manifest)
     return {std::move(cond), std::move(uncond), sha_hex(bytes.data(), bytes.size())};
 }
 
+#if defined(__APPLE__) && defined(LLAMA_MAGI2_TEST_SCHEMA)
+static void enable_fixed_work_replay(llama_ssd_options & options, bool routed_planar) {
+    require(options.debug.main_intervals && !options.debug.profile && !options.debug.trace,
+            "fixed-work capture requires only the main_intervals observer");
+    auto replay = std::make_shared<ssd::clock_closure::same_run_holder>();
+    static constexpr const char * keys[] = {
+        "INFERSSD_TEST_MTL0_FULL40_FIXED_WORK_V1",
+        "INFERSSD_TEST_MTL0_PIPELINED_EXACT_UPPER_V1",
+        "INFERSSD_TEST_MTL0_REAL_WARM_CONTROL_V1",
+        "INFERSSD_TEST_MTL0_REAL_WARM_CPU_BF16_PAIRS_V1",
+        "INFERSSD_TEST_MTL0_REAL_WARM_CPU_BF16_QUADS_V1",
+        "INFERSSD_TEST_MTL0_REAL_WARM_CPU_BF16_SLOTS_V1",
+        "INFERSSD_TEST_MTL0_REAL_WARM_CPU_CERTIFIED_DOWN_V1",
+        "INFERSSD_TEST_MTL0_REAL_WARM_CPU_EXACT_UPPER_KERNELS_V1",
+        "INFERSSD_TEST_MTL0_REAL_WARM_CPU_EXACT_UPPER_V1",
+        "INFERSSD_TEST_MTL0_REAL_WARM_CPU_SPARSE_BF16_SLOTS_V1",
+        "INFERSSD_TEST_MTL0_REAL_WARM_EARLY_RAW_ACK_V1",
+        "INFERSSD_TEST_MTL0_REAL_WARM_EXPERT_ARENA_GROW_V1",
+        "INFERSSD_TEST_MTL0_REAL_WARM_FIFO_OVERLAP_V1",
+        "INFERSSD_TEST_MTL0_REAL_WARM_FIFO_SIMD_V1",
+        "INFERSSD_TEST_MTL0_REAL_WARM_INDEXED_INPUT_V1",
+        "INFERSSD_TEST_MTL0_REAL_WARM_NATIVE_BF16_INPUT_V1",
+        "INFERSSD_TEST_MTL0_REAL_WARM_PREPACKED_INPUT_V1",
+        "INFERSSD_TEST_MTL0_REAL_WARM_RAW_BF16_V1",
+        "INFERSSD_TEST_MTL0_REAL_WARM_RESIDENT_CUT_AUDIT_V1",
+        "INFERSSD_TEST_MTL0_REAL_WARM_RESIDENT_OVERLAP_V1",
+        "INFERSSD_TEST_MTL0_REAL_WARM_RING_GPU_SLOTS_V1",
+        "INFERSSD_TEST_MTL0_RELEASE_ROUTED_BEFORE_DENSE_TAIL_V1",
+    };
+    for (const char * key : keys) {
+        if (const auto * value = std::getenv(key)) {
+            replay->settings.emplace(key, value);
+        }
+    }
+    if (const auto * fixed = replay->setting("INFERSSD_TEST_MTL0_FULL40_FIXED_WORK_V1")) {
+        require(std::strcmp(fixed, "1") == 0, "invalid fixed-work scope");
+        replay->fixed_work = true;
+    }
+    if (const auto * warm = replay->setting("INFERSSD_TEST_MTL0_REAL_WARM_CONTROL_V1")) {
+        require(std::strcmp(warm, "1") == 0 && replay->fixed_work, "warm tape requires an owned fixed-work replay");
+        replay->warm_control = true;
+    }
+    require(!routed_planar || (replay->warm_control && replay->fixed_work),
+            "routed resident planar requires owned warm matched work");
+    replay->routed_resident_test_planar = routed_planar;
+    options.debug.same_run = std::move(replay);
+}
+
+// Exact privately owned original one-step denoiser, no text or codec.
+static int run_resident_window_full40(const char * model, const char * device, const char * trace,
+        const char * condition_manifest, const char * output_directory, bool routed_planar) {
+    require(std::string(device)=="MTL0","exact physical Metal device only");
+    const auto meta=read_metadata(fs::u8path(model),16u<<20);
+    require(sha_hex(meta.data(),meta.size())=="1ae1259f181e33df1237331a57d7372487b5623757d280918c145f1d7420177c",
+            "window probe requires the pinned original denoiser index");
+    const auto condition=read_native_conditioning(condition_manifest);
+    require(condition.capture_sha256=="b63e6def0a49b439eb0efb98df1b7b3fab9ba346620cad7ac565c2454ac85b3b",
+            "window probe requires retained exact original conditioning");
+    char error[512]{};
+    const llama_ssd_override config[]={{"vram.budget","auto"},{"model.hc_fused","1"},
+        {"prefill.graph_lane_scratch_owners","2"}};
+    std::unique_ptr<llama_ssd_options,decltype(&llama_ssd_options_free)> options(
+        llama_ssd_options_create(nullptr,config,3,trace,error,sizeof(error)),llama_ssd_options_free);
+    require(bool(options),error);
+    enable_fixed_work_replay(*options, routed_planar);
+    size_t nv=0,na=0;
+    require(llama_magi2_preview_latent_sizes(448,256,&nv,&na,error,sizeof(error)),error);
+    std::vector<float> v(nv),a(na),out_v(nv),out_a(na);
+    require(llama_magi2_preview_initialize_noise(448,256,42,{v.data(),v.size()},{a.data(),a.size()},error,sizeof(error)),error);
+    require(sha_hex(v.data(),v.size()*4)=="52fe50b61cc9796f258bedd74bf46842c7d9a278b5d73634ad66861beee13fe5" &&
+            sha_hex(a.data(),a.size()*4)=="9f82809fff8769d747751130e34ab67b7d81f6cfb8acee10384a425612076242" &&
+            sha_hex(condition.positive.data(),condition.positive.size()*4)=="ee4b2dc32c6f643c0e6c096ff80ba374a308aa04f110f5de9d5fcd4b0857855d" &&
+            sha_hex(condition.negative.data(),condition.negative.size()*4)=="21cfe726ea719a1a7dbdd89f0e0d029186908a33e80ca0224f51d9f4ee2b342d",
+            "original tensor hashes differ");
+
+    const llama_magi2_preview_request request{448,256,1,14,429,
+        {v.data(),v.size()},{a.data(),a.size()},
+        {condition.positive.data(),condition.positive.size()},{condition.negative.data(),condition.negative.size()},
+        {out_v.data(),out_v.size()},{out_a.data(),out_a.size()}};
+    int cpu_participants = 6;
+#if defined(__APPLE__)
+    if (const char * literal = std::getenv("INFERSSD_TEST_MTL0_REAL_WARM_CPU_PARTICIPANTS_V1")) {
+        require(routed_planar && (!std::strcmp(literal, "6") || !std::strcmp(literal, "8")),
+                "private original routed trial requires exactly 6 or 8 CPU participants");
+        cpu_participants = literal[0] - '0';
+    }
+#endif
+    const auto begin=std::chrono::steady_clock::now();
+    std::unique_ptr<llama_magi2_preview_session,decltype(&llama_magi2_preview_close)> session(
+        llama_magi2_preview_window_open(model,device,cpu_participants,options.get(),error,sizeof(error)),llama_magi2_preview_close);
+    require(bool(session),error);
+    const auto fixed_us=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-begin).count();
+    std::printf("MAGI2_ROLLING_FULL40_ADAPTERS_FIXED_OPEN us=%lld\n",static_cast<long long>(fixed_us));
+    std::fflush(stdout);
+    llama_magi2_preview_window_receipt r{};
+    require(llama_magi2_preview_window_full_step(session.get(),&request,&r,error,sizeof(error)),error);
+    session.reset();
+    const auto after=process_usage_now();
+
+    uint64_t resident_bytes=r.fixed_read_bytes,resident_chunks=r.fixed_read_calls,expert_roles=0,expert_bytes=0;
+    uint64_t max_native_weight_buffer=0;
+    for (int l=0;l<40;++l) {
+        const bool routed=l>=2 && l<=37;
+        require(r.layer_read_bytes[l]==(routed?213382456ull:682503480ull) &&
+            r.layer_read_calls[l]==(routed?76:184) && r.layer_buffer_bytes[l]>0 &&
+            r.layer_buffer_bytes[l]==r.layer_released_bytes[l] &&
+            r.layer_buffer_bytes[l]<=r.layer_admitted_bytes[l] &&
+            r.layer_pending_before[l]==r.layer_pending_after_publish[l] &&
+            r.layer_pending_before[l]==r.layer_pending_after_release[l] &&
+            bool(r.layer_expert_reads[l])==routed && bool(r.layer_expert_read_bytes[l])==routed &&
+            r.layer_live_footprint_before[l]>0 && r.layer_live_footprint_published[l]>0 &&
+            r.layer_live_footprint_after_graph[l]>0 && r.layer_live_footprint_after_release[l]>0,
+            "actual layer weight/reservations/native source conservation mismatch");
+        resident_bytes+=r.layer_read_bytes[l];resident_chunks+=r.layer_read_calls[l];
+        expert_roles+=r.layer_expert_reads[l];expert_bytes+=r.layer_expert_read_bytes[l];
+        max_native_weight_buffer=std::max(max_native_weight_buffer,r.layer_buffer_bytes[l]);
+    }
+    require(r.fixed_read_bytes==262914112ull && r.fixed_read_calls==70 &&
+            r.fixed_buffer_bytes<=r.fixed_admitted_bytes && resident_bytes==10674696448ull &&
+            resident_chunks==3542 && r.expert_calls==36 && r.expert_reads==expert_roles && r.expert_read_bytes==expert_bytes &&
+            r.peak_live_weight_buffer_bytes==r.fixed_buffer_bytes+max_native_weight_buffer &&
+            after.observed && after.lifetime_peak_footprint>0 &&
+            std::any_of(out_v.begin(),out_v.end(),[](float x){return x!=0;}) &&
+            std::any_of(out_a.begin(),out_a.end(),[](float x){return x!=0;}),
+           "full native read/drain/output proof failed");
+    const auto dir=fs::u8path(output_directory);
+    require(!fs::exists(dir) && fs::create_directory(dir),"refusing to replace full40 private evidence");
+    const auto vid=write_tensor(dir,"video-latent.f32le",out_v,14336,48,"t,h,w,channel");
+    const auto aud=write_tensor(dir,"audio-latent.f32le",out_a,250,64,"time,channel");
+    const auto list=[](const uint64_t (&x)[40]) {return std::vector<uint64_t>(x,x+40);};
+    json result={{"scope","exact physical rolling 448x256 full one step: 40 blocks and native postsolver, denoise only"},
+        {"physical_device",device},{"input_capture_sha256",condition.capture_sha256},{"full_40_completed",true},
+        {"fixed_resident_buffer_bytes",r.fixed_buffer_bytes},{"fixed_load_us",fixed_us},
+        {"native_request_prepare_us",r.request_prepare_us},{"native_denoise_graph_us",r.denoise_graph_us},
+        {"resident_read_bytes",resident_bytes},{"resident_read_calls",resident_chunks},
+        {"requested_cpu_participants",cpu_participants},
+        {"layer_read_bytes",list(r.layer_read_bytes)},{"layer_read_calls",list(r.layer_read_calls)},
+        {"layer_native_weight_admitted",list(r.layer_admitted_bytes)},{"layer_native_weight_buffer",list(r.layer_buffer_bytes)},
+        {"layer_native_weight_released",list(r.layer_released_bytes)},{"layer_graph_and_retire_us",list(r.layer_compute_wall_us)},
+        {"layer_live_footprint_before",list(r.layer_live_footprint_before)},
+        {"layer_live_footprint_published",list(r.layer_live_footprint_published)},
+        {"layer_live_footprint_after_graph",list(r.layer_live_footprint_after_graph)},
+        {"layer_live_footprint_after_release",list(r.layer_live_footprint_after_release)},
+        {"layer_device_free_before",list(r.layer_device_free_before)},
+        {"layer_device_free_after_publish",list(r.layer_device_free_after_publish)},
+        {"layer_device_free_after_release",list(r.layer_device_free_after_release)},
+        {"layer_pending_before",list(r.layer_pending_before)},{"layer_pending_after_publish",list(r.layer_pending_after_publish)},
+        {"layer_pending_after_release",list(r.layer_pending_after_release)},
+        {"layer_main_scheduler_target_bytes",list(r.layer_main_scheduler_target_bytes)},
+        {"layer_main_scheduler_cpu_bytes",list(r.layer_main_scheduler_cpu_bytes)},
+        {"layer_expert_reads",list(r.layer_expert_reads)},{"layer_expert_read_bytes",list(r.layer_expert_read_bytes)},
+        {"device_total_bytes",r.device_total_bytes},{"peak_live_weight_buffer_bytes",r.peak_live_weight_buffer_bytes},
+        {"peak_device_workspace_bytes",r.peak_device_workspace_bytes},
+        {"expert_calls",r.expert_calls},{"expert_reads",r.expert_reads},{"expert_read_bytes",r.expert_read_bytes},
+        {"process_lifetime_peak_bytes",after.lifetime_peak_footprint},
+        {"performance_scored",false},{"video_latent",vid},{"audio_latent",aud}};
+    std::ofstream proof(dir/"full-step-owner-receipt.json",std::ios::out);
+    require(bool(proof<<result.dump(2)<<"\n")&&bool(proof.flush()),"cannot write full native rolling receipt");
+    std::puts("MAGI2_ROLLING_WAVE2_FULL40_NATIVE_PASS full_latents=1 resident_reads=10674696448 resident_calls=3542 owner_drained=1 expert_calls=36 scored=0");
+    return 0;
+}
+
+namespace {
+constexpr uint64_t resident_window_native_footprint_cap=magi2_private_lowram::own_cap;
+int owner_fd(const char * key) {
+    const auto * v=std::getenv(key);
+    require(v && *v,"exact native resident window owner environment is missing");
+    char * end=nullptr;
+    errno=0;
+    const long n=std::strtol(v,&end,10);
+    require(!errno && end && !*end && n>=3 && n<=65535,"invalid native resident window owner descriptor");
+    return int(n);
+}
+bool footprint_fits(uint64_t bytes) { return bytes<=resident_window_native_footprint_cap; }
+int validate_capture_owner() {
+    const int owner=owner_fd("INFERSSD_TEST_WAVE2_FULL40_OWNER_FD");
+    struct stat p{};
+    const auto pr=fcntl(owner,F_GETFL);
+    require(pr>=0 && (pr&O_ACCMODE)==O_RDONLY && fstat(owner,&p)==0 && S_ISFIFO(p.st_mode),
+        "native L3 owner channel is not a readable pipe");
+    return owner;
+}
+void watch_capture_owner(int owner) {
+    uint64_t bytes=0;
+    require(ssd::host::native::process_use(bytes) && footprint_fits(bytes),
+        "unreadable/over-cap native resident window owned-process footprint");
+    std::thread([owner] {
+        pollfd liveness{owner,POLLIN|POLLHUP|POLLERR,0};
+        for (;;) {
+            const auto poll_status=poll(&liveness,1,250);
+            if (poll_status<0 && errno==EINTR) continue;
+            if (poll_status!=0) {
+                constexpr char m[]="MAGI2_RESIDENT_WINDOW_STOP owner lost or invalid\n";
+                (void)write(STDERR_FILENO,m,sizeof(m)-1);
+                std::_Exit(78);
+            }
+            uint64_t bytes=0;
+            if (!ssd::host::native::process_use(bytes) || !footprint_fits(bytes)) {
+                constexpr char m[]="MAGI2_RESIDENT_WINDOW_STOP unreadable/over-cap self footprint\n";
+                (void)write(STDERR_FILENO,m,sizeof(m)-1);
+                std::_Exit(77);
+            }
+        }
+    }).detach();
+}
+} // namespace
+#endif
+
 int main(int argc, char ** argv) {
     try {
+#if defined(__APPLE__) && defined(LLAMA_MAGI2_TEST_SCHEMA)
+        if (argc==2 && !std::strcmp(argv[1],"--window-owner-guard-math")) {
+            require(footprint_fits(resident_window_native_footprint_cap-1) && footprint_fits(magi2_private_lowram::own_cap) &&
+                !footprint_fits(resident_window_native_footprint_cap+1),"resident owner guard boundary mismatch");
+            std::printf("MAGI2_RESIDENT_WINDOW_OWNER_TEST_PASS no_device=1 cap=%llu\n",
+                static_cast<unsigned long long>(resident_window_native_footprint_cap));
+            return 0;
+        }
+        if (argc==2 && !std::strcmp(argv[1],"--window-owner-disconnect-test")) {
+            watch_capture_owner(validate_capture_owner());
+            std::puts("MAGI2_RESIDENT_WINDOW_OWNER_SYNTHETIC_READY no_device=1");
+            std::fflush(stdout);
+            std::this_thread::sleep_for(std::chrono::seconds(3));
+            return 79;
+        }
+#endif
+        if (argc >= 2 && !std::strcmp(argv[1], "--resident-window-width2-full40")) {
+#if defined(__APPLE__) && defined(LLAMA_MAGI2_TEST_SCHEMA)
+            const bool actual = (argc == 7 || (argc == 8 && (!std::strcmp(argv[7], "0") || !std::strcmp(argv[7], "1")))) &&
+                !std::strcmp(argv[3], "MTL0");
+            require(actual, "only the exact physical MTL0 full40 rolling resident owner scope may be exercised");
+            const auto * dbg = std::getenv("INFERSSD_DEBUG");
+            require(dbg && !std::strcmp(dbg, "main_intervals") && !std::getenv("GGML_PROFILE") &&
+                !std::filesystem::exists(argv[4]), "native resident candidate requires no profile and fresh trace");
+            watch_capture_owner(validate_capture_owner());
+            const int status = run_resident_window_full40(argv[2], argv[3], argv[4], argv[5], argv[6],
+                argc == 8 && !std::strcmp(argv[7], "1"));
+            const auto footprint = process_usage_now();
+            require(footprint.observed && footprint_fits(footprint.lifetime_peak_footprint),
+                "terminal resident lifetime footprint unreadable or over cap");
+            std::printf("MAGI2_RESIDENT_WINDOW_NATIVE_OWNER_CLOSED cap=%llu peak=%llu\n",
+                static_cast<unsigned long long>(resident_window_native_footprint_cap),
+                static_cast<unsigned long long>(footprint.lifetime_peak_footprint));
+            return status;
+#else
+            throw std::runtime_error("fixed-work replay requires the macOS shared SSD store");
+#endif
+        }
         if (argc == 13 && std::string(argv[1]) == "--denoise-native-conditioned-av") {
             const auto condition = read_native_conditioning(argv[9]);
             const auto raw_model = read_metadata(fs::u8path(argv[2]), 16u << 20);

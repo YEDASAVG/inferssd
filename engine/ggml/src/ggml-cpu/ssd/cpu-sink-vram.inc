@@ -27,6 +27,7 @@ struct sink_vram {
     bool decode = false, prefill_open = false, async_upload = false, prefill_enabled = false;
     // A tier with no residency table holds nothing across layers: it serves grouped prefill alone, decode never calls it.
     bool prefill_only = false;
+    bool scratch_trial = false;
     bool prefill_job_active = false;
     // The start values of the cost table's lines the sink fits (ggml-ssd/place/layer-plan.h, ssd_place_table) and the fitted
     // lines. Typed place.costs overlays named priors; each calibrated line reports the same names.
@@ -106,6 +107,18 @@ struct sink_vram {
             cost.cpu_fixed_us, cost.cpu_route_us, cost.gpu_fixed_us, cost.gpu_route_us, cost.gpu_host_fixed_us,
             cost.gpu_host_route_us, cost.link_gbps, cost.pageable_gbps, cost.drive_gbps, cost.drive_fixed_us,
             cost.gpu_token_us);
+        if (configuration.production) {
+            const auto * v=configuration.settings.find("prefill.graph_lane_scratch_owners");
+            const auto * width=configuration.settings.integer("prefill.graph_lane_scratch_owners");
+            if (!v || !width || (*width!=0 && *width!=1 && *width!=2 && *width!=8)) {
+                throw std::runtime_error("invalid graph lane scratch owner width (0/1/2/8)");
+            }
+            scratch_trial=v->origin!="default";
+            if (scratch_trial && (!bytes || !configuration.has_gpu || configuration.gpu.residency ||
+                    !configuration.host || !configuration.events)) {
+                throw std::runtime_error("explicit scratch trial requires shared prefill GPU, host ledger and receipt; no fallback");
+            }
+        }
         if (!bytes) { return; }
         if (!ready_first) { throw std::runtime_error("GPU tier requires READY_FIRST=1 for ordered reduction"); }
         if (!configuration.has_gpu) { throw std::runtime_error("GPU provider was not injected; no fallback"); }
@@ -141,6 +154,9 @@ struct sink_vram {
                     !elastic->preload_slots || !elastic->preload || !elastic->reserve_pass) {
                 throw std::runtime_error("GPU tier elastic lifecycle ABI mismatch");
             }
+        }
+        if (scratch_trial && (!elastic || !elastic->reserve_lane_scratch || !prefill_enabled)) {
+            throw std::runtime_error("explicit scratch trial requires versioned graph-lane capability; no fallback");
         }
         if (!prefill_only) {
             // what the tier holds: the next-layer prefetch asks, and the RAM cache, whose copy of such an expert is a backup
@@ -263,10 +279,20 @@ struct sink_vram {
         have_token = decode;
     }
     // A pass's engine buffers, announced before its reads (none without the GPU's grouped prefill).
-    void reserve_accumulate(int tokens, int max_graph_rows) {
-        if (!context || !elastic || !prefill_enabled) { return; }
+    void reserve_accumulate(int tokens, int max_graph_rows, int top1, int top2) {
+        if (!context || !elastic || !prefill_enabled) {
+            if (scratch_trial) { throw std::runtime_error("scratch trial lost pre-read provider"); }
+            return;
+        }
         char error[512] = {};
-        check(elastic->reserve_accumulate(context, tokens, max_graph_rows, error, sizeof(error)), error);
+        if (scratch_trial) {
+            if (!elastic->reserve_lane_scratch || top1<=0 || top2<top1 || max_graph_rows<top2 || max_graph_rows>tokens) {
+                throw std::runtime_error("scratch trial requires actual grouped pre-read row bounds");
+            }
+            check(elastic->reserve_lane_scratch(context,tokens,top1,top2,max_graph_rows,error,sizeof(error)),error);
+        } else {
+            check(elastic->reserve_accumulate(context, tokens, max_graph_rows, error, sizeof(error)), error);
+        }
     }
     // The working memory a pass of `tokens` tokens cannot run without, held at that size while its prompt graph is
     // reserved (ssd_vram_elastic_api reserve_pass).
@@ -552,7 +578,8 @@ struct sink_vram {
     }
     void select_prefill_transient(std::vector<sink_request> & source,
             ssd_cpu_sink_prefill_batch & batch, sink_cache & cache, size_t ssd_staging_limit, size_t ring_slots,
-            const ssd_place_table & table) {
+            const ssd_place_table & table,
+            const ssd::clock_closure::warm_control::layer_descriptor * warm=nullptr) {
         prefill_transient.clear();
         for (auto & request : source) {
             request.vram_transient = false;
@@ -608,6 +635,39 @@ struct sink_vram {
         items = place_items(source, [&](size_t i) { return token_routes[i]; },
             [&](size_t i) { return ram_movable(i) || ssd_movable(i); }, [](size_t) { return false; });
         const auto selected_plan = ssd::place::plan_prefill(input, counted, prefill_in_place);
+#if defined(__APPLE__)
+        if (warm) {
+            using namespace ssd::clock_closure;
+            if (source.size()!=warm->request_count || selected_plan.chosen.size()!=warm->gpu_count ||
+                    !prefill_in_place || batch.gpu_ssd_transient_candidates!=source.size()) {
+                throw std::runtime_error("actual warm router/placement count differs from original witness");
+            }
+            fixed_work::sha256 digest;
+            const auto raw=native_place_capture::bits;
+            for(size_t i=0;i<source.size();++i) {
+                const auto & p=prefill_policy_experts[i];
+                const auto & v=items[i];
+                if (p.id<0 || p.id>=3072 || p.resident || p.ram || p.leased || token_routes[i]!=v.routes ||
+                        !v.read || !v.movable || v.resident || v.needs_slot || raw(v.pending_mb)!=0) {
+                    throw std::runtime_error("actual original warm router/source metadata differs");
+                }
+                const uint8_t flags=uint8_t(16|64|(v.locked?32:0));
+                digest.scalar(uint16_t(i));digest.scalar(uint16_t(p.id));digest.scalar(uint32_t(v.routes));
+                digest.scalar(flags);digest.scalar(uint64_t(p.bytes));digest.scalar(raw(v.mb));digest.scalar(raw(v.mb_early));
+            }
+            const auto actual=digest.finish();
+            if (!std::equal(actual.begin(),actual.end(),warm->planner_sha)) {
+                throw std::runtime_error("exact actual original warm planner input of IDs, routes or source bytes differs");
+            }
+            for(size_t i=0;i<warm->gpu_count;++i) {
+                const auto & chosen=selected_plan.chosen[i];
+                if (chosen.index!=warm->gpu_requests[i] || chosen.source!=SSD_VRAM_PREFILL_TRANSIENT_SSD ||
+                        uint32_t(token_routes[chosen.index])!=warm->gpu_rows[i]) {
+                    throw std::runtime_error("actual typed warmed selector output order/device/rows diverged");
+                }
+            }
+        }
+#endif
         const auto & placed = selected_plan.placed;
         size_t ram_selected = 0, ssd_selected = 0;
         uint64_t ram_selected_routes = 0, ssd_selected_routes = 0;

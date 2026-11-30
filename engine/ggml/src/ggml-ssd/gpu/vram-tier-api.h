@@ -285,7 +285,7 @@ struct ssd_vram_deferred_api {
 // allocator recovery. phase_complete(false) disarms after a successful prefill
 // reserve; phase_complete(true) runs only after the decode graph is reserved
 // and grows best-effort into currently free device memory.
-#define SSD_VRAM_ELASTIC_API_VERSION 9
+#define SSD_VRAM_ELASTIC_API_VERSION 10
 struct ssd_vram_elastic_api {
     uint32_t version, size;   // SSD_VRAM_ELASTIC_API_VERSION
     int (*phase_complete)(void * context, int decode, char * error, size_t error_size);
@@ -311,6 +311,11 @@ struct ssd_vram_elastic_api {
     // instead of a pass that cannot get its memory. Memory a pass can do without (it runs on the CPU then) is not
     // taken here.
     int (*reserve_pass)(void * context, int tokens, char * error, size_t error_size);
+    // Optional explicit scratch-width trial. Exact deduplicated top-1/2/ring
+    // sums, clipped to tokens; only before streamed reads. Unsupported
+    // providers leave null; strict trial refuses rather than using CPU.
+    int (*reserve_lane_scratch)(void * context, int tokens, int top1, int top2, int top_ring,
+                                char * error, size_t error_size);
 };
 // Optional decode extension: the GPU computes experts that sit in host memory (a RAM cache slot or a ring
 // buffer). How depends on the device, and costs2 says which:

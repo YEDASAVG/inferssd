@@ -112,11 +112,14 @@ ggml_tensor * build_preview_block(
         ggml_context * ctx, ggml_backend_sched_t scheduler, ggml_backend_t cpu,
         std::vector<std::unique_ptr<llama_ssd_cpu_sink_node>> & nodes, llama_ssd_cpu_sink_runtime & runtime,
         ggml_tensor * residual, const preview_block_weights & w, const llama_magi2_row_order & order,
-        ggml_tensor * sin, ggml_tensor * cos, const int64_t * offsets, int64_t samples, llama_ssd::head_routes * observed_routes) {
+        ggml_tensor * sin, ggml_tensor * cos, const int64_t * offsets, int64_t samples, llama_ssd::head_routes * observed_routes,
+        routed_resident_full40_witness * witness) {
     if (!residual || residual->type != GGML_TYPE_BF16 || residual->ne[0] != hidden * streams) {
         throw std::invalid_argument("MAGI-2 Preview block needs grouped four-stream BF16 state");
     }
     const bool dense = preview_layer_is_dense(w.layer);
+    if (witness && (dense || w.layer<2 || w.layer>37))
+        throw std::runtime_error("routed resident planar witness escaped L2-L37");
     const auto * hc_fused = runtime.settings.integer("model.hc_fused");
     const bool fused_pre = hc_fused && *hc_fused != 0;
     auto am = llama_magi2_mhc_prepare(ctx, residual, w.mhc_attention, order.counts, streams, fused_pre);
@@ -144,7 +147,7 @@ ggml_tensor * build_preview_block(
         auto rw = w.routed;
         rw.router_gate = ggml_reshape_3d(ctx, rw.router_gate, expert_width, experts_per_head, expert_heads);
         rw.router_bias = ggml_reshape_2d(ctx, rw.router_bias, experts_per_head, expert_heads);
-        mlp = build_routed_ffn(ctx, scheduler, cpu, nodes, runtime, w.layer, mm.input, order.counts, rw, observed_routes);
+        mlp = build_routed_ffn(ctx, scheduler, cpu, nodes, runtime, w.layer, mm.input, order.counts, rw, observed_routes, witness);
     }
     if (mlp) { ggml_set_name(mlp, "magi2.phase.mlp_output"); }
     auto * out = mlp ? llama_magi2_mhc_finish(ctx, state, mlp, mm) : nullptr;

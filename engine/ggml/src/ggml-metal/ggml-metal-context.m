@@ -74,6 +74,13 @@ struct ggml_metal {
     // the last command buffer queued into the Metal queue with operations relevant to the current Metal backend
     id<MTLCommandBuffer> cmd_buf_last;
 
+    // Only the explicitly armed scheduler-main backend points to a receipt.
+    struct ggml_ssd_main_receipt * main_observer;
+    uint16_t main_graph_pending;
+    unsigned main_kind[GGML_METAL_MAX_COMMAND_BUFFERS + 1];
+    unsigned main_phase[GGML_METAL_MAX_COMMAND_BUFFERS + 1];
+    bool main_graph_open;
+
     // abort ggml_metal_graph_compute if callback returns true
     ggml_abort_callback abort_callback;
     void *              abort_callback_data;
@@ -238,6 +245,81 @@ const char * ggml_metal_get_name(ggml_metal_t ctx) {
     return ctx->name;
 }
 
+// Finish at the already completed/replacement boundary. Never wait, retain or
+// read an unfinished command's timestamp. An overwritten uncompleted graph
+// increments expected-but-untimed coverage and cannot be scored.
+static void ggml_metal_main_record(ggml_metal_t ctx, id<MTLCommandBuffer> buf, unsigned kind, unsigned phase) {
+    if (!ctx->main_observer) { return; }
+    const bool complete = buf && buf.status == MTLCommandBufferStatusCompleted;
+    ggml_ssd_main_record_phase(ctx->main_observer, kind, phase, complete,
+        complete ? buf.GPUStartTime : 0, complete ? buf.GPUEndTime : 0);
+}
+static void ggml_metal_main_harvest(ggml_metal_t ctx) {
+    if (!ctx->main_observer || !ctx->main_graph_open) { return; }
+    for (unsigned i = 0; i <= GGML_METAL_MAX_COMMAND_BUFFERS; ++i) {
+        if (ctx->main_graph_pending & (1u << i)) {
+            ggml_metal_main_record(ctx, ctx->cmd_bufs[i].obj, ctx->main_kind[i], ctx->main_phase[i]);
+        }
+    }
+    ++ctx->main_observer->finalized_graphs;
+    ctx->main_graph_pending = 0;
+    ctx->main_graph_open = false;
+}
+bool ggml_metal_main_intervals_begin(ggml_metal_t ctx, struct ggml_ssd_main_receipt * out) {
+    if (!out || ctx->main_observer || ctx->has_error || ctx->capture_started || ctx->capture_compute > 0 || ctx->cmd_buf_last || ctx->cmd_bufs_ext.count) { return false; }
+    ctx->main_observer = out; // Zero-initialized and owned by caller.
+    ctx->main_graph_pending = 0;
+    ctx->main_graph_open = false;
+    return true;
+}
+void ggml_metal_main_intervals_end(ggml_metal_t ctx, struct ggml_ssd_main_receipt * out) {
+    if (!out || ctx->main_observer != out) { return; }
+    if (ctx->main_graph_open || ctx->has_error || ctx->cmd_buf_last || ctx->cmd_bufs_ext.count) {
+        out->incomplete_scope = true;
+    }
+    // Only read statuses already completed; no new waits on exit.
+    ggml_metal_main_harvest(ctx);
+    ctx->main_observer = NULL;
+}
+// Same command-buffer index ranges that encode_async uses below. Layout-only
+// means a nonempty range containing only explicit DUP/CPY/CONT plus metadata
+// views; a mixed range is never charged to layout as a pure timing.
+static void ggml_metal_main_classify(ggml_metal_t ctx, const struct ggml_cgraph * gf) {
+    if (!ctx->main_observer) { return; }
+    ctx->main_graph_open = true;
+    ++ctx->main_observer->graphs;
+    const int last = ctx->n_cb;
+    if (last < 0 || last > GGML_METAL_MAX_COMMAND_BUFFERS) {
+        ctx->main_observer->incomplete_scope = true; return;
+    }
+    for (int i = 0; i <= last; ++i) {
+        const int start = i == last ? 0 : ctx->n_nodes_0 + i*ctx->n_nodes_per_cb;
+        const int end = i == last ? ctx->n_nodes_0 :
+            ctx->n_nodes_0 + MIN((i == last - 1 ? ctx->n_nodes_1 : (i+1)*ctx->n_nodes_per_cb),ctx->n_nodes_1);
+        if (start >= end) { continue; }
+        bool layout = false, other = false;
+        unsigned phase = 0;
+        for (int j = start; j < end; ++j) {
+            unsigned node_phase = 0;
+            switch (gf->nodes[j]->op) {
+                case GGML_OP_NONE: case GGML_OP_VIEW: case GGML_OP_RESHAPE:
+                case GGML_OP_PERMUTE: case GGML_OP_TRANSPOSE: continue;
+                case GGML_OP_DUP: case GGML_OP_CPY: case GGML_OP_CONT:
+                    layout = true; ++ctx->main_observer->layout_nodes;
+                    node_phase = GGML_SSD_PHASE_LAYOUT; break;
+                default: other = true; ++ctx->main_observer->other_nodes;
+                    node_phase = ctx->main_observer->phase_lookup ?
+                        ctx->main_observer->phase_lookup(ctx->main_observer->phase_env, gf->nodes[j]) :
+                        GGML_SSD_PHASE_UNKNOWN;
+                    break;
+            }
+            phase = ggml_ssd_main_merge_phase(phase,node_phase);
+        }
+        ctx->main_phase[i] = phase ? phase : GGML_SSD_PHASE_UNKNOWN;
+        ctx->main_graph_pending |= (uint16_t)(1u << i);
+        ctx->main_kind[i] = layout ? (other ? GGML_SSD_MAIN_MIXED : GGML_SSD_MAIN_LAYOUT_ONLY) : GGML_SSD_MAIN_OTHER;
+    }
+}
 void ggml_metal_synchronize(ggml_metal_t ctx) {
     // wait for any backend operations to finish
     if (ctx->cmd_buf_last) {
@@ -267,6 +349,7 @@ void ggml_metal_synchronize(ggml_metal_t ctx) {
         }
     }
 
+    ggml_metal_main_harvest(ctx);
     // release any completed extra command buffers
     if (ctx->cmd_bufs_ext.count > 0) {
         for (size_t i = 0; i < ctx->cmd_bufs_ext.count; ++i) {
@@ -289,6 +372,8 @@ void ggml_metal_synchronize(ggml_metal_t ctx) {
                 return;
             }
 
+            // Extra queue commands include blits and events; keep them separate.
+            ggml_metal_main_record(ctx, cmd_buf, GGML_SSD_MAIN_EXTRA, GGML_SSD_PHASE_EXTRA);
             [cmd_buf release];
         }
 
@@ -497,6 +582,9 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
         return GGML_STATUS_FAILED;
     }
 
+    // Old slots may be overwritten below. Observe only completed intervals.
+    ggml_metal_main_harvest(ctx);
+
     // number of nodes encoded by the main thread (empirically determined)
     const int n_main = MAX(64, 0.1*gf->n_nodes);
 
@@ -520,6 +608,7 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
         ctx->n_nodes_1 = gf->n_nodes - ctx->n_nodes_0;
 
         ctx->n_nodes_per_cb = (ctx->n_nodes_1 + ctx->n_cb - 1) / ctx->n_cb;
+        ggml_metal_main_classify(ctx, gf);
 
         if (ctx->capture_compute >= 0) {
             ctx->capture_compute--;

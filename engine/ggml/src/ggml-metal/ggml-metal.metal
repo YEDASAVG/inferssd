@@ -9484,6 +9484,8 @@ kernel void kernel_diag_f32(
 constant bool FC_mul_mm_bc_inp [[function_constant(FC_MUL_MM + 0)]];
 constant bool FC_mul_mm_bc_out [[function_constant(FC_MUL_MM + 1)]];
 constant bool FC_mul_mm_bc_k   [[function_constant(FC_MUL_MM + 2)]];
+constant bool FC_mul_mm_ssd_raw_bf16 [[function_constant(FC_MUL_MM + 3)]];
+constant bool FC_mul_mm_ssd_indexed_bf16 [[function_constant(FC_MUL_MM + 4)]];
 
 // each block_q contains 16*nl weights
 #ifdef GGML_METAL_HAS_TENSOR
@@ -9649,6 +9651,7 @@ kernel void kernel_mul_mm(
         device const char * src0,
         device const char * src1,
         device       char * dst,
+        device const int32_t * indices [[buffer(4), function_constant(FC_mul_mm_ssd_indexed_bf16)]],
         threadgroup  char * shmem [[threadgroup(0)]],
         uint3  tgpig[[threadgroup_position_in_grid]],
         ushort tiitg[[thread_index_in_threadgroup]],
@@ -9686,14 +9689,22 @@ kernel void kernel_mul_mm(
     const uint64_t offset0 = (i12/args.r2)*args.nb02 + (i13/args.r3)*args.nb03;
     const short    offset1 = il0/nl;
 
-    device const block_q * x = (device const block_q *)(src0 + args.nb01*(r0 + lr0) + offset0) + offset1;
+    device const block_q * x = nullptr;
+    if (!FC_mul_mm_ssd_raw_bf16) {
+        x = (device const block_q *)(src0 + args.nb01*(r0 + lr0) + offset0) + offset1;
+    }
 
     const short iy = 8*(tiitg % NL1);
+    int source_row = r1 + lr1;
+    if (FC_mul_mm_ssd_indexed_bf16) {
+        const int mapped_row = indices[source_row];
+        source_row = (uint32_t)mapped_row < (uint32_t)args.src1_rows ? mapped_row : 0;
+    }
 
     device const T1 * y = (device const T1 *)(src1
         + args.nb13*i13
         + args.nb12*i12
-        + args.nb11*(r1 + lr1)
+        + args.nb11*source_row
         + args.nb10*iy);
 
     S0_8x8 ma[4];
@@ -9707,7 +9718,21 @@ kernel void kernel_mul_mm(
 
     for (int loop_k = 0; loop_k < args.ne00; loop_k += NK) {
         // load data and store to threadgroup memory
-        if (is_same<T0_4x4, block_q>::value && FC_mul_mm_bc_inp) {
+        if (FC_mul_mm_ssd_raw_bf16) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            // The admitted expert shapes have full 64-output and 32-input
+            // tiles. Adjacent lanes read adjacent raw outputs, then write
+            // exactly the same swizzled A tile as the canonical BF16 loader.
+            const short out = tiitg % NR0;
+            const short parity = tiitg / NR0;
+            device const T0 * raw = (device const T0 *)(src0 + offset0);
+            FOR_UNROLL (short i = 0; i < NK/2; ++i) {
+                const short k = 2*i + parity;
+                const short cell = 64*(8*(k/8) + out/8) + 8*(k%8) + out%8;
+                sa[cell] = (S0)raw[(loop_k+k)*args.ne0 + r0+out];
+            }
+        } else if (is_same<T0_4x4, block_q>::value && FC_mul_mm_bc_inp) {
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
             // no need for dequantization
@@ -9776,8 +9801,10 @@ kernel void kernel_mul_mm(
             *(threadgroup S1_2x4 *)(sb + 64*ib + 8*ly) = (S1_2x4)(*((device T1_2x4 *) y));
         }
 
-        il = (il + 2 < nl) ? il + 2 : il % 2;
-        x  = (il < 2) ? x + (2 + nl - 1)/nl : x;
+        if (!FC_mul_mm_ssd_raw_bf16) {
+            il = (il + 2 < nl) ? il + 2 : il % 2;
+            x  = (il < 2) ? x + (2 + nl - 1)/nl : x;
+        }
 
         y += NK;
 
@@ -10306,6 +10333,7 @@ template [[host_name("kernel_mul_mm_f32_f32")]]     kernel mul_mm_t kernel_mul_m
 template [[host_name("kernel_mul_mm_f16_f32")]]     kernel mul_mm_t kernel_mul_mm<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   half4x4,       1,     dequantize_f16,     half,   half4x4,   float, float2x4>;
 #if defined(GGML_METAL_HAS_BF16)
 template [[host_name("kernel_mul_mm_bf16_f32")]]    kernel mul_mm_t kernel_mul_mm<bfloat, bfloat4x4, simdgroup_bfloat8x8, bfloat, bfloat2x4, simdgroup_bfloat8x8, bfloat4x4,     1,     dequantize_bf16,    bfloat, bfloat4x4, float, float2x4>;
+template [[host_name("kernel_mul_mm_bf16_bf16")]]   kernel mul_mm_t kernel_mul_mm<bfloat, bfloat4x4, simdgroup_bfloat8x8, bfloat, bfloat2x4, simdgroup_bfloat8x8, bfloat4x4,     1,     dequantize_bf16,    bfloat, bfloat4x4, bfloat, bfloat2x4>;
 #endif
 template [[host_name("kernel_mul_mm_q1_0_f32")]]    kernel mul_mm_t kernel_mul_mm<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_q1_0,    8,     dequantize_q1_0,    float,  float4x4,  float, float2x4>;
 template [[host_name("kernel_mul_mm_q4_0_f32")]]    kernel mul_mm_t kernel_mul_mm<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_q4_0,    2,     dequantize_q4_0,    float,  float4x4,  float, float2x4>;

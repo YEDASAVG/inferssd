@@ -816,9 +816,12 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
 
     // the tensor API kernel needs a dynamic K extent only for a last partial K tile
     const bool bc_k = op->src[0]->ne[0] % N_MM_NK_TOTAL != 0;
+    const bool raw_expert = ggml_metal_op_is_ssd_raw_bf16(op);
 
     snprintf(base, 256, "kernel_mul_mm_%s_%s", ggml_type_name(tsrc0), ggml_type_name(tsrc1));
-    snprintf(name, 256, "%s_bci=%d_bco=%d_bck=%d", base, bc_inp, bc_out, bc_k);
+    const bool indexed = ggml_metal_op_is_ssd_indexed_bf16(op);
+    snprintf(name, 256, "%s_bci=%d_bco=%d_bck=%d_raw=%d%s", base, bc_inp, bc_out, bc_k, raw_expert,
+        indexed ? "_idx=1" : "");
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
@@ -827,6 +830,8 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
         ggml_metal_cv_set_bool(cv, bc_inp, FC_MUL_MM + 0);
         ggml_metal_cv_set_bool(cv, bc_out, FC_MUL_MM + 1);
         ggml_metal_cv_set_bool(cv, bc_k,   FC_MUL_MM + 2);
+        ggml_metal_cv_set_bool(cv, raw_expert, FC_MUL_MM + 3);
+        if (!has_tensor) { ggml_metal_cv_set_bool(cv, indexed, FC_MUL_MM + 4); }
 
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
 

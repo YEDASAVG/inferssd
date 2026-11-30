@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "options.h"
+#include "magi2-private-lowram-budget.h"
 #include "ggml-ssd/gpu/provider.h"
 #include "ggml-ssd/gpu/transport.h"
 #if defined(LLAMA_SSD_STORE)
@@ -139,6 +140,11 @@ llama_ssd_context::llama_ssd_context(const llama_ssd_options & options,
     auto registered = host_owner->make_client();
     if (!registered) { throw std::runtime_error(registered.error); }
     host = std::move(registered.value);
+    // This exact source/config is private; disabled for regular runtime.
+    if (debug.same_run) {
+        const auto own=host->qualify_private_owned_pre_touch(magi2_private_lowram::own_cap,magi2_private_lowram::pre_touch_spare);
+        if (!own) throw std::runtime_error(own.error);
+    }
     if (model_source || !settings.sources()->empty()) {
 #if defined(LLAMA_SSD_STORE)
         if (model_source) {
@@ -171,7 +177,7 @@ llama_ssd_context::llama_ssd_context(const llama_ssd_options & options,
     }
     // Without layer events the writer has done its part: the settings and the contract line. The executors then get
     // no writer, and skip the measuring that only their events use. A debug channel still writes what it traces.
-    auto * const observed = options.layer_events || debug.trace || debug.profile ? events.get() : nullptr;
+    auto * const observed = options.layer_events || debug.trace || debug.profile || debug.same_run ? events.get() : nullptr;
     const auto diagnostics_bound = diagnostics.bind(debug, observed);
     if (!diagnostics_bound) { throw std::runtime_error(diagnostics_bound.error); }
     const auto effective = settings.json();
@@ -188,7 +194,8 @@ llama_ssd_context::llama_ssd_context(const llama_ssd_options & options,
 }
 
 void llama_ssd_context::attach_backend(ggml_backend_t backend, llama_split_mode mode) {
-    const auto registry = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+    const auto backend_device = ggml_backend_get_device(backend);
+    const auto registry = ggml_backend_dev_backend_reg(backend_device);
     const auto get = reinterpret_cast<ssd::gpu::get_provider_v1>(
         ggml_backend_reg_get_proc_address(registry, "ggml_backend_ssd_provider_v1"));
     // A backend without the provider (the CPU) has no GPU tier: a GPU there runs
@@ -220,7 +227,7 @@ void llama_ssd_context::attach_backend(ggml_backend_t backend, llama_split_mode 
                 provider->device_is_unified(device) || provider->device_is_unified(services.gpu_device)) {
             throw std::runtime_error("multiple SSD expert executors require discrete GPUs of one backend and layer split");
         }
-        auto & binding = additional_devices[ggml_backend_get_device(backend)];
+        auto & binding = additional_devices[backend_device];
         auto registered = host_owner->make_client();
         if (!registered) { throw std::runtime_error(registered.error); }
         binding.host = std::move(registered.value);
@@ -232,6 +239,7 @@ void llama_ssd_context::attach_backend(ggml_backend_t backend, llama_split_mode 
     }
     bound->gpu = provider;
     bound->gpu_device = device;
+    bound->bound_gpu_device = backend_device;
     char error[512] {};
     // The transport streams the weights the context keeps in host memory to the GPU, with routed experts or without.
     if (transport) {

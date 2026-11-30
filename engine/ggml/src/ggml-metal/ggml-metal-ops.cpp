@@ -2122,6 +2122,14 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_t enc = ctx->enc;
 
     const ggml_metal_device_props * props_dev = ggml_metal_device_get_props(ctx->dev);
+    const bool raw_expert = ggml_metal_op_is_ssd_raw_bf16(op);
+    const bool indexed_expert = ggml_metal_op_is_ssd_indexed_bf16(op);
+    if (op->src[1]->type == GGML_TYPE_BF16) {
+        GGML_ASSERT(props_dev->has_simdgroup_mm && props_dev->has_bfloat && !props_dev->has_tensor &&
+            ggml_metal_op_ssd_packed_bf16_supported(op));
+    }
+    GGML_ASSERT(!raw_expert || (props_dev->has_simdgroup_mm && props_dev->has_bfloat &&
+        !props_dev->has_tensor && ggml_metal_op_ssd_raw_bf16_supported(op)));
 
     if (props_dev->has_simdgroup_mm && ggml_metal_op_mul_mat_use_mma(op)) {
         return ggml_metal_op_mul_mat_mma(ctx, idx);
@@ -2248,7 +2256,7 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
 
         ggml_metal_encoder_dispatch_threadgroups(enc, ((ne01 + r0ptg - 1)/r0ptg), ((ne11 + r1ptg - 1)/r1ptg), ne12*ne13, 32, nsg, 1);
     } else if (
-        !ggml_is_transposed(op->src[0]) &&
+        (!ggml_is_transposed(op->src[0]) || raw_expert) &&
         !ggml_is_transposed(op->src[1]) &&
         // for now the matrix-matrix multiplication kernel only works on A14+/M1+ SoCs
         // AMD GPU and older A-chips will reuse matrix-vector multiplication kernel
@@ -2281,6 +2289,7 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
             /*.ne1  =*/ ne1,
             /*.r2   =*/ r2,
             /*.r3   =*/ r3,
+            /*.src1_rows =*/ ne11,
         };
 
         ggml_metal_encoder_set_pipeline(enc, pipeline);
@@ -2288,6 +2297,9 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
         ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
         ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 2);
         ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         3);
+        if (indexed_expert) {
+            ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op->src[2]), 4);
+        }
 
         const size_t smem = pipeline.smem;
 
@@ -2297,8 +2309,10 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
         const int nr1 = pipeline.nr1;
         const int nsg = pipeline.nsg;
 
-        ggml_metal_encoder_dispatch_threadgroups(enc, ((ne11 + nr1 - 1) / nr1), ((ne01 + nr0 - 1) / nr0), ne12 * ne13, 32, nsg, 1);
+        const int result_rows = indexed_expert ? ne1 : ne11;
+        ggml_metal_encoder_dispatch_threadgroups(enc, ((result_rows + nr1 - 1) / nr1), ((ne01 + nr0 - 1) / nr0), ne12 * ne13, 32, nsg, 1);
     } else {
+        GGML_ASSERT(!indexed_expert);
         auto pipeline = ggml_metal_library_get_pipeline_mul_mv(lib, op);
 
         const int nr0 = pipeline.nr0;

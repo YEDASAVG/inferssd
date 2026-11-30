@@ -14,6 +14,7 @@
 #include "models/magi2-audio-runtime.h"
 #include "ssd/options.h"
 #include "ssd/cpu-runtime.h"
+#include "ssd/resident-tensors.h"
 
 struct llama_magi2_preview_session {
     // Same teardown order as llama_context: graph and sink release borrowed
@@ -21,6 +22,8 @@ struct llama_magi2_preview_session {
     std::unique_ptr<ggml_backend, decltype(&ggml_backend_free)> cpu{nullptr, ggml_backend_free};
     std::unique_ptr<ggml_backend, decltype(&ggml_backend_free)> gpu{nullptr, ggml_backend_free};
     ggml_backend_t target = nullptr;
+    bool window_only = false, window_used = false;
+    llama_ssd_resident_read_receipt fixed_receipt{};
     std::unique_ptr<llama_magi2_preview_model> model;
     std::unique_ptr<llama_ssd_context> runtime;
     llama_ssd_executor_group experts;
@@ -63,9 +66,9 @@ bool llama_magi2_preview_initialize_noise(int32_t width, int32_t height, uint64_
     }
 }
 
-llama_magi2_preview_session * llama_magi2_preview_open(
+static llama_magi2_preview_session * preview_open_impl(
         const char * manifest, const char * device, int32_t cpu_threads,
-        const llama_ssd_options * options, char * error, size_t error_size) {
+        const llama_ssd_options * options, char * error, size_t error_size, bool window_only) {
     error_to(error, error_size, "");
 #if defined(LLAMA_SSD_STORE)
     try {
@@ -116,7 +119,13 @@ llama_magi2_preview_session * llama_magi2_preview_open(
         ggml_backend_t backends[] = {result->target, result->cpu.get()};
         ggml_backend_buffer_type_t bufts[] = {ggml_backend_get_default_buffer_type(result->target),
             ggml_backend_get_default_buffer_type(result->cpu.get())};
-        result->model->materialize(*result->runtime, result->cpu.get(), bufts[0]);
+        result->window_only=window_only;
+        if (window_only) {
+            result->model->materialize_l0_l1_probe_fixed(*result->runtime,result->cpu.get(),
+                    result->target,result->fixed_receipt);
+        } else {
+            result->model->materialize(*result->runtime, result->cpu.get(), bufts[0]);
+        }
         result->model->bind_experts(*result->runtime, result->experts, llama_ssd_next_context_epoch());
         result->sched.reset(ggml_backend_sched_new(backends, bufts, result->gpu ? 2 : 1,
             llama_magi2::preview_graph_nodes, false, false));
@@ -128,10 +137,22 @@ llama_magi2_preview_session * llama_magi2_preview_open(
         error_to(error, error_size, "unknown native MAGI-2 open error");
     }
 #else
-    (void) manifest; (void) device; (void) cpu_threads; (void) options;
+    (void) manifest; (void) device; (void) cpu_threads; (void) options; (void) window_only;
     error_to(error, error_size, "this build lacks the native InferSSD source store");
 #endif
     return nullptr;
+}
+
+llama_magi2_preview_session * llama_magi2_preview_open(
+        const char * manifest, const char * device, int32_t cpu_threads,
+        const llama_ssd_options * options, char * error, size_t error_size) {
+    return preview_open_impl(manifest,device,cpu_threads,options,error,error_size,false);
+}
+
+llama_magi2_preview_session * llama_magi2_preview_window_open(
+        const char * manifest, const char * device, int32_t cpu_threads,
+        const llama_ssd_options * options, char * error, size_t error_size) {
+    return preview_open_impl(manifest,device,cpu_threads,options,error,error_size,true);
 }
 
 void llama_magi2_preview_close(llama_magi2_preview_session * session) {
@@ -140,6 +161,49 @@ void llama_magi2_preview_close(llama_magi2_preview_session * session) {
 #else
     (void) session;
 #endif
+}
+
+size_t llama_magi2_preview_resident_buffer_bytes(const llama_magi2_preview_session * session) {
+#if defined(LLAMA_SSD_STORE)
+    return session && session->model ? session->model->resident_buffer_bytes() : 0;
+#else
+    (void) session; return 0;
+#endif
+}
+
+bool llama_magi2_preview_window_full_step(llama_magi2_preview_session * session,
+        const llama_magi2_preview_request * request, llama_magi2_preview_window_receipt * receipt,
+        char * error, size_t error_size) {
+    error_to(error,error_size,"");
+    if (receipt) { *receipt={}; }
+#if defined(LLAMA_SSD_STORE)
+    try {
+        if (!session || !session->window_only || session->window_used || !request || !receipt ||
+            request->width!=448 || request->height!=256 || request->steps!=1 ||
+            request->cond_rows!=14 || request->uncond_rows!=429) {
+            throw std::invalid_argument("window probe requires the exact original 448 first-step case");
+        }
+        session->window_used=true;
+        const auto & r=*request;
+        const llama_magi2::preview_t2v_layout layout(r.width,r.height,r.cond_rows,r.uncond_rows);
+        const llama_magi2::preview_replay_inputs input{r.initial_video.data,r.initial_audio.data,
+            r.cond_text.data,r.uncond_text.data,r.initial_video.count,r.initial_audio.count,r.cond_text.count,r.uncond_text.count};
+        const llama_magi2::preview_denoise_outputs output{r.result_video.data,r.result_audio.data,r.result_video.count,r.result_audio.count};
+        const auto & f=session->fixed_receipt;
+        receipt->fixed_read_bytes=f.read_bytes; receipt->fixed_read_calls=f.read_calls;
+        receipt->fixed_admitted_bytes=f.admitted_bytes; receipt->fixed_buffer_bytes=f.buffer_bytes;
+        llama_magi2::preview_window_only probe{*session->runtime,*receipt};
+        (void) llama_magi2::run_preview_denoiser(*session->model,session->experts.primary(),
+            session->sched.get(),session->cpu.get(),session->target,layout,1,input,output,{},&probe);
+        if (session->runtime->events) { (void) session->runtime->events->flush(); }
+        return true;
+    } catch (const std::exception & e) { error_to(error,error_size,e.what()); }
+    catch (...) { error_to(error,error_size,"unknown native window probe error"); }
+#else
+    (void) session; (void) request;
+    error_to(error,error_size,"this build lacks the native InferSSD source store");
+#endif
+    return false;
 }
 
 enum llama_magi2_preview_status llama_magi2_preview_denoise(
