@@ -171,7 +171,7 @@ struct llama_memory_i {
     // Asked before the cache allocates more memory: room for `host_bytes` of host memory and `device_bytes` of device
     // memory, then `allocate`, which fails when a device has no memory left. False refuses, and the batch that needed
     // the cells fails. Without one, the cells are just allocated.
-    using commit_cb = std::function<bool(size_t host_bytes, size_t device_bytes, const std::function<bool()> & allocate)>;
+    using commit_cb = std::function<bool(size_t host_bytes, size_t device_bytes, bool restoring, const std::function<bool()> & allocate)>;
     virtual void set_commit(const commit_cb & commit) { (void) commit; }
 
     // Use the chosen resident boundary from context fitting. Synchronize before

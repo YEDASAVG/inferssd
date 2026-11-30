@@ -1004,7 +1004,7 @@ bool llama_memory_recurrent::alloc_keep() {
     for (const auto & [buft, ctx] : ctxs) {
         (ggml_backend_buft_is_host(buft) ? host : device) += ggml_backend_alloc_ctx_tensors_from_buft_size(ctx.get(), buft);
     }
-    return commit(host, device, allocate);
+    return commit(host, device, false, allocate);
 }
 
 // The one rule for the kept state, for every operation that changes a sequence: it is lost when the operation

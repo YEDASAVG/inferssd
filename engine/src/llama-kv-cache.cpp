@@ -590,7 +590,7 @@ bool llama_kv_cache::restore_cells(uint32_t n) {
         }
         return true;
     };
-    if (!(commit ? commit(host, device, allocate) : allocate())) {
+    if (!(commit ? commit(host, device, false, allocate) : allocate())) {
         return false;
     }
     for (auto & layer : layers) {
@@ -613,7 +613,7 @@ bool llama_kv_cache::needs_cells(uint32_t n) const {
     return n_grow > 0 && n > get_size() && get_size() < size_max;
 }
 
-bool llama_kv_cache::grow_cells(uint32_t n) {
+bool llama_kv_cache::grow_cells(uint32_t n, bool restoring) {
     if (!needs_cells(n)) {
         return true;
     }
@@ -648,7 +648,7 @@ bool llama_kv_cache::grow_cells(uint32_t n) {
         return true;
     };
 
-    if (!(commit && !spill ? commit(host, device, allocate) : allocate())) {
+    if (!(commit && !spill ? commit(host, device, restoring, allocate) : allocate())) {
         LLAMA_LOG_ERROR("%s: no memory for %u cells of %u (%.1f MiB host, %.1f MiB device more)\n", __func__,
                 n, size_max, host/1024.0/1024.0, device/1024.0/1024.0);
         return false;
@@ -2702,7 +2702,7 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
     } else {
         // whole KV cache restore
 
-        if (!grow_cells(cell_count)) {
+        if (!grow_cells(cell_count, true)) {
             LLAMA_LOG_ERROR("%s: no memory for %d cells in kv cache\n", __func__, cell_count);
             return false;
         }
