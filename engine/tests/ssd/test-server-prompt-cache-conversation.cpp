@@ -764,6 +764,19 @@ static void test_windows_agent_profiles() {
     const auto cc = server_agent_request(claude,true,dir.u8string());
     require(cc.value(SERVER_AGENT_PREFIX_APP,std::string())=="claude-code" &&
             cc["messages"].dump().find(private_skill)!=std::string::npos, "Claude retains custom instructions");
+    auto modern = claude;
+    const json limit_schema = {{"type","object"},{"properties",{
+        {"query",{{"type","string"}}},{"max_results",{{"type","number"},{"default",5}}}}},
+        {"required",json::array({"query"})}};
+    modern["tools"] = json::array({{{"name","ToolSearch"},{"description",
+        "Fetches full schema definitions for deferred tools so they can be called."},{"input_schema",limit_schema}}});
+    auto older = modern;
+    older["tools"][0]["input_schema"]["required"].push_back("max_results");
+    require(server_agent_request(modern,true,dir.u8string())==server_agent_request(older,true,dir.u8string()),
+            "both ToolSearch declarations accept the explicit result limit");
+    modern["tools"][0]["name"]="mcp__test__ToolSearch";
+    const auto custom=server_agent_request(modern,true,dir.u8string());
+    require(custom["tools"][0]["function"]["parameters"]==limit_schema,"keep the complete plugin tool schema");
     auto desktop = claude;
     desktop["system"][0]["text"] = "x-anthropic-billing-header: cc_entrypoint=claude-desktop-3p;";
     desktop["system"][1]["text"] = "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK.";

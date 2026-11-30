@@ -289,6 +289,38 @@ void compact_leading_context(json & req, bool anthropic, const json & profile) {
         }
     }
 }
+
+// Both Claude Code versions accept an explicit limit. Ask the model to supply it in both versions
+// so the version which makes the default optional shares the older version's tool declaration.
+void normalize_claude_tool_search(json & req) {
+    auto tools = req.find("tools");
+    if (tools == req.end() || !tools->is_array()) {
+        return;
+    }
+    for (auto & tool : *tools) {
+        if (!tool.is_object() || tool.value("name", std::string()) != "ToolSearch" ||
+            tool.value("description", std::string())
+                    .rfind("Fetches full schema definitions for deferred tools so they can be called.", 0) != 0) {
+            continue;
+        }
+        auto schema = tool.find("input_schema");
+        if (schema == tool.end() || !schema->is_object() || !schema->contains("required") ||
+            (*schema)["required"] != json::array({ "query" }) || !schema->contains("properties")) {
+            continue;
+        }
+        const auto & props = (*schema)["properties"];
+        if (!props.is_object() || props.size() != 2 || !props.contains("query") || !props.contains("max_results")) {
+            continue;
+        }
+        const auto & limit = props.at("max_results");
+        const auto & query = props.at("query");
+        if (query.is_object() && query.value("type", std::string()) == "string" && limit.is_object() &&
+            limit.value("type", std::string()) == "number" && limit.contains("default") && limit.at("default") == 5) {
+            (*schema)["required"].push_back("max_results");
+        }
+    }
+}
+
 }  // namespace
 
 json server_agent_request(json req, bool anthropic, const std::string & directory) {
@@ -342,6 +374,9 @@ json server_agent_request(json req, bool anthropic, const std::string & director
     }
     if (!total || matched < total - total / 4) {
         return original;
+    }
+    if (app == "claude-code") {
+        normalize_claude_tool_search(req);
     }
     compact_leading_context(req, anthropic, profile);
     auto   result = convert(req);
