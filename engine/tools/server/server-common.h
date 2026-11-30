@@ -359,7 +359,7 @@ inline constexpr const char * SERVER_FIRST_USER_CONTEXT_CHARS = "inferssd_first_
 json oaicompat_chat_params_parse(
     json & body, /* openai api json semantics */
     const server_chat_params & opt,
-    std::vector<raw_buffer> & out_files);
+    std::vector<raw_buffer> & out_files, bool cache_points = true);
 
 // TODO: move it to server-task.cpp
 json format_embeddings_response_oaicompat(
