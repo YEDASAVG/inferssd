@@ -81,6 +81,18 @@ static void prefill_mxfp4_dot_quad(ggml_vec_dot_t dot, int n, float * out,
 #endif
 }
 
+static void prefill_bf16_dot_pair(ggml_vec_dot_t dot, int n, float * out,
+        const void * weights, const void * input0, const void * input1) {
+#ifdef GGML_BF16_AVX2_PAIR
+    (void) dot;
+    ggml_vec_dot_bf16_2x(n, out, static_cast<const ggml_bf16_t *>(weights),
+        static_cast<const ggml_bf16_t *>(input0), static_cast<const ggml_bf16_t *>(input1));
+#else
+    dot(n, out + 0, 0, weights, 0, input0, 0, 1);
+    dot(n, out + 1, 0, weights, 0, input1, 0, 1);
+#endif
+}
+
 struct prefill_column {
     int token;
     std::vector<int> slots; // original flattened token/slot positions
@@ -181,6 +193,7 @@ struct ssd_cpu_prefill {
     bool down_phase = false;
     int mxfp4_gemm = 2; // 0: scalar, 1: two columns, 2: four columns
     int active_mxfp4_gemm = 0;
+    ssd_cpu_sink_parallel_fn compute_rows = parallel_rows<false>;
     bool group_trace = false;
     ssd_cpu_prefill_stats current = {};
 
@@ -314,6 +327,11 @@ struct ssd_cpu_prefill {
         active_mxfp4_gemm = k->mxfp4 ? mxfp4_gemm : 0;
 #else
         active_mxfp4_gemm = 0;
+#endif
+#ifdef GGML_BF16_AVX2_PAIR
+        const bool pair = activation_config.kind == SSD_CPU_SINK_ACTIVATION_SWIGLU_OAI_BF16 &&
+                latent % 32 == 0 && hidden % 32 == 0;
+        compute_rows = pair ? parallel_rows<true> : parallel_rows<false>;
 #endif
         dot_up = k->dot[SSD_EXPERT_UP];
         dot_gate = k->dot[SSD_EXPERT_GATE];
@@ -606,6 +624,7 @@ struct ssd_cpu_prefill {
         current.workspace_bytes = workspace;
     }
 
+    template<bool Bf16Pair>
     static void parallel_rows(void * userdata, int, int) {
         auto & self = *static_cast<ssd_cpu_prefill *>(userdata);
         const auto & columns = self.active_group->columns;
@@ -635,7 +654,11 @@ struct ssd_cpu_prefill {
                 return;
             }
 #endif
-            prefill_mxfp4_dot_pair(dot, n, out, weights, first, second);
+            if constexpr (Bf16Pair) {
+                prefill_bf16_dot_pair(dot, n, out, weights, first, second);
+            } else {
+                prefill_mxfp4_dot_pair(dot, n, out, weights, first, second);
+            }
         };
         const auto dot_quad = [&](ggml_vec_dot_t dot, int n, float * out, int role,
                                   const void * weights, const void * const (&input)[4]) {
@@ -660,7 +683,7 @@ struct ssd_cpu_prefill {
         };
         auto compute_range = [&](int begin, int end) {
         // Keep a weight row hot across token columns while preserving each dot's reductions.
-        const size_t tile = self.use_exact_bf16_quads || self.active_mxfp4_gemm == 2 ? 4 :
+        const size_t tile = Bf16Pair ? 2 : self.use_exact_bf16_quads || self.active_mxfp4_gemm == 2 ? 4 :
                             self.use_exact_bf16_pairs || self.active_mxfp4_gemm == 1 ? 2 : 1;
         auto compute_row_columns = [&](int row, size_t first, size_t last) {
             for (size_t column = first; column < last; column += tile) {
@@ -979,7 +1002,7 @@ struct ssd_cpu_prefill {
 #endif
         self.down_phase = false;
         self.dynamic_next.store(0, std::memory_order_relaxed);
-        ssd_cpu_sink_parallel(self.sink, parallel_rows, &self);
+        ssd_cpu_sink_parallel(self.sink, self.compute_rows, &self);
         const double up_gate_us = elapsed_us(start);
         self.current.stream.up_gate_us += up_gate_us;
         start = prefill_clock::now();
@@ -998,7 +1021,7 @@ struct ssd_cpu_prefill {
         start = prefill_clock::now();
         self.down_phase = true;
         self.dynamic_next.store(0, std::memory_order_relaxed);
-        ssd_cpu_sink_parallel(self.sink, parallel_rows, &self);
+        ssd_cpu_sink_parallel(self.sink, self.compute_rows, &self);
         if (self.activation_config.post_exp_norm) {
             for (size_t column = 0; column < self.active_group->columns.size(); ++column) {
                 float * values = self.post_exp_output.data() + column * self.latent;
