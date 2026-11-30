@@ -14,6 +14,13 @@
 #include <stdexcept>
 #include <thread>
 
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 namespace fs = std::filesystem;
 using namespace std::chrono_literals;
 
@@ -313,6 +320,36 @@ static std::string file_bytes(const fs::path & path) {
     return {std::istreambuf_iterator<char>(file), {}};
 }
 
+#if defined(_WIN32)
+static void test_writable_read_denied_at_startup(common_params params, const fs::path & dir) {
+    require(fs::create_directory(dir), "could not create the cache for the sharing test");
+    params.cache_disk = dir.string();
+    params.slot_prompt_similarity = 0;
+    const llama_tokens source(32, base_token), filler(32, 3 + 'z');
+    {
+        server_run producer(params);
+        first_token(producer.server, source, {}, -1, 0, 0);
+        first_token(producer.server, filler, {}, -1, 0, 0);
+    }
+    auto entry = std::find_if(fs::directory_iterator(dir), fs::directory_iterator(), [](const auto & file) {
+        return file.path().extension() == ".prompt";
+    });
+    require(entry != fs::directory_iterator(), "expected a saved writable prefix");
+    const auto path = entry->path();
+    const auto bytes = file_bytes(path);
+    HANDLE handle = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+    require(handle != INVALID_HANDLE_VALUE, "could not temporarily deny cache reads");
+    std::unique_ptr<void, decltype(&CloseHandle)> lock(handle, CloseHandle);
+    server_run restarted(params);
+    lock.reset();
+    require(file_bytes(path) == bytes, "temporarily denying reads at startup must preserve the healthy writable file");
+    auto extended = source;
+    extended.push_back(3 + 'y');
+    require_completion(first_token(restarted.server, extended, {}, -1, 0, 0), source.size(), base_token,
+            "a writable file must become reusable once the sharing lock is released");
+}
+#endif
+
 static void test_writable_repair(common_params params, const fs::path & dir, writable_change change) {
     require(fs::create_directory(dir), "could not create the writable-cache directory");
     params.cache_disk = dir.string();
@@ -524,6 +561,9 @@ static void test_restart(const fs::path & work) {
             "restart did not restore the exact shared prefix for a different suffix");
     test_cold_state_format(params);
     test_import_replacement(params, work);
+#if defined(_WIN32)
+    test_writable_read_denied_at_startup(params, work / "locked-cache");
+#endif
     test_writable_repair(params, work / "deleted-cache", writable_change::missing);
     test_writable_repair(params, work / "corrupt-cache", writable_change::corrupt);
     test_writable_repair(params, work / "replaced-cache", writable_change::replaced);
