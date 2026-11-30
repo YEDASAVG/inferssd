@@ -3519,7 +3519,10 @@ private:
 
                                 // A full-size reader may have restored a compact writer's window. Check the
                                 // first position actually evaluated, including the replay for prompt logits.
-                                const bool full_window = n_swa == 0 && n_swa_model > 0;
+                                // A recurrent checkpoint resumes at its saved position. Its pos_min includes
+                                // the recurrent state and does not identify the first sliding-attention row.
+                                const bool full_window = n_swa == 0 && n_swa_model > 0 &&
+                                                         slot.ctx_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART;
                                 const auto covers = [&](llama_pos first, int cached) {
                                     const int eval = cached == slot.task->n_tokens() ? cached - 1 : cached;
                                     return llama_model_swa_covers(model, first, slot.prompt.tokens.pos_next(eval));

@@ -43,14 +43,15 @@ static void require(bool condition, const char * message) {
 // and head size; a sliding-window model has `layers` layers (2 by default), with the causal attention its metadata
 // says. With window_marker, the adapted token's marker is 2 and the last layer adds nothing: the first output sees the
 // marker only through the window of the sliding layer.
-static void write_model(const fs::path & path, bool sliding_window = false, bool long_rope = false,
-                        int width = ::width, int layers = 0, bool causal = true, bool window_marker = false,
-                        bool chunked = false) {
+static void write_model(const fs::path & path, const std::string & arch = "llama", bool long_rope = false,
+                        int width = ::width, int layers = 0, bool causal = true, bool window_marker = false) {
+    const bool chunked = arch == "llama4";
+    const bool hybrid = arch == "lfm2";
+    const bool sliding_window = arch == "gemma2";
     const int n_layer = layers > 0 ? layers : sliding_window ? 2 : 1;
     std::unique_ptr<ggml_context, decltype(&ggml_free)> weights(ggml_init({1u << 20, nullptr, false}), ggml_free);
     std::unique_ptr<gguf_context, decltype(&gguf_free)> model(gguf_init_empty(), gguf_free);
     require(weights && model, "could not create prompt-cache model fixture");
-    const std::string arch = chunked ? "llama4" : sliding_window ? "gemma2" : "llama";
     const auto key = [&](const char * name) { return arch + "." + name; };
     gguf_set_val_str(model.get(), "general.architecture", arch.c_str());
     gguf_set_val_str(model.get(), "tokenizer.ggml.model", "llama");
@@ -60,6 +61,13 @@ static void write_model(const fs::path & path, bool sliding_window = false, bool
     gguf_set_val_u32(model.get(), key("feed_forward_length").c_str(), width);
     gguf_set_val_u32(model.get(), key("attention.head_count").c_str(), 1);
     gguf_set_val_f32(model.get(), key("attention.layer_norm_rms_epsilon").c_str(), 1e-5f);
+    if (hybrid) {
+        const uint32_t heads[] = { 1, 0 }; // attention followed by a recurrent short convolution
+        gguf_set_arr_data(model.get(), key("attention.head_count").c_str(), GGUF_TYPE_UINT32, heads, 2);
+        gguf_set_arr_data(model.get(), key("attention.head_count_kv").c_str(), GGUF_TYPE_UINT32, heads, 2);
+        gguf_set_val_u32(model.get(), key("shortconv.l_cache").c_str(), width);
+        gguf_set_val_u32(model.get(), key("attention.sliding_window").c_str(), 16);
+    }
     if (chunked) {
         gguf_set_val_u32(model.get(), key("expert_count").c_str(), 1);
         gguf_set_val_u32(model.get(), key("expert_used_count").c_str(), 1);
@@ -114,7 +122,7 @@ static void write_model(const fs::path & path, bool sliding_window = false, bool
     for (int i = 0; i < vocab_size; ++i) {
         embeddings[i * width] = 1.0f;
     }
-    add("output_norm.weight", 0, 1.0f);
+    add(hybrid ? "token_embd_norm.weight" : "output_norm.weight", 0, 1.0f);
     if (sliding_window) {
         // Gemma 2 ties its output weights to the input embeddings.
         embeddings[base_token * width] = 2.0f;
@@ -149,7 +157,21 @@ static void write_model(const fs::path & path, bool sliding_window = false, bool
     }
     for (int layer = 0; layer < n_layer; ++layer) {
         const auto block = "blk." + std::to_string(layer) + ".";
+        add(block + "ffn_norm.weight", 0, 1.0f);
+        add(block + "ffn_gate.weight", width);
+        add(block + "ffn_down.weight", width);
+        add(block + "ffn_up.weight", width);
         add(block + "attn_norm.weight", 0, 1.0f);
+        if (hybrid) {
+            if (layer == 1) {
+                add(block + "shortconv.conv.weight", width);
+                add(block + "shortconv.in_proj.weight", 3 * width);
+                add(block + "shortconv.out_proj.weight", width);
+                continue;
+            }
+            add(block + "attn_q_norm.weight", 0, 1.0f);
+            add(block + "attn_k_norm.weight", 0, 1.0f);
+        }
         auto * queries = add(block + "attn_q.weight", width);
         auto * keys = add(block + "attn_k.weight", width);
         auto * values = add(block + "attn_v.weight", width);
@@ -167,10 +189,6 @@ static void write_model(const fs::path & path, bool sliding_window = false, bool
             add(block + "post_attention_norm.weight", 0, 1.0f);
             add(block + "post_ffw_norm.weight", 0, 1.0f);
         }
-        add(block + "ffn_norm.weight", 0, 1.0f);
-        add(block + "ffn_gate.weight", width);
-        add(block + "ffn_down.weight", width);
-        add(block + "ffn_up.weight", width);
     }
     require(gguf_write_to_file(model.get(), path.string().c_str(), false), "could not write prompt-cache model fixture");
 }
@@ -906,7 +924,7 @@ static void copy_to_published_size(const fs::path & from, const fs::path & to) {
 static void test_sliding_window_kv_rotation(common_params params, const fs::path & work) {
     // heads of 64, which the rotation needs
     const auto model = work / "sliding-window-64.gguf";
-    write_model(model, true, false, 64);
+    write_model(model, "gemma2", false, 64);
     params.model.path = model.string();
     params.cache_type_k = params.cache_type_v = GGML_TYPE_Q8_0;
     params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
@@ -1027,7 +1045,7 @@ static void test_sliding_window_writer_settings(common_params params, const fs::
 static void test_sliding_window_wake_control_vector(common_params params, const fs::path & work) {
     // three layers: the vector at the output of the second changes the rows of the third
     const auto model = work / "sliding-window-3.gguf";
-    write_model(model, true, false, width, 3);
+    write_model(model, "gemma2", false, width, 3);
     params.model.path = model.string();
     params.cache_ram_mib = 4;
     const auto saved_prompt = window_saved_prompt();
@@ -1059,7 +1077,7 @@ static void test_sliding_window_wake_control_vector(common_params params, const 
 // it, under the fingerprint of the earlier load or any other.
 static void test_sliding_window_wake_attention(common_params params, const fs::path & work) {
     const auto model = work / "sliding-window-wake.gguf";
-    write_model(model, true);
+    write_model(model, "gemma2");
     params.model.path = model.string();
     params.cache_ram_mib = 4;
     params.cache_disk = (work / "wake-attention").string();
@@ -1077,12 +1095,12 @@ static void test_sliding_window_wake_attention(common_params params, const fs::p
         auto config = params;
         config.sleep_idle_seconds = 1;
         server_run server(config);
-        sleep_and_wake(server.server, [&] { write_model(model, true, false, width, 0, false); });
+        sleep_and_wake(server.server, [&] { write_model(model, "gemma2", false, width, 0, false); });
         first_token(server.server, saved_prompt, {}, -1, 0, 0);
         first_token(server.server, llama_tokens(prefix_tokens, 3 + 'x'), {}, -1, 0, 0);
     }
     // the causal model again
-    write_model(model, true);
+    write_model(model, "gemma2");
     server_run server(params);
     const auto actual = first_token(server.server, prompt, {}, -1, 0, 0);
     require_completion(actual, 0, cold.token, "a causal server reused rows of a non-causal load");
@@ -1093,7 +1111,7 @@ static void test_sliding_window_wake_attention(common_params params, const fs::p
 // though the load before it did.
 static void test_sliding_window_wake_idle_slots(common_params params, const fs::path & work) {
     const auto model = work / "sliding-window-idle.gguf";
-    write_model(model, true);
+    write_model(model, "gemma2");
     params.model.path = model.string();
     params.n_parallel = 2;
     params.kv_unified = true;
@@ -1102,7 +1120,7 @@ static void test_sliding_window_wake_idle_slots(common_params params, const fs::
     params.cache_idle_slots = true;
     params.sleep_idle_seconds = 1;
     server_run server(params);
-    sleep_and_wake(server.server, [&] { write_model(model, true, false, width, 0, false); });
+    sleep_and_wake(server.server, [&] { write_model(model, "gemma2", false, width, 0, false); });
     const auto prompt = window_saved_prompt();
     first_token(server.server, prompt, {}, 0, 0, 0);
     // a task on the other slot, which would save the idle one in the prompt cache and clear it
@@ -1123,7 +1141,7 @@ static void test_sliding_window_wake_idle_slots(common_params params, const fs::
 // state of a writer with full-size windows serves at every cut.
 static void test_sliding_window_full_size_reader(common_params params, const fs::path & work) {
     const auto model = work / "sliding-window-marker.gguf";
-    write_model(model, true, false, width, 0, true, true);
+    write_model(model, "gemma2", false, width, 0, true, true);
     params.model.path = model.string();
     params.cache_ram_mib = 4;
     params.cache_type_k = params.cache_type_v = GGML_TYPE_F32;
@@ -1207,9 +1225,36 @@ static void test_sliding_window_full_size_reader(common_params params, const fs:
     }
 }
 
+static void test_hybrid_window_checkpoint(common_params params, const fs::path & work) {
+    const auto model = work / "hybrid-window.gguf";
+    write_model(model, "lfm2", false, 4, 2);
+    params.model.path = model.string();
+    params.cache_disk.clear();
+    params.cache_ram_mib = 0;
+    params.n_ctx_checkpoints = 8;
+    params.checkpoint_every_nt = 64;
+    params.n_batch = params.n_ubatch = 64;
+    const auto saved = make_prompt(3 + 'y');
+    llama_tokens next(saved.begin(), saved.begin() + 180);
+    next.push_back(3 + 'z');
+
+    for (bool full : {false, true}) {
+        params.swa_full = full;
+        const auto cold = [&] {
+            server_run server(params);
+            return first_token(server.server, next, {}, 0, 0, 128);
+        }();
+        server_run live(params);
+        first_token(live.server, saved, {}, 0, 0, 128);
+        const auto actual = first_token(live.server, next, {}, 0, 0, 128);
+        require_completion(actual, 128, cold.token, "discarded a hybrid checkpoint at its exact resume position");
+        require_cold_probability(actual, cold);
+    }
+}
+
 static void test_llama4_chunk_boundary(common_params params, const fs::path & work) {
     const auto model = work / "chunked.gguf";
-    write_model(model, false, false, 8, 4, true, false, true);
+    write_model(model, "llama4", false, 8, 4);
     params.model.path = model.string();
     params.n_ctx = 9216;
     params.n_batch = params.n_ubatch = 256;
@@ -1239,7 +1284,7 @@ static void test_llama4_chunk_boundary(common_params params, const fs::path & wo
 
 static void test_sliding_window(common_params params, const fs::path & work) {
     const auto model = work / "sliding-window.gguf";
-    write_model(model, true);
+    write_model(model, "gemma2");
     params.model.path = model.string();
     test_sliding_window_writer_settings(params, work);
     test_sliding_window_kv_rotation(params, work);
@@ -1276,7 +1321,7 @@ static void test_sliding_window(common_params params, const fs::path & work) {
 // and a server that shares its cache directory with one of the other factors takes none of its rows.
 static void test_long_rope(common_params params, const fs::path & work) {
     const auto model = work / "long-rope.gguf";
-    write_model(model, false, true);
+    write_model(model, "llama", true);
     params.model.path = model.string();
     params.cache_disk.clear();
     params.cache_ram_mib = 4;
@@ -1440,6 +1485,7 @@ static void test_restart(const fs::path & work) {
 
     test_sliding_window(params, work);
     test_llama4_chunk_boundary(params, work);
+    test_hybrid_window_checkpoint(params, work);
     test_long_rope(params, work);
     test_shifted_slot_file(params, work);
 
