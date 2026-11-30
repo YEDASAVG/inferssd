@@ -1893,6 +1893,29 @@ json oaicompat_chat_params_parse(
                 std::vector<size_t> branch;
                 std::vector<size_t> context_branch;
                 const common_chat_tool another = {"x", "x", R"({"type": "object", "properties": {}})"};
+                if (opt.building_prefix_pack && common_chat_templates_has_windows_agent_layout(opt.tmpls.get())) {
+                    // With a different first function even the first group end is too late. Cross-check
+                    // two disjoint public declarations against the real render so no function's name,
+                    // description or parameter values can enter this checkpoint.
+                    const auto first = render(n_lead, {another}, nullptr);
+                    if (first) {
+                        if (!inputs.tools.empty()) {
+                            const common_chat_tool alternate = {"y", "y", R"({"type":"string"})"};
+                            if (const auto second = render(n_lead, {alternate}, nullptr)) {
+                                branch.push_back(part_end(first, second));
+                            }
+                        }
+                        // Without tools the native template can omit the whole tool preamble. Take the
+                        // preceding complete line, as merged_prefix_chars does for a split system turn.
+                        const size_t without = part_end(render(n_lead, {}, nullptr), first);
+                        if (without > 0) {
+                            const auto newline = chat_params.prompt.rfind('\n', without - 1);
+                            if (newline != std::string::npos) {
+                                branch.push_back(newline + 1);
+                            }
+                        }
+                    }
+                }
                 for (const size_t end : tool_groups) {
                     if (end > inputs.tools.size()) {
                         break;

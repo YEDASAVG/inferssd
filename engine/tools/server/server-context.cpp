@@ -4807,6 +4807,7 @@ int server_context::build_desktop_prefix(common_params params) {
         if (!impl->prompt_cache || !impl->prompt_cache->on_disk()) {
             throw std::runtime_error("producer needs a writable disk cache");
         }
+        impl->chat_params.building_prefix_pack = true;
         const auto render = [&](const json & fixture) {
             if (fixture.contains("messages") != anthropic) {
                 throw std::invalid_argument("use the same protocol for both offline fixtures");
