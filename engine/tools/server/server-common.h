@@ -322,6 +322,9 @@ void server_turn_memory_record(const common_chat_msg & msg, const std::string & 
 // A chat request field set by the conversion of a Responses request (server_chat_convert_responses_to_chatcmpl): the
 // second of its two leading system messages holds the user's context and the first the app's own text, so the
 // shared prefix ends with the first. oaicompat_chat_params_parse reads and removes it.
+// A local Windows agent profile enables the known stock MCP namespaces of that agent.
+inline constexpr const char * SERVER_AGENT_PREFIX_APP = "inferssd_agent_prefix_app";
+
 inline constexpr const char * SERVER_USER_CONTEXT_SYSTEM_MESSAGE = "inferssd_user_context_system_message";
 
 // A chat request field set with SERVER_USER_CONTEXT_SYSTEM_MESSAGE: the number of characters at the end of the

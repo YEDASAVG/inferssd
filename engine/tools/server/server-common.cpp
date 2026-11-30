@@ -1275,10 +1275,11 @@ static std::string server_tool_mcp_server(const json & tool) {
 // a fixed preamble, so its description changes with the tools the app has, as do the tools it declares. A tool is
 // called by its name, so the order says nothing to the model. Returns the end of each group in the new order: the
 // client's own tools, each server's, the custom tools.
-static std::vector<size_t> server_order_tools(json & tools, const std::vector<std::string> & custom_tools) {
+static std::vector<size_t> server_order_tools(json & tools, const std::vector<std::string> & custom_tools, const std::string & app) {
     std::vector<json> own;
     std::vector<std::pair<std::string, json>> servers; // (server, tool)
     std::vector<json> custom;
+    std::vector<std::pair<std::string, json>> optional;
     for (auto & tool : tools) {
         const json function = json_value(tool, "function", json::object());
         const std::string name = function.is_object() ? json_value(function, "name", std::string()) : std::string();
@@ -1288,7 +1289,14 @@ static std::vector<size_t> server_order_tools(json & tools, const std::vector<st
         } else if (server.empty()) {
             own.push_back(std::move(tool));
         } else {
-            servers.emplace_back(std::move(server), std::move(tool));
+            const bool stock = (app == "codex" && (server == "mcp__codex_tui" || server == "mcp__node_repl" ||
+                                server == "mcp__cua_repl")) || (app == "claude-desktop" && (server == "mcp__ccd_session_mgmt" ||
+                                server == "mcp__ccd_sidebar" || server == "mcp__Claude_Browser" ||
+                                server == "mcp__ccd_host" || server == "mcp__ccd_session" ||
+                                server == "mcp__ccd_pr" || server == "mcp__terminal" || server == "mcp__ccd_view" ||
+                                server == "mcp__ccd_window" || server == "mcp__ccd_directory" ||
+                                server == "mcp__ccd_settings" || server == "mcp__ccd_turn"));
+            (app.empty() || stock ? servers : optional).emplace_back(std::move(server), std::move(tool));
         }
     }
     std::stable_sort(servers.begin(), servers.end(), [](const auto & a, const auto & b) { return a.first < b.first; });
@@ -1312,6 +1320,13 @@ static std::vector<size_t> server_order_tools(json & tools, const std::vector<st
     }
     if (!custom.empty()) {
         ends.push_back(ordered.size());
+    }
+    std::stable_sort(optional.begin(), optional.end(), [](const auto & a, const auto & b) { return a.first < b.first; });
+    for (size_t i = 0; i < optional.size(); ++i) {
+        ordered.push_back(std::move(optional[i].second));
+        if (i + 1 == optional.size() || optional[i].first != optional[i + 1].first) {
+            ends.push_back(ordered.size());
+        }
     }
     tools = std::move(ordered);
     return ends;
@@ -1397,7 +1412,9 @@ json oaicompat_chat_params_parse(
     for (const auto & [name, string_input] : code_mode_tools.items()) {
         custom_tools.push_back(name);
     }
-    const std::vector<size_t> tool_groups = has_tools ? server_order_tools(tools, custom_tools) : std::vector<size_t>();
+    const auto agent_app = json_value(body, SERVER_AGENT_PREFIX_APP, std::string());
+    body.erase(SERVER_AGENT_PREFIX_APP);
+    const std::vector<size_t> tool_groups = has_tools ? server_order_tools(tools, custom_tools, agent_app) : std::vector<size_t>();
     auto stream = json_value(body, "stream", false);
     auto tool_choice = json_value(body, "tool_choice", std::string("auto"));
 

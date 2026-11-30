@@ -6,6 +6,10 @@
 // tools, and the shared prefix kept for all of them, are left alone. Runs on token lists and on the server's own
 // chat request step; no model is loaded.
 #include "server-chat.h"
+#include "inferssd/agent-prefix.h"
+#include <filesystem>
+#include <fstream>
+#include <chrono>
 #include "server-common.h"
 #include "server-task.h"
 #include "inferssd/identifiers.h"
@@ -707,8 +711,76 @@ static void test_chatgpt_detail_modes_share_the_context() {
             "and part where the data starts: " + prompt_prose.substr(at_prose));
 }
 
+static void test_windows_agent_profiles() {
+    if (!server_identifier_env::current().windows) {
+        return;
+    }
+    const auto dir = std::filesystem::temp_directory_path() /
+        ("inferssd-agent-profile-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directory(dir);
+    struct cleanup {
+        std::filesystem::path path;
+        ~cleanup() { std::error_code ec; std::filesystem::remove_all(path, ec); }
+    } remove{dir};
+    const std::string base = "You are a coding agent running in the Codex CLI. Follow these test instructions.";
+    const std::string skill = "- example: Use the public example to inspect local files.";
+    const std::string private_skill = "- example: Only inspect red files for the current account.";
+    const std::string approval = "## Approved command prefixes\n- git status";
+    const std::string perms = "<permissions instructions>\nRead only.\n\n" + approval + "\n</permissions instructions>";
+    const json profile = {{"version", 1}, {"app", "codex"}, {"base", {base}}, {"context", {skill}}};
+    std::ofstream(dir / "windows-codex-prefix.json") << profile.dump();
+    const auto make_request = [&](const std::string & desc, const std::string & policy) {
+        return json{{"instructions",base},{"input",json::array({
+            {{"role","developer"},{"content","<skills_instructions>\n"+desc+" (file: r1/example/SKILL.md)\n</skills_instructions>"}},
+            {{"role","developer"},{"content",policy}},{{"role","user"},{"content","hi"}}
+        })}};
+    };
+    const auto a = server_agent_request(make_request(skill,perms),false,dir.u8string());
+    const auto b = server_agent_request(make_request(private_skill,perms),false,dir.u8string());
+    require(a.value(SERVER_AGENT_PREFIX_APP,std::string())=="codex" && a["messages"][0]==b["messages"][0],
+            "the stock passages are shared across users");
+    require(b["messages"][1]["content"].get<std::string>().find(private_skill)!=std::string::npos &&
+            a["messages"][1]["content"].get<std::string>().find(skill)==std::string::npos, "only an exact description is referenced");
+    auto changed = perms;
+    changed.insert(changed.find("\n</permissions"),"\n- git diff");
+    const auto c = server_agent_request(make_request(skill,changed),false,dir.u8string());
+    auto before_data = [](const json & q) {
+        const auto text = q.at("messages")[1].at("content").get<std::string>();
+        const auto suffix = q.at(SERVER_USER_CONTEXT_DATA_CHARS).get<size_t>();
+        return text.substr(0,text.size()-suffix);
+    };
+    require(before_data(a)==before_data(c), "adding approval data preserves its checkpoint");
+    auto unrelated = make_request(skill,perms);
+    unrelated["instructions"]="Unrelated local model instructions.";
+    require(server_agent_request(unrelated,false,dir.u8string())==server_chat_convert_responses_to_chatcmpl(unrelated),
+            "other clients keep their native prompt");
+    const std::string sdk = "You are a Claude agent, built on Anthropic's Claude Agent SDK.";
+    const std::string instruction = "You are an agent working with the user toward their goals.";
+    std::ofstream(dir/"windows-claude-code-prefix.json") << json{{"version",1},{"app","claude-code"},
+        {"base",{instruction}},{"context",{skill}}}.dump();
+    const json claude = {{"system",json::array({{{"type","text"},{"text","x-anthropic-billing-header: cc_entrypoint=sdk-cli;"}},{{"type","text"},{"text",sdk}},{{"type","text"},{"text",instruction}}})},
+        {"messages",json::array({{{"role","user"},{"content","say hi"}},{{"role","system"},
+        {"content","# Environment\n"+private_skill}}})}};
+    const auto cc = server_agent_request(claude,true,dir.u8string());
+    require(cc.value(SERVER_AGENT_PREFIX_APP,std::string())=="claude-code" &&
+            cc["messages"].dump().find(private_skill)!=std::string::npos, "Claude retains custom instructions");
+    auto desktop = claude;
+    desktop["system"][0]["text"] = "x-anthropic-billing-header: cc_entrypoint=claude-desktop-3p;";
+    desktop["system"][1]["text"] = "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK.";
+    std::ofstream(dir/"windows-claude-desktop-prefix.json") << json{{"version",1},{"app","claude-desktop"},
+        {"base",{instruction}},{"context",{skill}}}.dump();
+    require(server_agent_request(desktop,true,dir.u8string()).value(SERVER_AGENT_PREFIX_APP,std::string())=="claude-desktop",
+            "the Code tab selects its own installed profile");
+    const std::string rows = "### Available skills\n- addon-1: Locate item 1.\n- addon-2: Locate item 2.\n"
+        "- addon-3: Locate item 3.\n- addon-4: Locate item 4.\n- addon-7: Send item 7 elsewhere.";
+    auto family = server_agent_request(make_request(rows,perms),false,dir.u8string());
+    require(family.dump().find("1..4 inclusive")!=std::string::npos && family.dump().find("Send item 7 elsewhere.")!=std::string::npos,
+            "compact contiguous sibling descriptions while retaining a distinct description");
+}
+
 int main() {
     try {
+        test_windows_agent_profiles();
         test_supersedes();
         test_memory_cache();
         test_disk_cache();

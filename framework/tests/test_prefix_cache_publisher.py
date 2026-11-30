@@ -244,3 +244,31 @@ def test_legacy_import_inventory_is_read_at_the_advertised_engine(
     output = capsys.readouterr().out
     listing = json.loads(output.split(f"would write {listing_url}:\n", 1)[1])
     assert listing["files"] == [{**entry, "engines": sorted([later, "b" * 40])}]
+
+
+def test_agent_profile_conflicts_across_reasoning_variants(publisher, tmp_path):
+    item = {
+        "app": "claude-code",
+        "os": "windows",
+        "model": "test.gguf",
+        "app_version": "1",
+        "engines": ["c" * 40],
+    }
+    path = tmp_path / "profile.json"
+    doc = {
+        "version": 1,
+        "app": item["app"],
+        "base": ["This sample is a public system instruction."],
+        "context": [],
+    }
+    path.write_text(json.dumps(doc))
+    first = dict(item, sha256="a" * 64, agent_profile=publisher.agent_profile(path, item))
+    second = dict(
+        first,
+        sha256="b" * 64,
+        agent_profile={**doc, "base": ["A second instruction with different text."]},
+    )
+    with pytest.raises(SystemExit, match="variants installed together"):
+        publisher.merged([first], [second])
+    separate = dict(second, engines=["d" * 40])
+    assert len(publisher.merged([first], [separate])) == 2

@@ -100,6 +100,26 @@ def legacy_prefixes(engine: str) -> frozenset[tuple[int, str]]:
     return frozenset(entries)
 
 
+AGENT_PROFILE_APPS = {"codex", "claude-code", "claude-desktop"}
+
+
+def agent_profile(path: Path, item: dict) -> dict:
+    if item["os"] != "windows" or item["app"] not in AGENT_PROFILE_APPS or path.stat().st_size > 512 * 1024:
+        fail(f"{path}: expected a Windows agent prefix profile under 512 KiB")
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(doc, dict) or doc.get("version") != 1 or doc.get("app") != item["app"]:
+        fail(f"{path}: wrong agent prefix profile")
+    for group in ("base", "context"):
+        blocks = doc.get(group)
+        if not isinstance(blocks, list) or len(blocks) > 256 or (group == "base" and not blocks):
+            fail(f"{path}: invalid {group} passages")
+        for text in blocks:
+            if (not isinstance(text, str) or not 32 <= len(text.encode()) <= 65536 or "[WiCi#" in text
+                    or re.search(r"(?i)[A-Z]:[\\/]Users[\\/]|<environment_context>|<workspace_roots>", text)):
+                fail(f"{path}: invalid public passage")
+    return {k: doc[k] for k in ("version", "app", "base", "context")}
+
+
 def version_key(version: str) -> tuple[int, ...]:
     return tuple(int(part) for part in re.findall(r"\d+", version))
 
@@ -116,6 +136,10 @@ def merged(current: list[dict], new: list[dict]) -> list[dict]:
         if same is None:
             files.append(entry)
         else:
+            if "agent_profile" in entry:
+                if same.get("agent_profile", entry["agent_profile"]) != entry["agent_profile"]:
+                    fail("conflicting agent profiles for the same cache")
+                same["agent_profile"] = entry["agent_profile"]
             same["engines"] = sorted(set(same["engines"]) | set(entry["engines"]))
     kept = []
     for entry in files:
@@ -124,6 +148,14 @@ def merged(current: list[dict], new: list[dict]) -> list[dict]:
                           key=version_key, reverse=True)
         if entry["app_version"] in versions[:KEEP_APP_VERSIONS]:
             kept.append(entry)
+    profiles = {}
+    for entry in kept:
+        if "agent_profile" not in entry:
+            continue
+        for engine in entry["engines"]:
+            key = engine, entry["os"], entry["model"], entry["app"]
+            if profiles.setdefault(key, entry["agent_profile"]) != entry["agent_profile"]:
+                fail("conflicting agent profiles for cache variants installed together")
     return kept
 
 
@@ -148,10 +180,12 @@ def main() -> None:
         data = path.read_bytes()
         tokens, has_base_provenance = prompt_metadata(path, data)
         digest = hashlib.sha256(data).hexdigest()
+        profile = ({"agent_profile": agent_profile(base / item["agent_profile"], item)}
+                   if "agent_profile" in item else {})
         planned.append((path, data, has_base_provenance,
                         {"engines": sorted(item["engines"]), "os": item["os"], "model": item["model"],
                          "app": item["app"], "app_version": item["app_version"],
-                         "tokens": tokens, "size": len(data), "sha256": digest}))
+                         "tokens": tokens, "size": len(data), "sha256": digest, **profile}))
 
     status, body = call("GET", f"{SERVICE}/config/{LIST}")
     if status == 200:
@@ -163,6 +197,9 @@ def main() -> None:
         current_files = []
     else:
         fail(f"reading {LIST} answered {status}")
+
+    # Reject incompatible co-installed profiles before sending any blobs.
+    merged(current_files, [entry for _, _, _, entry in planned])
 
     published = {}
     for entry in current_files:

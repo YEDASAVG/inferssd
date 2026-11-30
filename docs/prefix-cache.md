@@ -111,3 +111,25 @@ The publisher updates the entry for the requested system, model, app, app versio
 engine to an existing legacy entry when the size and SHA-256 match both that entry and the native import inventory
 in the named engine commit. Fetch the engine commits before publishing so the publisher can inspect their source.
 The publisher keeps the existing download and verifies the bytes it serves before writing the updated list.
+
+## Windows coding clients
+
+A Windows catalog entry for `codex`, `claude-code` or `claude-desktop` can include an `agent_profile`.
+The publisher accepts a path to a reviewed JSON file in that field and embeds its contents in the catalog.
+The desktop client installs the profile beside the native checkpoints as `windows-<app>-prefix.json`.
+Variants installed together for one engine, model and app must use the same profile.
+
+The profile has integer `version` 1, the catalog `app` name, an ordered `base` array of public system
+passages and a `context` array of public context lines. Generate it from a clean installation. Exclude
+paths, approval lists, private plugins, memory, and user-authored text. Generate separate native checkpoints
+for thinking enabled and disabled. Decode the candidate checkpoint and inspect the entire public system
+turn and every included tool description and schema before publication. For Claude Desktop capture the
+Code tab through its third-party gateway. A built-in scheduled-task tool embeds the home directory in
+its description, so generate the shared checkpoint without the scheduled-tasks namespace.
+
+InferSSD applies the profile on the native Responses or Messages routes when the client signature matches
+and at least three quarters of the profiled base text matches in order by byte count. The system turn
+contains a reference dictionary. Only matching passages become references in the original roles.
+Custom tools and their complete schemas follow the built-in groups. Changed permissions and skill
+descriptions remain in the request. A longer custom suffix lowers the fraction of the whole request
+that a public prefix can cover. Unknown versions with insufficient overlap use the regular conversion.
