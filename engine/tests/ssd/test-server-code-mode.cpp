@@ -303,7 +303,7 @@ static void test_conversion() {
                 messages.dump(),
             "as a function call of exec_command");
 
-    // the app's declared tools precede an optional MCP server, with a checkpoint just before its declaration
+    // the declared tools come last, after the MCP servers' tools, with a point where those end
     server_chat_params opt{};
     opt.use_jinja          = true;
     opt.prefill_assistant  = true;
@@ -325,14 +325,14 @@ static void test_conversion() {
     const std::string prompt = params.at("prompt").get<std::string>();
     const size_t docs  = prompt.find("<tool>mcp__docs::search</tool>");
     const size_t patch_at = prompt.find("<tool>apply_patch</tool>");
-    require(patch_at != std::string::npos && docs != std::string::npos && patch_at < docs &&
+    require(docs != std::string::npos && patch_at == docs + std::string("<tool>mcp__docs::search</tool>").size() &&
                 prompt.find("<tool>functions::wait</tool>") < docs,
-            "the app's code-mode tools precede the optional MCP server: " + prompt.substr(0, 400));
+            "the declared tools after the MCP servers' tools: " + prompt.substr(0, 400));
     bool point = false;
     for (const json & p : json_value(params, "branch_points_chars", json::array())) {
-        point = point || p.get<size_t>() == docs + 1;
+        point = point || p.get<size_t>() == patch_at + 1;
     }
-    require(point, "a point before the optional MCP tool: " + params.at("branch_points_chars").dump());
+    require(point, "a point where the MCP servers' tools end: " + params.at("branch_points_chars").dump());
     require(params.at(SERVER_CODE_MODE) == body.at(SERVER_CODE_MODE), "the field is passed on");
 }
 
@@ -545,6 +545,32 @@ static void test_desktop_profile() {
     require(msgs.at(2).dump().find("each_workspace_root") != std::string::npos &&
             msgs.at(2).dump().find("A/private") != std::string::npos && msgs.at(3).at("content")[0].at("text") == env,
             "fold complete runs only in the initial environment: " + msgs.dump());
+    auto changed_skills = req;
+    auto & catalog = changed_skills["input"][2]["content"].get_ref<std::string &>();
+    const std::string old = "custom-7: Long description.";
+    catalog.replace(catalog.find(old), old.size(), "custom-7: Render table labels.");
+    const auto changed = server_chat_convert_responses_to_chatcmpl(changed_skills, glossary);
+    require(changed["messages"][0] == msgs[0] && tail.find(old) != std::string::npos &&
+            changed["messages"][1]["content"].get<std::string>().find("custom-7: Render table labels.") != std::string::npos,
+            "identical skill names and paths retain distinct request descriptions");
+
+    auto approvals = req;
+    const std::string header = "<permissions instructions>Read only.\n\n## Approved command prefixes\n- git status";
+    auto with_commands = [&](const std::string & more) {
+        approvals["input"][3]["content"] = header + more + "\n</permissions instructions>";
+        return server_chat_convert_responses_to_chatcmpl(approvals, glossary);
+    };
+    const auto one = with_commands(""), two = with_commands("\n- git diff");
+    auto checkpoint = [](const json & request) {
+        const auto text = request["messages"][1]["content"].get<std::string>();
+        const size_t bytes = request.at(SERVER_USER_CONTEXT_DATA_CHARS).get<size_t>();
+        require(bytes && bytes < text.size() && text.substr(text.size() - bytes).find("## Approved command prefixes") != std::string::npos,
+                "the variable suffix contains the approved commands");
+        return text.substr(0, text.size() - bytes);
+    };
+    require(checkpoint(one) == checkpoint(two) && checkpoint(one).find("custom-7") != std::string::npos &&
+            two["messages"][1]["content"].get<std::string>().find("git diff") != std::string::npos,
+            "adding an approved command retains the checkpoint after the skill catalog");
     auto flat = req;
     flat["tools"] = json::array({{{"type", "function"}, {"name", "local_lookup"}, {"parameters", {{"type", "object"}}}}});
     flat["input"].erase(flat["input"].begin());

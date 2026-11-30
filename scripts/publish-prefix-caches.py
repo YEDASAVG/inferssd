@@ -161,6 +161,13 @@ def merged(current: list[dict], new: list[dict]) -> list[dict]:
                           key=version_key, reverse=True)
         if entry["app_version"] in versions[:KEEP_APP_VERSIONS]:
             kept.append(entry)
+    profiles = {}
+    for entry in kept:
+        if "desktop_profile" in entry:
+            for engine in entry["engines"]:
+                key = engine, entry["os"], entry["model"], entry["app"]
+                if profiles.setdefault(key, entry["desktop_profile"]) != entry["desktop_profile"]:
+                    fail("conflicting Desktop profiles for cache variants installed together")
     return kept
 
 
@@ -202,6 +209,9 @@ def main() -> None:
         current_files = []
     else:
         fail(f"reading {LIST} answered {status}")
+
+    # Validate co-installed variants before the first upload.
+    merged(current_files, [entry for _, _, _, entry in planned])
 
     published = {}
     for entry in current_files:

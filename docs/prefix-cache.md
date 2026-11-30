@@ -111,6 +111,7 @@ The publisher updates the entry for the requested system, model, app, app versio
 engine to an existing legacy entry when the size and SHA-256 match both that entry and the native import inventory
 in the named engine commit. Fetch the engine commits before publishing so the publisher can inspect their source.
 The publisher keeps the existing download and verifies the bytes it serves before writing the updated list.
+
 ## Windows Desktop glossary for local Responses requests
 
 A Windows ChatGPT Desktop pack can include a reviewed glossary of public Desktop text. Give its cache entries a
@@ -133,6 +134,7 @@ inspect its decoded tokens before publishing. Changing the rendered glossary req
 
 The shared turn contains the glossary and common tool declarations. The following developer context selects the
 passages that apply, in request order. Local directories, approval settings and additional tools remain request
-specific. A run of at least eight extra skills with the same aliased root and conventional file paths is listed by
-name with the file path template. Full descriptions for that run are obtained by opening the skill file. This trades
-description-based skill discovery for shorter prefill. Small catalogs and nonstandard paths retain their descriptions.
+specific. Skills with conventional paths can share a file path template. Each active skill keeps its
+request-supplied description. Approved commands follow the reusable context checkpoint. Only a matched
+Windows Desktop profile moves external MCP groups after the stock tools. The publisher checks every
+retained version and reasoning variant for an engine and model before uploading their caches.

@@ -5069,6 +5069,7 @@ void server_routes::init_routes() {
         return counted(req, [&](const server_usage_request_ptr & usage) {
         std::vector<raw_buffer> files;
         json body = json::parse(req.body);
+        body.erase(SERVER_DESKTOP_PROFILE);
         json body_parsed = oaicompat_chat_params_parse(
             body,
             meta->chat_params,

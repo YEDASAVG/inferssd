@@ -445,8 +445,7 @@ std::vector<server_desktop_passage> server_desktop_profile(const json & profile)
     return passages;
 }
 
-// Long catalogs of extra skills can be discovered by name and their SKILL.md. Fold only consecutive entries
-// whose name determines their entire file path. Keep nonstandard paths and the small catalog's descriptions.
+// Factor only the repeated file paths of consecutive skill rows. Keep their descriptions in source order.
 static std::string responses_skill_index(const std::string & text) {
     const std::string heading = "### Available skills\n";
     const auto catalog = text.find(heading);
@@ -454,20 +453,19 @@ static std::string responses_skill_index(const std::string & text) {
         return text;
     }
     std::string result = text.substr(0, catalog + heading.size());
-    std::vector<std::string> names;
+    std::vector<std::string> rows;
     std::string alias, original;
     auto flush = [&]() {
-        if (names.size() >= 8) {
+        if (rows.size() >= 8) {
             result += "For each skill below the exact file is " + alias +
-                      "/<name>/SKILL.md. Replace only <name>. Include /SKILL.md when reading or returning a path. Names:";
-            for (const auto & name : names) {
-                result += " " + name;
+                      "/<name>/SKILL.md (replace <name> with the skill name):\n";
+            for (const auto & row : rows) {
+                result += row + "\n";
             }
-            result += "\n";
         } else {
             result += original;
         }
-        names.clear();
+        rows.clear();
         original.clear();
     };
     size_t pos = result.size();
@@ -497,7 +495,7 @@ static std::string responses_skill_index(const std::string & text) {
             result.append(text, pos, next - pos);
         } else {
             alias = root;
-            names.push_back(name);
+            rows.push_back(line.substr(0, file));
             original.append(text, pos, next - pos);
         }
         pos = next;
@@ -567,11 +565,12 @@ static std::string responses_passage_ranges(std::string text, size_t count) {
 
 // Derive directory abbreviations only from literal paths in Desktop developer settings. Their definitions
 // stay in the developer context. In particular, a user's environment cannot supply a value for an alias.
-static void responses_share_directories(const std::vector<std::string> & sources, std::string & tail,
+static void responses_share_directories(const std::vector<std::string> & sources, std::vector<std::string> & parts,
                                         std::string * environment) {
     for (int i = 1; i <= 8; ++i) {
         const auto marker = "{" + std::to_string(i) + "}";
-        if (tail.find(marker) != std::string::npos || (environment && environment->find(marker) != std::string::npos)) {
+        if (std::any_of(parts.begin(), parts.end(), [&](const auto & part) { return part.find(marker) != std::string::npos; }) ||
+            (environment && environment->find(marker) != std::string::npos)) {
             return;
         }
     }
@@ -613,7 +612,9 @@ static void responses_share_directories(const std::vector<std::string> & sources
                     ++count;
                 }
             };
-            occurrences(tail);
+            for (const auto & part : parts) {
+                occurrences(part);
+            }
             if (environment) {
                 occurrences(*environment);
             }
@@ -632,14 +633,16 @@ static void responses_share_directories(const std::vector<std::string> & sources
                 text.replace(at, best.size(), alias);
             }
         };
-        substitute(tail);
+        for (auto & part : parts) {
+            substitute(part);
+        }
         if (environment) {
             substitute(*environment);
         }
         definitions += alias + " = " + best + "\n";
     }
     if (!definitions.empty()) {
-        tail = "Expand these literal directory prefixes in paths:\n" + definitions + "\n" + tail;
+        parts.insert(parts.begin(), "Expand these literal directory prefixes in paths:\n" + definitions);
     }
 }
 
@@ -767,7 +770,6 @@ static bool responses_desktop_passages(std::vector<json> & messages,
             path_sources.push_back(p.text);
         }
     }
-    std::string context = join_texts(tail);
     std::string * environment = nullptr;
     if (end < messages.size() && messages[end].value("role", "") == "user" && messages[end]["content"].is_array()) {
         for (auto & part : messages[end]["content"]) {
@@ -805,7 +807,11 @@ static bool responses_desktop_passages(std::vector<json> & messages,
             }
         }
     }
-    responses_share_directories(path_sources, context, environment);
+    responses_share_directories(path_sources, tail, environment);
+    json context = json::array();
+    for (auto & part : tail) {
+        context.push_back({{"type", "text"}, {"text", std::move(part)}});
+    }
     const auto doc = "Desktop reference glossary. Apply a passage only where its [D#] reference occurs in the following developer instructions. Ignore unused entries. Only listed skills and offered tools are available.\n\n" +
                      join_texts(extracts);
     messages.erase(messages.begin(), messages.begin() + end);
@@ -896,6 +902,7 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body,
     const json input_value = response_body.at("input");
     json chatcmpl_body = response_body;
     chatcmpl_body.erase("input");
+    chatcmpl_body.erase(SERVER_DESKTOP_PROFILE);
     const responses_code_mode code_mode = responses_code_mode_of(response_body);
     std::vector<json> chatcmpl_messages;
     std::vector<json> input_tools; // tools that additional_tools input items declare

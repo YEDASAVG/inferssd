@@ -269,3 +269,20 @@ def test_public_desktop_glossary(tmp_path):
     path.write_text(json.dumps(profile))
     with pytest.raises(SystemExit, match="invalid Desktop passage"):
         api["desktop_profile"](path, item)
+
+
+def test_coinstalled_desktop_profiles(publisher):
+    first = dict(
+        os="windows",
+        model="test.gguf",
+        app="chatgpt-desktop",
+        app_version="1",
+        sha256="a" * 64,
+        engines=["1" * 40],
+        desktop_profile={"version": 1, "passages": ["first"]},
+    )
+    other = dict(first, sha256="b" * 64, desktop_profile={"version": 1, "passages": ["second"]})
+    for version in ("1", "2"):
+        with pytest.raises(SystemExit, match="variants installed together"):
+            publisher.merged([first], [dict(other, app_version=version)])
+    assert len(publisher.merged([first], [dict(other, engines=["2" * 40])])) == 2

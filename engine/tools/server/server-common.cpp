@@ -1391,7 +1391,7 @@ json oaicompat_chat_params_parse(
     for (const auto & [name, string_input] : code_mode_tools.items()) {
         custom_tools.push_back(name);
     }
-    const bool desktop_tools = !code_mode_tools.empty() || json_value(body, SERVER_DESKTOP_PROFILE, false);
+    const bool desktop_tools = json_value(body, SERVER_DESKTOP_PROFILE, false);
     body.erase(SERVER_DESKTOP_PROFILE);
     const auto tool_groups = has_tools ? server_order_tools(tools, custom_tools, desktop_tools) : std::vector<size_t>{};
     auto stream = json_value(body, "stream", false);

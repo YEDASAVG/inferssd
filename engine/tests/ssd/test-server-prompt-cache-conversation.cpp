@@ -534,6 +534,7 @@ static void test_chat_request_reports_branch_points() {
     json desktop = body;
     desktop["tools"] = json::array({tool("read"), tool("mcp__cua_repl::js"), tool("mcp__codex_app__about")});
     desktop[SERVER_CODE_MODE] = {{"exec", "functions::exec"}, {"tools", {{"mcp__codex_app__about", false}}}};
+    desktop[SERVER_DESKTOP_PROFILE] = true;
     const auto stock = parse(desktop);
     desktop["tools"].insert(desktop["tools"].begin(), tool("mcp__aaa::lookup"));
     desktop["tools"].push_back(tool("mcp__zzz__search"));
@@ -546,6 +547,10 @@ static void test_chat_request_reports_branch_points() {
             "the stock and extended Code Mode tool lists share their final app-tool checkpoint");
     require(extended.at("prompt").get<std::string>().rfind(boundary + "tool>mcp__aaa::lookup</tool><tool>mcp__zzz__search</tool>", 0) == 0,
             "standalone and exec-declared MCP tools follow the complete public tool block");
+
+    desktop.erase(SERVER_DESKTOP_PROFILE);
+    require(parse(desktop).at("prompt").get<std::string>().rfind(system + "<tool>read</tool><tool>mcp__aaa::lookup</tool>", 0) == 0,
+            "generic Code Mode retains the stock order without a matched Desktop profile");
 
     // a Responses request's user context with the approved commands at its end
     const std::string data = "\n\n## Approved command prefixes\n- [\"git\", \"status\"]";
