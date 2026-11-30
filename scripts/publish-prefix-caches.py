@@ -116,7 +116,7 @@ def desktop_profile(path: Path, item: dict) -> dict:
         fail(f"{path}: expected a Windows ChatGPT Desktop glossary under 512 KiB")
     profile = json.loads(path.read_text(encoding="utf-8"))
     fields = {
-        "instructions", "instructions_alias", "app-context", "app_copy", "deferred_tool", "permission_help",
+        "instructions", "instructions_alias", "instructions_stock", "app-context", "app_copy", "deferred_tool", "permission_help",
         "skills_instructions", "multi_agent_role", "multi_agent_mode", "collaboration_mode",
     }
     if not isinstance(profile, dict) or type(profile.get("version")) is not int or profile["version"] != 1:
@@ -128,7 +128,7 @@ def desktop_profile(path: Path, item: dict) -> dict:
         if (not isinstance(p, dict) or set(p) - {"field", "text", "skill_path"}
                 or p.get("field") not in fields or not isinstance(p.get("text"), str)):
             fail(f"{path}: invalid Desktop passage")
-        if p["field"] not in {"instructions", "instructions_alias"} and re.search(
+        if p["field"] not in {"instructions", "instructions_alias", "instructions_stock"} and re.search(
                 r"\b[A-Za-z]:[\\/](?!/)|<environment_context>|<permissions instructions>|<permission_profile", p["text"]):
             fail(f"{path}: host-specific content in a public Desktop passage")
         if "skill_path" in p:
@@ -138,7 +138,10 @@ def desktop_profile(path: Path, item: dict) -> dict:
                 fail(f"{path}: invalid relative skill file")
         if not 32 <= len(p["text"].encode()) <= 65536:
             fail(f"{path}: invalid Desktop passage length")
-    if not any(p["field"] == "instructions" for p in passages):
+    instruction_fields = {p["field"] for p in passages}
+    if "instructions_stock" in instruction_fields and instruction_fields & {"instructions", "instructions_alias"}:
+        fail(f"{path}: cannot mix complete stock instructions and legacy Desktop instruction passages")
+    if not instruction_fields & {"instructions", "instructions_stock"}:
         fail(f"{path}: missing Desktop instructions")
     return {"version": 1, "passages": passages, **tool_layout_options(path, profile, item["app"])}
 
