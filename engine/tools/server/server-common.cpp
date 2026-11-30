@@ -1293,7 +1293,7 @@ static bool server_bundled_mcp(const std::string & app, const std::string & serv
 // not invalidate the checkpoint after the tools shipped by the app.
 static std::vector<size_t> server_order_tools(json & tools, const std::vector<std::string> & custom_tools,
                                               const std::string & app, bool canonical) {
-    enum group { own, mcp, custom, optional_app, optional_mcp };
+    enum group { own, versioned_app, mcp, custom, optional_app, optional_mcp };
     struct ordered_tool {
         group       kind;
         std::string server;
@@ -1317,7 +1317,11 @@ static std::vector<size_t> server_order_tools(json & tools, const std::vector<st
         } else if (!server.empty()) {
             kind = optional ? optional_mcp : mcp;
         }
-        if (canonical && ((app == "codex" && name == "view_image") ||
+        // Codex versions describe the shell login default differently (true or inherited).
+        // Keep the client's exact declaration after the stable root tools and before optional plugins.
+        if (canonical && app == "codex" && kind == own && name == "exec_command") {
+            kind = versioned_app;
+        } else if (canonical && ((app == "codex" && name == "view_image") ||
                           (app == "claude-code" && name == "ScheduleWakeup") ||
                           (app == "chatgpt-desktop" && server_tool_mcp_server(name) == "mcp__cua_repl"))) {
             kind = optional_app;
