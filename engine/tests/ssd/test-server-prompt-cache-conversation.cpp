@@ -792,6 +792,52 @@ static void test_compact_schema_display() {
     require(compact_parameter_schema(tricky) == tricky, "required keys without a listed property remain exact");
 }
 
+static void test_first_tool_branch(server_chat_params & opt, const std::string & model, bool compact) {
+    const auto tool = [](const std::string & name) {
+        return json{{"type", "function"}, {"function", {{"name", name}, {"description", "Private help for " + name},
+            {"parameters", {{"type", "object"}, {"properties", json::object()}}}}}};
+    };
+    const auto a = tool("AlphaPermit"), b = tool("BetaPermit"), c = tool("GammaPermit");
+    std::string glossary = "Shared tool policy.\n";
+    for (size_t i = 0; i < 32; ++i) {
+        glossary += "Always follow project instruction " + std::to_string(i) + ".\n";
+    }
+    const auto render = [&](json tools) {
+        json body = {
+            {SERVER_AGENT_PREFIX_APP, "claude-code"}, {SERVER_CANONICAL_TOOL_ORDER, true},
+            {SERVER_USER_CONTEXT_SYSTEM_MESSAGE, true}, {SERVER_COMPACT_TOOL_SCHEMAS, compact}, {"tools", std::move(tools)},
+            {"messages", {{{"role", "system"}, {"content", glossary}},
+                          {{"role", "system"}, {"content", "Private project policy."}},
+                          {{"role", "user"}, {"content", "Private user turn."}}}}
+        };
+        std::vector<raw_buffer> files;
+        return oaicompat_chat_params_parse(body, opt, files);
+    };
+    opt.building_prefix_pack = false;
+    const auto live = render({a, b, c});
+    opt.building_prefix_pack = true;
+    const auto base = render({a, b, c});
+    const auto & prompt = base.at("prompt").get_ref<const std::string &>();
+    require(live.at("prompt") == prompt && live.at("chat_parser") == base.at("chat_parser"),
+            model + " renders the same prompt and parser in the producer and serving process");
+    const auto points = base.value("branch_points_chars", std::vector<size_t>{});
+    const size_t first_value = std::min(prompt.find("AlphaPermit"), prompt.find("Private help for AlphaPermit"));
+    const auto old = live.value("branch_points_chars", std::vector<size_t>{});
+    require(std::none_of(old.begin(), old.end(), [&](size_t n) { return n <= first_value; }),
+            model + " keeps the additional probes off the serving path");
+    for (const auto & group : {json{b, c}, json{a, c}, json::array(), json{tool("AardvarkSetting"), a, b, c}}) {
+        const auto changed = render(group);
+        const auto & other = changed.at("prompt").get_ref<const std::string &>();
+        const size_t shared = std::mismatch(prompt.begin(), prompt.end(), other.begin(), other.end()).first - prompt.begin();
+        auto ends = changed.value("branch_points_chars", std::vector<size_t>{});
+        ends.push_back(changed.at("shared_prefix_chars").get<size_t>());
+        require(std::any_of(points.begin(), points.end(), [&](size_t point) {
+            return point >= glossary.size() / 2 && point <= shared && point <= first_value &&
+                   std::find(ends.begin(), ends.end(), point) != ends.end();
+        }), model + " preserves a public checkpoint with " + std::to_string(group.size()) + " tools");
+    }
+}
+
 static void test_profile_tool_layout(const std::filesystem::path & directory, const json & codex, const json & chatgpt,
                                      const json & cli, const json & desktop) {
     for (const char * file : {"windows-codex-prefix.json", "windows-desktop-profile.json",
@@ -838,6 +884,9 @@ static void test_profile_tool_layout(const std::filesystem::path & directory, co
         server_chat_params opt{};
         opt.use_jinja = true;
         opt.tmpls = common_chat_templates_init(nullptr, tmpl);
+        test_first_tool_branch(opt, name, false);
+        test_first_tool_branch(opt, name, true);
+        opt.building_prefix_pack = false;
         for (auto req : {codex, chatgpt, cli, desktop}) {
             const bool anthropic = req.contains("messages");
             if (anthropic) {

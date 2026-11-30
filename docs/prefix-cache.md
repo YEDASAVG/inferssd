@@ -198,6 +198,9 @@ tool names within each group and move optional app tools behind the mandatory gr
 companion at production and serving. For a hybrid model, enable at least one context checkpoint
 when producing the pack. The offline prefill stops at tool-group boundaries, and the partial
 states travel inside the shared prefix file so that adding tools can restore an earlier boundary.
+For the supported Qwen3.6 and Gemma 4 templates, the producer also checks where the prompt first
+changes with a different first declaration or an empty tool list. A rebuilt pack can retain the
+public tokens before each such change. The probes run only during production.
 
 For recognized Windows Responses clients with a canonical companion, both layouts offer only the tools
 declared by the request, including `additional_tools` and the actual exported functions of a code-mode exec.

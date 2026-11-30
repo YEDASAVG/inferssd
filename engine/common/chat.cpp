@@ -617,6 +617,10 @@ bool common_chat_templates_was_explicit(const struct common_chat_templates * tmp
     return tmpls->has_explicit_template;
 }
 
+bool common_chat_templates_has_windows_agent_layout(const struct common_chat_templates * tmpls) {
+    return tmpls->windows_agent_tools != nullptr;
+}
+
 // LFM2 format detection: template uses <|tool_list_start|>[...]<|tool_list_end|> around the tool list
 // and <|tool_call_start|>[...]<|tool_call_end|> around each tool call
 static bool is_lfm2_template(const std::string & src) {

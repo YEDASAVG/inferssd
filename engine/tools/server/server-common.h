@@ -307,6 +307,7 @@ struct server_chat_params {
     std::string media_path;
     bool force_pure_content = false;
     std::optional<common_chat_reasoning> reasoning; // what the template offers for thinking, read once at load
+    bool building_prefix_pack = false;
 };
 
 // used by /completions endpoint
