@@ -1282,10 +1282,36 @@ static void test_llama4_chunk_boundary(common_params params, const fs::path & wo
     }
 }
 
+static void test_reused_chunk_rows(common_params params) {
+    params.swa_full = true; // shifting needs equal capacities for the sliding and full-attention layers
+    params.cache_disk.clear();
+    params.cache_ram_mib = 0;
+    // Removing the 16 marker tokens moves the 48-token suffix next to the opening.
+    llama_tokens original(16, base_token);
+    original.resize(32, adapted_token);
+    original.resize(80, 3 + 'x');
+    llama_tokens shortened(original.begin(), original.begin() + 16);
+    shortened.insert(shortened.end(), original.begin() + 32, original.end());
+    shortened.push_back(3 + 'y');
+    llama_tokens followup(shortened.begin(), shortened.begin() + 32);
+    followup.push_back(3 + 'z');
+
+    server_run cold(params);
+    const auto reference = first_token(cold.server, followup, {}, 0, 0, 0);
+    server_run live(params);
+    first_token(live.server, original, {}, 0, 0, 0);
+    const auto moved = first_token(live.server, shortened, {}, 0, 0, 0, 8);
+    require(moved.cached == 64, "the request did not reuse the shifted chunk");
+    const auto actual = first_token(live.server, followup, {}, 0, 0, 0);
+    require_completion(actual, 16, reference.token, "the next request reused rows from a shifted chunk");
+    require_cold_probability(actual, reference);
+}
+
 static void test_sliding_window(common_params params, const fs::path & work) {
     const auto model = work / "sliding-window.gguf";
     write_model(model, "gemma2");
     params.model.path = model.string();
+    test_reused_chunk_rows(params);
     test_sliding_window_writer_settings(params, work);
     test_sliding_window_kv_rotation(params, work);
     test_sliding_window_non_causal_slot(params);
