@@ -1,6 +1,7 @@
 
 #include "server-context.h"
 #include "server-chat.h"
+#include "inferssd/identifiers.h"
 #include "server-common.h"
 #include "server-http.h"
 #include "server-task.h"
@@ -4501,6 +4502,31 @@ server_routes::server_routes(const common_params & params, server_context & ctx_
     init_routes();
 }
 
+// WiCi may install the pack after the engine starts. Open the atomically replaced companion on each local
+// Responses request so installation and removal take effect without restarting the user's Desktop session.
+static std::vector<server_desktop_passage> read_desktop_profile(const std::string & directory) {
+    if (directory.empty() || !server_identifier_env::current().windows) {
+        return {};
+    }
+    std::ifstream file(std::filesystem::u8path(directory) / "windows-desktop-profile.json",
+                       std::ios::binary | std::ios::ate);
+    const auto size = file.tellg();
+    if (size <= 0 || size > 512 * 1024) {
+        return {};
+    }
+    file.seekg(0);
+    std::string data(static_cast<size_t>(size), '\0');
+    if (!file.read(data.data(), size)) {
+        return {};
+    }
+    try {
+        return server_desktop_profile(json::parse(data));
+    } catch (const std::exception & e) {
+        SRV_WRN("could not read Windows Desktop prefix profile: %s\n", e.what());
+        return {};
+    }
+}
+
 void server_routes::init_routes() {
     // IMPORTANT: all lambda functions must start with create_response()
     // this is to ensure that the server_res_generator can handle sleeping case correctly
@@ -4906,7 +4932,7 @@ void server_routes::init_routes() {
         // counted before the body is read, so a request that fails to parse still counts
         return counted(req, [&](const server_usage_request_ptr & usage) {
         std::vector<raw_buffer> files;
-        json body = server_chat_convert_responses_to_chatcmpl(json::parse(req.body));
+        json body = server_chat_convert_responses_to_chatcmpl(json::parse(req.body), read_desktop_profile(params.prefix_cache));
         SRV_DBG("%s\n", "Request converted: OpenAI Responses -> OpenAI Chat Completions");
         SRV_DBG("converted request: %s\n", body.dump().c_str());
         json body_parsed = oaicompat_chat_params_parse(

@@ -100,6 +100,27 @@ def legacy_prefixes(engine: str) -> frozenset[tuple[int, str]]:
     return frozenset(entries)
 
 
+def desktop_profile(path: Path, item: dict) -> dict:
+    """A reviewed public glossary, shared by both reasoning variants of the Windows Desktop pack."""
+    if item["os"] != "windows" or item["app"] != "chatgpt-desktop" or path.stat().st_size > 512 * 1024:
+        fail(f"{path}: expected a Windows ChatGPT Desktop glossary under 512 KiB")
+    profile = json.loads(path.read_text(encoding="utf-8"))
+    fields = {"instructions", "instructions_alias", "app-context", "skills_instructions", "multi_agent_role", "multi_agent_mode", "collaboration_mode"}
+    if not isinstance(profile, dict) or profile.get("version") != 1:
+        fail(f"{path}: invalid Desktop profile version")
+    passages = profile.get("passages")
+    if not isinstance(passages, list) or not 1 <= len(passages) <= 256:
+        fail(f"{path}: invalid Desktop passages")
+    for p in passages:
+        if not isinstance(p, dict) or set(p) != {"field", "text"} or p["field"] not in fields or not isinstance(p["text"], str):
+            fail(f"{path}: invalid Desktop passage")
+        if not 32 <= len(p["text"].encode()) <= 65536:
+            fail(f"{path}: invalid Desktop passage length")
+    if not any(p["field"] == "instructions" for p in passages):
+        fail(f"{path}: missing Desktop instructions")
+    return {"version": 1, "passages": passages}
+
+
 def version_key(version: str) -> tuple[int, ...]:
     return tuple(int(part) for part in re.findall(r"\d+", version))
 
@@ -116,6 +137,10 @@ def merged(current: list[dict], new: list[dict]) -> list[dict]:
         if same is None:
             files.append(entry)
         else:
+            if "desktop_profile" in entry:
+                if "desktop_profile" in same and same["desktop_profile"] != entry["desktop_profile"]:
+                    fail("the same prefix cache cannot use two Desktop profiles")
+                same["desktop_profile"] = entry["desktop_profile"]
             same["engines"] = sorted(set(same["engines"]) | set(entry["engines"]))
     kept = []
     for entry in files:
@@ -148,10 +173,12 @@ def main() -> None:
         data = path.read_bytes()
         tokens, has_base_provenance = prompt_metadata(path, data)
         digest = hashlib.sha256(data).hexdigest()
+        profile = ({"desktop_profile": desktop_profile(base / item["desktop_profile"], item)}
+                   if "desktop_profile" in item else {})
         planned.append((path, data, has_base_provenance,
                         {"engines": sorted(item["engines"]), "os": item["os"], "model": item["model"],
                          "app": item["app"], "app_version": item["app_version"],
-                         "tokens": tokens, "size": len(data), "sha256": digest}))
+                         "tokens": tokens, "size": len(data), "sha256": digest, **profile}))
 
     status, body = call("GET", f"{SERVICE}/config/{LIST}")
     if status == 200:

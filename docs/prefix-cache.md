@@ -105,3 +105,27 @@ The publisher updates the entry for the requested system, model, app, app versio
 engine to an existing legacy entry when the size and SHA-256 match both that entry and the native import inventory
 in the named engine commit. Fetch the engine commits before publishing so the publisher can inspect their source.
 The publisher keeps the existing download and verifies the bytes it serves before writing the updated list.
+## Windows Desktop glossary for local Code Mode requests
+
+A Windows ChatGPT Desktop pack can include a reviewed glossary of public Desktop text. Give its cache entries a
+`desktop_profile` path in the publisher input. The publisher embeds the JSON in the catalog and WiCi Infer installs
+`windows-desktop-profile.json` beside that model's verified caches. Use the same glossary for both Gemma reasoning
+variants. InferSSD reads it on a Responses request, including when WiCi installed the pack after the engine started.
+
+The file has `version` 1 and an ordered `passages` array. Each passage has a `field` and its original `text`.
+Supported fields are `instructions`, `app-context`, `skills_instructions`, `collaboration_mode`, `multi_agent_role`,
+`multi_agent_mode`, and `instructions_alias`. An alias is a complete, verified stock system text from another client
+version. Only a whole-field match replaces it with the canonical instruction passages in order. Keep alias entries
+last so adding one preserves the references of existing packs. Ordinary inputs need at least three quarters of the
+canonical instruction bytes to match reviewed passages at line boundaries.
+
+Build the glossary and the producing request from public client defaults. Keep user skills, paths, permissions and
+private tool declarations out of the producing request. Use the same glossary during generation and serving. Save
+the native checkpoint ending at the first system turn, before the developer context and the first user turn, and
+inspect its decoded tokens before publishing. Changing the rendered glossary requires new checkpoints.
+
+The shared turn contains the glossary and common tool declarations. The following developer context selects the
+passages that apply, in request order. Local directories, approval settings and additional tools remain request
+specific. A run of at least eight extra skills with the same aliased root and conventional file paths is listed by
+name with the file path template. Full descriptions for that run are obtained by opening the skill file. This trades
+description-based skill discovery for shorter prefill. Small catalogs and nonstandard paths retain their descriptions.

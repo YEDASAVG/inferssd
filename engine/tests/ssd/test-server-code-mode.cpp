@@ -10,6 +10,7 @@
 #include "chat.h"
 #include "llama-cpp.h"
 #include "inferssd/code-mode.h"
+#include "inferssd/identifiers.h"
 
 #include <cstdio>
 #include <fstream>
@@ -499,6 +500,66 @@ static void test_output(const llama_vocab * vocab) {
     }
 }
 
+static void test_desktop_profile() {
+    const std::string base = "Common Windows Desktop instructions for the test client.";
+    const std::string skill = "- shared: A skill providing shared public information.";
+    const auto glossary = server_desktop_profile({{"version", 1}, {"passages", json::array({
+        {{"field", "instructions"}, {"text", base}}, {{"field", "skills_instructions"}, {"text", skill}}
+    })}});
+    require(glossary.size() == 2, "loaded public glossary");
+    require(server_desktop_profile({{"version", 1}, {"passages", json::array({
+        {{"field", "permissions instructions"}, {"text", base}}})}}).empty(), "permissions stay local");
+    std::string skills = "<skills_instructions>\n### Available skills\n" + skill + " (file: r0/shared/SKILL.md)\n";
+    for (int i = 0; i < 8; ++i) {
+        const auto name = "custom-" + std::to_string(i);
+        skills += "- " + name + ": Long description. (file: r1/" + name + "/SKILL.md)\n";
+    }
+    skills += "- alternate: Keep my description. (file: r1/different/SKILL.md)\n</skills_instructions>";
+    const std::string rules = "<permissions instructions>Read only private-root.</permissions instructions>";
+    const std::string env = "<environment_context><workspace_roots><root>C:/Workspace/First</root><root>C:/Workspace/Second</root></workspace_roots>"
+        "<permission_profile type=\"managed\"><file_system type=\"restricted\">"
+        "<entry access=\"write\"><path>C:/Workspace/First</path></entry><entry access=\"write\"><path>C:/Workspace/Second</path></entry>"
+        "<entry access=\"read\"><path>A/private</path></entry></file_system></permission_profile></environment_context>";
+    json items = json::array();
+    for (const auto & block : {std::string("<app-context>\n# Codex desktop context\n</app-context>"), skills, rules}) {
+        items.push_back({{"role", "developer"}, {"content", block}});
+    }
+    items.push_back(user_message(env.c_str()));
+    items.push_back(user_message(env.c_str()));
+    auto req = app_request("windows", items, {{"instructions", "Custom opening.\n" + base}});
+    const auto normal = server_chat_convert_responses_to_chatcmpl(req);
+    const auto result = server_chat_convert_responses_to_chatcmpl(req, glossary);
+    if (!server_identifier_env::current().windows) {
+        require(normal == result, "non-Windows conversion unchanged");
+        return;
+    }
+    const auto & msgs = result.at("messages");
+    const auto first = msgs.at(0).at("content").get<std::string>();
+    const auto tail = msgs.at(1).at("content").get<std::string>();
+    require(first.find(skill) != std::string::npos && first.find("private-root") == std::string::npos &&
+            first.find("custom-7") == std::string::npos, "public glossary only");
+    require(tail.find("Custom opening.") != std::string::npos && tail.find(rules) != std::string::npos &&
+            tail.find("@ r0/shared") != std::string::npos && tail.find("custom-7") != std::string::npos &&
+            tail.find("r1/<name>/SKILL.md") != std::string::npos && tail.find("Keep my description.") != std::string::npos,
+            "catalog names, paths and active rules survive");
+    require(msgs.at(2).dump().find("each_workspace_root") != std::string::npos &&
+            msgs.at(2).dump().find("A/private") != std::string::npos && msgs.at(3).at("content")[0].at("text") == env,
+            "fold complete runs only in the initial environment: " + msgs.dump());
+    auto aliased = glossary;
+    aliased.push_back({"instructions_alias", "An old Desktop version with reviewed stock instructions."});
+    req["instructions"] = aliased.back().text;
+    auto canonical = req;
+    canonical["instructions"] = base;
+    require(server_chat_convert_responses_to_chatcmpl(req, aliased) == server_chat_convert_responses_to_chatcmpl(canonical, aliased),
+            "known stock alias canonicalized before layout");
+    req["instructions"] = aliased.back().text + " My custom instructions.";
+    require(server_chat_convert_responses_to_chatcmpl(req, aliased) == server_chat_convert_responses_to_chatcmpl(req),
+            "customized alias preserved");
+    req["instructions"] = "Unrelated request.";
+    require(server_chat_convert_responses_to_chatcmpl(req, glossary) == server_chat_convert_responses_to_chatcmpl(req),
+            "unknown client falls back");
+}
+
 int main(int argc, char ** argv) {
     if (argc != 2) {
         std::fprintf(stderr, "usage: %s <vocabulary gguf>\n", argv[0]);
@@ -512,6 +573,7 @@ int main(int argc, char ** argv) {
         test_types();
         test_scripts();
         test_conversion();
+        test_desktop_profile();
         test_other_requests();
         vocabulary vocab(argv[1]);
         test_output(llama_model_get_vocab(vocab.model.get()));
