@@ -16,7 +16,7 @@ struct server_prompt_cache_testing {
                                   const std::vector<const server_prompt *> & refused) {
         const server_prompt_checkpoint * checkpoint = nullptr;
         int64_t n = 0;
-        auto it = cache.best_to_load(server_prompt{}, request, 0, COMMON_CONTEXT_SEQ_RM_TYPE_FULL, &checkpoint, &n, refused);
+        auto it = cache.best_to_load(server_prompt{}, request, 0, COMMON_CONTEXT_SEQ_RM_TYPE_FULL, nullptr, &checkpoint, &n, refused);
         return it == cache.states.end() ? 0 : n;
     }
 
