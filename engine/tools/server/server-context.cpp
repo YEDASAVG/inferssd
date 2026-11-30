@@ -950,6 +950,14 @@ public:
     // usage events for the host, or nullptr when INFERSSD_USAGE_DIR is unset
     const std::shared_ptr<server_usage_log> usage_log = server_usage_log::from_environment();
 
+    // A route holds an awake request while consulting the index. Wake can replace both cache and slots.
+    size_t reusable_tokens(const server_tokens & tokens) const {
+        if (!prompt_cache || slots.empty() || !params_base.lora_adapters.empty()) {
+            return 0;
+        }
+        return prompt_cache->reusable_tokens(tokens, slots.front().cache_seq_rm_type);
+    }
+
     // only after the main loop has stopped: the running tasks' counts go to their records, then every open
     // record is written as it stands
     void finish_usage() {
@@ -4295,8 +4303,6 @@ server_context_meta server_context::get_meta() const {
         /* has_inp_audio          */ impl->chat_params.allow_audio,
         /* json_webui_settings    */ impl->json_webui_settings,
         /* slot_n_ctx             */ impl->get_slot_n_ctx(),
-        /* prompt_cache           */ impl->params_base.lora_adapters.empty() ? impl->prompt_cache.get() : nullptr,
-        /* cache_seq_rm_type      */ impl->slots.empty() ? COMMON_CONTEXT_SEQ_RM_TYPE_NO : impl->slots.front().cache_seq_rm_type,
         /* pooling_type           */ llama_pooling_type(impl->ctx),
 
         /* chat_params            */ impl->chat_params,
@@ -4357,51 +4363,6 @@ void server_context::on_sleeping_changed(std::function<void(bool)> callback) {
 // server_routes
 //
 
-std::optional<json> server_routes::native_profile_alternative(const server_http_req & req, const json & data,
-        const server_tokens & tokens, bool anthropic, std::vector<raw_buffer> & native_files) const {
-    const auto requested = json_value(data, "n_predict", json_value(data, "max_completion_tokens",
-                               json_value(data, "max_tokens", params.n_predict)));
-    const auto budget = requested < 0 ? params.n_predict : requested;
-    const bool short_on_space = int64_t(tokens.size()) + std::max(1, budget) > meta->slot_n_ctx;
-    // An offline pack builder has to create the first checkpoint before any can match.
-    const char * build = std::getenv("INFERSSD_BUILD_PREFIX_PROFILE");
-    const bool generating = build && std::string_view(build) == "1";
-    if (generating && !short_on_space) {
-        return std::nullopt;
-    }
-    const auto raw = json::parse(req.body);
-    auto original = anthropic ? server_chat_convert_anthropic_to_oai(raw) : server_chat_convert_responses_to_chatcmpl(raw);
-    const auto native = [&]() {
-        native_files.clear();
-        return oaicompat_chat_params_parse(original, meta->chat_params, native_files);
-    };
-    if (!meta->prompt_cache || data.contains("lora") || !json_value(data, "cache_prompt", params.cache_prompt)) {
-        return native();
-    }
-    const size_t hit = generating ? 0 : meta->prompt_cache->reusable_tokens(tokens, meta->cache_seq_rm_type);
-    if (!generating && !hit) {
-        return native();
-    }
-    // The comparison needs only the native token IDs. Compute native tool-group and conversation
-    // checkpoints only if the native layout is actually submitted to the queue.
-    auto preview = original;
-    auto comparison = oaicompat_chat_params_parse(preview, meta->chat_params, native_files, false);
-    if (!native_files.empty()) {
-        return native();
-    }
-    const server_tokens plain(tokenize_chat_prompt(ctx_server.vocab, comparison), false);
-    if (short_on_space && plain.size() < tokens.size()) {
-        return native();
-    }
-    if (!generating) {
-        const size_t plain_hit = meta->prompt_cache->reusable_tokens(plain, meta->cache_seq_rm_type);
-        if (tokens.size() - hit >= plain.size() - plain_hit) {
-            return native();
-        }
-    }
-    return std::nullopt;
-}
-
 std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             const server_http_req & req,
             server_task_type type,
@@ -4409,7 +4370,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             const std::vector<raw_buffer> & files,
             task_response_type res_type,
             server_usage_request_ptr usage,
-            bool profile_applied) {
+            std::optional<server_tokens> prepared) {
     GGML_ASSERT(type == SERVER_TASK_TYPE_COMPLETION || type == SERVER_TASK_TYPE_INFILL);
 
     auto res = create_response();
@@ -4436,7 +4397,9 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         server_prompt_points points;
         int64_t n_conversation_prefix = 0;
 
-        if (res_type != TASK_RESPONSE_TYPE_NONE && ctx_server.mctx != nullptr) {
+        if (prepared) {
+            inputs.push_back(std::move(*prepared));
+        } else if (res_type != TASK_RESPONSE_TYPE_NONE && ctx_server.mctx != nullptr) {
             // This is the case used by OAI compatible chat path with MTMD. TODO It can be moved to the path below.
             std::vector<llama_tokenize_input_span> spans;
             if (data.contains("chat_input_spans")) {
@@ -4452,13 +4415,6 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         } else {
             // Everything else, including multimodal completions.
             inputs = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, prompt, true, true);
-        }
-
-        if (profile_applied) {
-            std::vector<raw_buffer> original_files;
-            if (auto native = native_profile_alternative(req, data, inputs.front(), res_type == TASK_RESPONSE_TYPE_ANTHROPIC, original_files)) {
-                return handle_completions_impl(req, type, *native, original_files, res_type, usage);
-            }
         }
 
         if (res_type != TASK_RESPONSE_TYPE_NONE && ctx_server.mctx == nullptr && data.contains("chat_input_spans")) {
@@ -4738,6 +4694,75 @@ static std::vector<server_desktop_passage> read_desktop_profile(const std::strin
     } catch (const std::exception & e) {
         SRV_WRN("could not read Windows Desktop prefix profile: %s\n", e.what());
         return {};
+    }
+}
+
+int server_context::build_desktop_prefix(common_params params) {
+    try {
+        const auto destination = std::filesystem::u8path(params.cache_disk);
+        if (params.cache_disk.empty() || params.prefix_cache.empty() ||
+                (std::filesystem::exists(destination) && !std::filesystem::is_empty(destination))) {
+            throw std::invalid_argument("specify --prefix-cache and an empty staging directory with --cache-disk");
+        }
+        std::ifstream input(std::filesystem::u8path(params.build_desktop_prefix));
+        auto body = server_chat_convert_responses_to_chatcmpl(json::parse(input), read_desktop_profile(params.prefix_cache));
+        if (!json_value(body, SERVER_DESKTOP_PROFILE, false)) {
+            throw std::invalid_argument("fixture did not match the Windows Desktop glossary");
+        }
+        params.prefix_cache.clear(); // seed from scratch
+        params.sleep_idle_seconds = -1;
+        params.n_parallel = 1;
+        if (!load_model(params)) {
+            throw std::runtime_error("could not load the producer model");
+        }
+        if (!impl->prompt_cache || !impl->prompt_cache->on_disk()) {
+            throw std::runtime_error("producer needs a writable disk cache");
+        }
+        std::vector<raw_buffer> files;
+        const auto data = oaicompat_chat_params_parse(body, impl->chat_params, files);
+        const auto tokens = tokenize_chat_prompt(impl->vocab, data);
+        auto points = server_prompt_points_of(impl->vocab, data, tokens);
+        if (!files.empty() || !points.n_shared || points.n_shared >= impl->get_slot_n_ctx()) {
+            throw std::invalid_argument("fixture needs a text-only shared turn that fits the slot");
+        }
+
+        // Submit exactly the public turn. The private suffix and sampled token are never decoded.
+        // Keep tool-group checkpoints inside that turn, including on recurrent/sliding-window models.
+        const size_t shared = points.n_shared;
+        points.n_context = 0;
+        points.context_branch.clear();
+        points.branch.erase(std::lower_bound(points.branch.begin(), points.branch.end(), points.n_shared), points.branch.end());
+        auto reader = get_response_reader();
+        server_task task(SERVER_TASK_TYPE_COMPLETION);
+        task.id = reader.get_new_id();
+        task.tokens = server_tokens(llama_tokens(tokens.begin(), tokens.begin() + shared), false);
+        task.points = std::move(points);
+        task.params = server_task::params_from_json_cmpl(impl->vocab, params, impl->get_slot_n_ctx(), {},
+                {{"n_predict", 1}, {"cache_prompt", true}});
+        reader.post_task(std::move(task));
+        server_response_reader::batch_response result;
+        std::thread loop([&] { start_loop(); });
+        try {
+            result = reader.wait_for_all([] { return false; });
+        } catch (...) {
+            terminate();
+            loop.join();
+            throw;
+        }
+        terminate();
+        loop.join();
+        if (result.error || result.is_terminated || result.results.empty()) {
+            throw std::runtime_error("shared prefix prefill failed");
+        }
+        keep_states();
+        if (impl->reusable_tokens(server_tokens(tokens, false)) != shared) {
+            throw std::runtime_error("could not restore the complete shared turn from the staging cache");
+        }
+        SRV_INF("built public checkpoint with %zu tokens\n", shared);
+        return 0;
+    } catch (const std::exception & e) {
+        SRV_ERR("could not build Desktop checkpoint: %s\n", e.what());
+        return 1;
     }
 }
 
@@ -5147,21 +5172,52 @@ void server_routes::init_routes() {
         // counted before the body is read, so a request that fails to parse still counts
         return counted(req, [&](const server_usage_request_ptr & usage) {
         std::vector<raw_buffer> files;
-        json body = server_chat_convert_responses_to_chatcmpl(json::parse(req.body), read_desktop_profile(params.prefix_cache));
-        const bool profiled = json_value(body, SERVER_DESKTOP_PROFILE, false);
-        SRV_DBG("%s\n", "Request converted: OpenAI Responses -> OpenAI Chat Completions");
-        SRV_DBG("converted request: %s\n", body.dump().c_str());
-        json body_parsed = oaicompat_chat_params_parse(
-            body,
-            meta->chat_params,
-            files);
-        return handle_completions_impl(
-            req,
-            SERVER_TASK_TYPE_COMPLETION,
-            body_parsed,
-            files,
-            TASK_RESPONSE_TYPE_OAI_RESP,
-            usage, profiled);
+        const json raw = json::parse(req.body);
+        json body = server_chat_convert_responses_to_chatcmpl(raw, read_desktop_profile(params.prefix_cache));
+        std::optional<server_tokens> prepared;
+        json parsed;
+        if (json_value(body, SERVER_DESKTOP_PROFILE, false)) {
+            // Decide on token IDs before deriving checkpoints for either layout. Only the selected
+            // layout needs the additional template renders for tool groups and conversation boundaries.
+            json native = server_chat_convert_responses_to_chatcmpl(raw);
+            auto choose = [&](const json & candidate) {
+                if (ctx_server.mctx || !files.empty() || body.contains("lora") ||
+                        !json_value(body, "cache_prompt", params.cache_prompt)) {
+                    return false;
+                }
+                server_tokens expanded(tokenize_chat_prompt(ctx_server.vocab, candidate), false);
+                const size_t hit = ctx_server.reusable_tokens(expanded);
+                if (!hit) {
+                    return false;
+                }
+                auto preview = native;
+                std::vector<raw_buffer> preview_files;
+                const auto ordinary = oaicompat_chat_params_parse(preview, meta->chat_params, preview_files, false);
+                if (!preview_files.empty()) {
+                    return false;
+                }
+                server_tokens plain(tokenize_chat_prompt(ctx_server.vocab, ordinary), false);
+                const int requested = json_value(body, "n_predict", json_value(body, "max_completion_tokens",
+                                      json_value(body, "max_tokens", params.n_predict)));
+                const int budget = requested < 0 ? params.n_predict : requested;
+                const bool needs_room = budget < 0 || int64_t(expanded.size()) + std::max(1, budget) > meta->slot_n_ctx;
+                if ((needs_room && plain.size() < expanded.size()) ||
+                        expanded.size() - hit >= plain.size() - ctx_server.reusable_tokens(plain)) {
+                    return false;
+                }
+                prepared.emplace(std::move(expanded));
+                return true;
+            };
+            parsed = oaicompat_chat_params_parse(body, meta->chat_params, files, true, choose);
+            if (!prepared) {
+                files.clear();
+                parsed = oaicompat_chat_params_parse(native, meta->chat_params, files);
+            }
+        } else {
+            parsed = oaicompat_chat_params_parse(body, meta->chat_params, files);
+        }
+        return handle_completions_impl(req, SERVER_TASK_TYPE_COMPLETION, parsed, files,
+                TASK_RESPONSE_TYPE_OAI_RESP, usage, std::move(prepared));
         });
     };
 

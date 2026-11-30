@@ -717,7 +717,7 @@ llama_tokens tokenize_chat_prompt(const llama_vocab * vocab, const json & data, 
             throw std::invalid_argument("This legacy template cannot track literal control tokens; enable Jinja");
         }
     }
-    const auto text = data.at("prompt").get<std::string>();
+    const auto & text = data.at("prompt").get_ref<const std::string &>();
     std::vector<llama_tokenize_input_span> spans;
     for (const auto & span : data.at("chat_input_spans")) {
         spans.push_back({span.at(0).get<int32_t>(), span.at(1).get<int32_t>()});
@@ -725,12 +725,19 @@ llama_tokens tokenize_chat_prompt(const llama_vocab * vocab, const json & data, 
     if (text.size() > size_t(INT32_MAX) || spans.size() > size_t(INT32_MAX)) {
         throw std::invalid_argument("Chat prompt exceeds tokenizer byte limit");
     }
-    int32_t count = llama_tokenize_with_input_spans(vocab, text.data(), int32_t(text.size()),
-        nullptr, 0, add_special, spans.data(), int32_t(spans.size()));
+    // An English prompt usually fits in half its byte count. Avoid a complete extra BPE pass
+    // just to size the buffer; a denser encoding reports the exact required count for the retry.
+    llama_tokens tokens(text.size() / 2 + 8);
+    auto tokenize = [&] {
+        return llama_tokenize_with_input_spans(vocab, text.data(), int32_t(text.size()),
+                tokens.data(), int32_t(tokens.size()), add_special, spans.data(), int32_t(spans.size()));
+    };
+    int32_t count = tokenize();
     if (count == INT32_MIN) throw std::invalid_argument("Invalid chat input spans");
-    llama_tokens tokens(size_t(-count));
-    count = llama_tokenize_with_input_spans(vocab, text.data(), int32_t(text.size()),
-        tokens.data(), int32_t(tokens.size()), add_special, spans.data(), int32_t(spans.size()));
+    if (count < 0) {
+        tokens.resize(size_t(-count));
+        count = tokenize();
+    }
     if (count < 0) throw std::runtime_error("Chat tokenization failed");
     tokens.resize(count);
     return tokens;
@@ -1314,7 +1321,8 @@ static std::vector<size_t> server_order_tools(json & tools, const std::vector<st
 json oaicompat_chat_params_parse(
     json & body, /* openai api json semantics */
     const server_chat_params & opt,
-    std::vector<raw_buffer> & out_files, bool cache_points)
+    std::vector<raw_buffer> & out_files, bool cache_points,
+    const std::function<bool(const json &)> & select_layout)
 {
     json llama_params;
 
@@ -1603,6 +1611,72 @@ json oaicompat_chat_params_parse(
     // Apply chat template to the list of messages
     auto chat_params = common_chat_templates_apply(opt.tmpls.get(), inputs);
 
+    std::string rendered = chat_params.prompt;
+    const auto append_input = [&](const std::string & text) {
+        if (rendered.size() + text.size() > size_t(INT32_MAX)) {
+            throw std::invalid_argument("Chat prompt exceeds tokenizer byte limit");
+        }
+        chat_params.prompt_input_spans.push_back({int32_t(rendered.size()), int32_t(text.size())});
+        rendered += text;
+    };
+    /* Append assistant prefilled message */
+    if (prefill_assistant_message) {
+        if (!last_message.content_parts.empty()) {
+            for (auto & p : last_message.content_parts) {
+                append_input(p.text);
+            }
+        } else {
+            append_input(last_message.content);
+        }
+    }
+
+    llama_params["chat_format"] = static_cast<int>(chat_params.format);
+    llama_params["prompt"] = std::move(rendered);
+    llama_params["chat_untracked_content"] = chat_params.untracked_content;
+    llama_params["chat_input_spans"] = json::array();
+    for (const auto & span : chat_params.prompt_input_spans) {
+        llama_params["chat_input_spans"].push_back({span.offset, span.length});
+    }
+    if (!chat_params.grammar.empty()) {
+        llama_params["grammar"]      = chat_params.grammar;
+        llama_params["grammar_type"] = std::string("tool_calls");
+    }
+    llama_params["grammar_lazy"] = chat_params.grammar_lazy;
+    auto grammar_triggers        = json::array();
+    for (const auto & trigger : chat_params.grammar_triggers) {
+        server_grammar_trigger ct(trigger);
+        grammar_triggers.push_back(ct.to_json());
+    }
+    llama_params["grammar_triggers"]  = grammar_triggers;
+    llama_params["preserved_tokens"]  = chat_params.preserved_tokens;
+    llama_params["generation_prompt"] = chat_params.generation_prompt;
+    for (const auto & stop : chat_params.additional_stops) {
+        llama_params["stop"].push_back(stop);
+    }
+    if (!chat_params.parser.empty()) {
+        llama_params["chat_parser"] = chat_params.parser;
+    }
+
+    // Reasoning budget: pass parameters through to sampling layer
+    {
+        int reasoning_budget = opt.reasoning_budget;
+        std::string reasoning_budget_suffix = opt.reasoning_budget_suffix;
+        if (reasoning_budget == -1 && body.contains("thinking_budget_tokens")) {
+            reasoning_budget = json_value(body, "thinking_budget_tokens", -1);
+        }
+        if (body.contains("reasoning_budget_suffix")) {
+            reasoning_budget_suffix = json_value(body, "reasoning_budget_suffix", std::string());
+        }
+
+        if (!chat_params.thinking_end_tag.empty()) {
+            llama_params["reasoning_budget_tokens"] = reasoning_budget;
+            llama_params["reasoning_budget_start_tag"] = chat_params.thinking_start_tag;
+            llama_params["reasoning_budget_end_tag"] = chat_params.thinking_end_tag;
+            llama_params["reasoning_budget_message"] = opt.reasoning_budget_message;
+            llama_params["reasoning_budget_suffix"] = reasoning_budget_suffix;
+        }
+    }
+
     // The leading system messages with the tools: what every conversation with this setup starts with. Rendered on
     // their own they must be a prefix of the prompt; their length tells the server where to keep a reusable state.
     // When the last of them holds the user's context (SERVER_USER_CONTEXT_SYSTEM_MESSAGE), the shared prefix is the
@@ -1612,7 +1686,8 @@ json oaicompat_chat_params_parse(
     // the context ends: where the user's words start, or the date that ends Claude's environment.
     // The user messages that follow them, up to the first reply, open the conversation: every later state of it
     // starts with them, which tells the prompt cache which of its states a new one replaces.
-    if (cache_points) {
+    if (cache_points && (!select_layout || select_layout(llama_params))) {
+        inputs.prompt_only = chat_params.format == COMMON_CHAT_FORMAT_PEG_GEMMA4;
         // the length of the first n messages rendered on their own, if that is a prefix of the prompt; 0 otherwise
         const auto prefix_chars = [&](size_t n) -> size_t {
             common_chat_templates_inputs prefix_inputs = inputs;
@@ -1833,71 +1908,6 @@ json oaicompat_chat_params_parse(
                     llama_params["conversation_prefix_chars"] = n_opening_chars;
                 }
             }
-        }
-    }
-
-    const auto append_input = [&](const std::string & text) {
-        if (chat_params.prompt.size() + text.size() > size_t(INT32_MAX)) {
-            throw std::invalid_argument("Chat prompt exceeds tokenizer byte limit");
-        }
-        chat_params.prompt_input_spans.push_back({int32_t(chat_params.prompt.size()), int32_t(text.size())});
-        chat_params.prompt += text;
-    };
-    /* Append assistant prefilled message */
-    if (prefill_assistant_message) {
-        if (!last_message.content_parts.empty()) {
-            for (auto & p : last_message.content_parts) {
-                append_input(p.text);
-            }
-        } else {
-            append_input(last_message.content);
-        }
-    }
-
-    llama_params["chat_format"] = static_cast<int>(chat_params.format);
-    llama_params["prompt"]      = chat_params.prompt;
-    llama_params["chat_untracked_content"] = chat_params.untracked_content;
-    llama_params["chat_input_spans"] = json::array();
-    for (const auto & span : chat_params.prompt_input_spans) {
-        llama_params["chat_input_spans"].push_back({span.offset, span.length});
-    }
-    if (!chat_params.grammar.empty()) {
-        llama_params["grammar"]      = chat_params.grammar;
-        llama_params["grammar_type"] = std::string("tool_calls");
-    }
-    llama_params["grammar_lazy"] = chat_params.grammar_lazy;
-    auto grammar_triggers        = json::array();
-    for (const auto & trigger : chat_params.grammar_triggers) {
-        server_grammar_trigger ct(trigger);
-        grammar_triggers.push_back(ct.to_json());
-    }
-    llama_params["grammar_triggers"]  = grammar_triggers;
-    llama_params["preserved_tokens"]  = chat_params.preserved_tokens;
-    llama_params["generation_prompt"] = chat_params.generation_prompt;
-    for (const auto & stop : chat_params.additional_stops) {
-        llama_params["stop"].push_back(stop);
-    }
-    if (!chat_params.parser.empty()) {
-        llama_params["chat_parser"] = chat_params.parser;
-    }
-
-    // Reasoning budget: pass parameters through to sampling layer
-    {
-        int reasoning_budget = opt.reasoning_budget;
-        std::string reasoning_budget_suffix = opt.reasoning_budget_suffix;
-        if (reasoning_budget == -1 && body.contains("thinking_budget_tokens")) {
-            reasoning_budget = json_value(body, "thinking_budget_tokens", -1);
-        }
-        if (body.contains("reasoning_budget_suffix")) {
-            reasoning_budget_suffix = json_value(body, "reasoning_budget_suffix", std::string());
-        }
-
-        if (!chat_params.thinking_end_tag.empty()) {
-            llama_params["reasoning_budget_tokens"] = reasoning_budget;
-            llama_params["reasoning_budget_start_tag"] = chat_params.thinking_start_tag;
-            llama_params["reasoning_budget_end_tag"] = chat_params.thinking_end_tag;
-            llama_params["reasoning_budget_message"] = opt.reasoning_budget_message;
-            llama_params["reasoning_budget_suffix"] = reasoning_budget_suffix;
         }
     }
 

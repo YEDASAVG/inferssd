@@ -23,8 +23,6 @@ struct server_context_meta {
     bool has_inp_audio;
     json json_webui_settings;
     int slot_n_ctx;
-    server_prompt_cache * prompt_cache;
-    common_context_seq_rm_type cache_seq_rm_type;
     enum llama_pooling_type pooling_type;
 
     // chat params
@@ -65,6 +63,9 @@ struct server_context {
 
     // this function will block main thread until termination
     void start_loop();
+
+    // Load and prefill the shared system turn of a public Responses fixture without starting HTTP.
+    int build_desktop_prefix(common_params params);
 
     // terminate main loop (will unblock start_loop)
     void terminate();
@@ -132,8 +133,6 @@ struct server_routes {
     server_http_context::handler_t get_lora_adapters;
     server_http_context::handler_t post_lora_adapters;
 private:
-    std::optional<json> native_profile_alternative(const server_http_req & req, const json & data,
-            const server_tokens & tokens, bool anthropic, std::vector<raw_buffer> & native_files) const;
     std::unique_ptr<server_res_generator> handle_completions_impl(
             const server_http_req & req,
             server_task_type type,
@@ -141,7 +140,7 @@ private:
             const std::vector<raw_buffer> & files,
             task_response_type res_type,
             server_usage_request_ptr usage = nullptr,
-            bool profile_applied = false);
+            std::optional<server_tokens> prepared = std::nullopt);
     // the usage record of a request to a counted route, or nullptr when usage events are off
     server_usage_request_ptr begin_usage(const server_http_req & req) const;
     // Runs a counted route with its usage record. A reason it throws is kept on the record before it goes on

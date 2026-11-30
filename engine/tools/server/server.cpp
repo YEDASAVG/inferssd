@@ -121,6 +121,10 @@ int main(int argc, char ** argv) {
         return status;
     }
 
+    if (!params.build_desktop_prefix.empty()) {
+        return ctx_server.build_desktop_prefix(params);
+    }
+
     server_http_context ctx_http;
     if (!ctx_http.init(params)) {
         LOG_ERR("%s: failed to initialize HTTP server\n", __func__);

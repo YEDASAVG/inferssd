@@ -1426,6 +1426,12 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_DISK_MIB").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--build-desktop-prefix"}, "REQUEST.json",
+        "build the public Windows Desktop checkpoint once and exit without listening "
+        "(reads glossary from --prefix-cache, writes to an empty --cache-disk directory)",
+        [](common_params & p, const std::string & file) { p.build_desktop_prefix = file; }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--prefix-cache"}, "PATH",
         "also restore from the prefix caches in this directory: cached prompts of an app's shared prefix that "
         "another server made for this model, used whatever the build or the model's location, only read and never "
