@@ -298,6 +298,8 @@ static std::vector<std::string> responses_move_context_data(std::vector<std::str
     return data;
 }
 
+static void responses_share_directories(std::vector<std::string> & stable_parts);
+
 // Codex sends its instructions and several developer messages at the start, another developer message at the start
 // of a later turn, and now and then one inside a tool-call loop. Chat templates often take one system message at
 // the start and raise on the others or drop them. As CC Switch's Codex proxy converts them for Chat Completions,
@@ -363,6 +365,9 @@ static bool responses_collapse_system_messages(std::vector<json> & messages, siz
     *data_chars = 0;
     if (!context_texts.empty()) {
         const std::vector<std::string> data = responses_move_context_data(context_texts);
+        if (desktop_profile) {
+            responses_share_directories(context_texts);
+        }
         std::string context = join_texts(context_texts);
         if (!data.empty()) {
             const std::string tail = join_texts(data);
@@ -563,19 +568,17 @@ static std::string responses_passage_ranges(std::string text, size_t count) {
     return text;
 }
 
-// Derive directory abbreviations only from literal paths in Desktop developer settings. Their definitions
-// stay in the developer context. In particular, a user's environment cannot supply a value for an alias.
-static void responses_share_directories(const std::vector<std::string> & sources, std::vector<std::string> & parts,
-                                        std::string * environment) {
+// Choose directory abbreviations exclusively from the stable developer context. Approved commands
+// and the user's environment retain their literal paths and cannot change an earlier checkpoint.
+static void responses_share_directories(std::vector<std::string> & parts) {
     for (int i = 1; i <= 8; ++i) {
         const auto marker = "{" + std::to_string(i) + "}";
-        if (std::any_of(parts.begin(), parts.end(), [&](const auto & part) { return part.find(marker) != std::string::npos; }) ||
-            (environment && environment->find(marker) != std::string::npos)) {
+        if (std::any_of(parts.begin(), parts.end(), [&](const auto & part) { return part.find(marker) != std::string::npos; })) {
             return;
         }
     }
     std::vector<std::string> candidates;
-    for (const auto & source : sources) {
+    for (const auto & source : parts) {
         size_t pos = 0;
         while ((pos = source.find('`', pos)) != std::string::npos) {
             const auto end = source.find('`', ++pos);
@@ -615,9 +618,6 @@ static void responses_share_directories(const std::vector<std::string> & sources
             for (const auto & part : parts) {
                 occurrences(part);
             }
-            if (environment) {
-                occurrences(*environment);
-            }
             const auto saving = count > 1 ? (count - 1) * (dir.size() - 8) : 0;
             if (saving > best_saving) {
                 best = dir;
@@ -635,9 +635,6 @@ static void responses_share_directories(const std::vector<std::string> & sources
         };
         for (auto & part : parts) {
             substitute(part);
-        }
-        if (environment) {
-            substitute(*environment);
         }
         definitions += alias + " = " + best + "\n";
     }
@@ -764,12 +761,6 @@ static bool responses_desktop_passages(std::vector<json> & messages,
         std::string content = responses_passage_ranges(p.text, profile.size());
         tail.push_back(p.field == "skills_instructions" ? responses_skill_index(content) : std::move(content));
     }
-    std::vector<std::string> path_sources;
-    for (const auto & p : leading) {
-        if (p.field == "skills_instructions" || p.field == "permissions instructions") {
-            path_sources.push_back(p.text);
-        }
-    }
     std::string * environment = nullptr;
     if (end < messages.size() && messages[end].value("role", "") == "user" && messages[end]["content"].is_array()) {
         for (auto & part : messages[end]["content"]) {
@@ -807,7 +798,6 @@ static bool responses_desktop_passages(std::vector<json> & messages,
             }
         }
     }
-    responses_share_directories(path_sources, tail, environment);
     json context = json::array();
     for (auto & part : tail) {
         context.push_back({{"type", "text"}, {"text", std::move(part)}});

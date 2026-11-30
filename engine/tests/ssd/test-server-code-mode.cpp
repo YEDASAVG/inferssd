@@ -555,12 +555,14 @@ static void test_desktop_profile() {
             "identical skill names and paths retain distinct request descriptions");
 
     auto approvals = req;
-    const std::string header = "<permissions instructions>Read only.\n\n## Approved command prefixes\n- git status";
+    const std::string directory = "C:/workspace/" + std::string(128, 's');
+    const std::string header = "<permissions instructions>Read only in `" + directory +
+                               "`.\n\n## Approved command prefixes\n- git status";
     auto with_commands = [&](const std::string & more) {
         approvals["input"][3]["content"] = header + more + "\n</permissions instructions>";
         return server_chat_convert_responses_to_chatcmpl(approvals, glossary);
     };
-    const auto one = with_commands(""), two = with_commands("\n- git diff");
+    const auto one = with_commands(""), two = with_commands("\n- git diff `" + directory + "`");
     auto checkpoint = [](const json & request) {
         const auto text = request["messages"][1]["content"].get<std::string>();
         const size_t bytes = request.at(SERVER_USER_CONTEXT_DATA_CHARS).get<size_t>();

@@ -4361,7 +4361,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             const json & data,
             const std::vector<raw_buffer> & files,
             task_response_type res_type,
-            server_usage_request_ptr usage) {
+            server_usage_request_ptr usage,
+            bool profile_applied) {
     GGML_ASSERT(type == SERVER_TASK_TYPE_COMPLETION || type == SERVER_TASK_TYPE_INFILL);
 
     auto res = create_response();
@@ -4409,6 +4410,15 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         } else {
             // Everything else, including multimodal completions.
             inputs = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, prompt, true, true);
+        }
+
+        // The glossary can describe tools and skills absent from this installation. If it fills
+        // the slot, tokenize the original request once through the ordinary route before posting a task.
+        if (profile_applied && inputs.front().size() >= static_cast<size_t>(meta->slot_n_ctx)) {
+            json original = server_chat_convert_responses_to_chatcmpl(json::parse(req.body));
+            std::vector<raw_buffer> original_files;
+            auto parsed = oaicompat_chat_params_parse(original, meta->chat_params, original_files);
+            return handle_completions_impl(req, type, parsed, original_files, res_type, usage);
         }
 
         // tasks.reserve(inputs.size()); // TODO: this is inaccurate due to child tasks
@@ -5066,6 +5076,7 @@ void server_routes::init_routes() {
         return counted(req, [&](const server_usage_request_ptr & usage) {
         std::vector<raw_buffer> files;
         json body = server_agent_request(json::parse(req.body), false, params.prefix_cache);
+        const bool profiled = json_value(body, SERVER_DESKTOP_PROFILE, false);
         SRV_DBG("%s\n", "Request converted: OpenAI Responses -> OpenAI Chat Completions");
         SRV_DBG("converted request: %s\n", body.dump().c_str());
         json body_parsed = oaicompat_chat_params_parse(
@@ -5078,7 +5089,7 @@ void server_routes::init_routes() {
             body_parsed,
             files,
             TASK_RESPONSE_TYPE_OAI_RESP,
-            usage);
+            usage, profiled);
         });
     };
 
