@@ -2779,6 +2779,13 @@ private:
                         break;
                     }
 
+                    // A busy slot may hold the best prefix. Keep both layouts until this
+                    // request can acquire a slot and compare it against the disk index.
+                    if (task.native_prompt && std::none_of(slots.begin(), slots.end(),
+                            [](const server_slot & available) { return !available.is_processing(); })) {
+                        queue_tasks.defer(std::move(task));
+                        break;
+                    }
                     size_t native_remaining = 0;
                     if (task.native_prompt) {
                         const auto & ordinary = task.native_prompt->tokens;
