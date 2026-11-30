@@ -4,27 +4,15 @@ find_library(METALKIT_FRAMEWORK MetalKit   REQUIRED)
 
 message(STATUS "Metal framework found")
 
-enable_language(OBJC OBJCXX)
-file(READ "${CMAKE_CURRENT_SOURCE_DIR}/exact-bf16-grid.h" SSD_EXACT_GRID_HEADER)
-file(READ "${CMAKE_CURRENT_SOURCE_DIR}/exact-bf16-grid.metal" SSD_EXACT_GRID_METAL)
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS exact-bf16-grid.h exact-bf16-grid.metal)
-configure_file(exact-upper-source.h.in exact-upper-source.h @ONLY)
-
 ggml_add_backend_library(ggml-metal
                          ggml-metal.cpp
                          ggml-metal-device.m
-                         ggml-metal-exact-upper.mm
                          ggml-metal-device.cpp
                          ggml-metal-common.cpp
                          ggml-metal-context.m
                          ggml-metal-ops.cpp
                          ../ggml-ssd/gpu/graph-lane.cpp
                         )
-
-set_source_files_properties(ggml-metal-device.m ggml-metal-context.m PROPERTIES LANGUAGE OBJC)
-set_source_files_properties(ggml-metal-exact-upper.mm PROPERTIES
-                            LANGUAGE OBJCXX COMPILE_OPTIONS "-fobjc-arc;-std=c++17")
-target_include_directories(ggml-metal PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 
 target_link_libraries(ggml-metal PRIVATE
                       ggml-ssd

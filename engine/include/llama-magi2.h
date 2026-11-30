@@ -53,36 +53,6 @@ LLAMA_API struct llama_magi2_preview_session * llama_magi2_preview_open(
     const char * manifest, const char * exact_device, int32_t cpu_threads,
     const struct llama_ssd_options * options, char * error, size_t error_size);
 LLAMA_API void llama_magi2_preview_close(struct llama_magi2_preview_session * session);
-// Actual resident GGML buffer size only; excludes request workspace/experts.
-LLAMA_API size_t llama_magi2_preview_resident_buffer_bytes(const struct llama_magi2_preview_session * session);
-
-// Explicit experimental first-step all 40 window-only native probe.
-// This session stores only adapters between layers; it publishes full latents
-// only after all 40 layers, the native solver and normal cleanup finish. It is not selected by the ordinary open/denoise API.
-struct llama_magi2_preview_window_receipt {
-    uint64_t fixed_read_bytes, fixed_read_calls, fixed_admitted_bytes, fixed_buffer_bytes;
-    uint64_t layer_read_bytes[40], layer_read_calls[40], layer_admitted_bytes[40], layer_buffer_bytes[40];
-    uint64_t layer_released_bytes[40], layer_compute_wall_us[40];
-    uint64_t layer_pending_before[40], layer_pending_after_publish[40], layer_pending_after_release[40];
-    uint64_t layer_device_free_before[40], layer_device_free_after_publish[40], layer_device_free_after_release[40];
-    uint64_t layer_live_footprint_before[40], layer_live_footprint_published[40];
-    uint64_t layer_live_footprint_after_graph[40], layer_live_footprint_after_release[40];
-    uint64_t layer_expert_reads[40], layer_expert_read_bytes[40];
-    uint64_t layer_main_scheduler_target_bytes[40], layer_main_scheduler_cpu_bytes[40];
-    uint64_t device_total_bytes;
-    uint64_t peak_live_weight_buffer_bytes, peak_device_workspace_bytes;
-    uint64_t expert_calls, expert_reads, expert_read_bytes;
-    uint64_t request_prepare_us, denoise_graph_us;
-};
-typedef bool (*llama_magi2_preview_window_boundary)(
-    int32_t layer, size_t offset, const void * bytes, size_t count, size_t total, void * userdata);
-LLAMA_API struct llama_magi2_preview_session * llama_magi2_preview_window_open(
-    const char * manifest, const char * exact_device, int32_t cpu_threads,
-    const struct llama_ssd_options * options, char * error, size_t error_size);
-LLAMA_API bool llama_magi2_preview_window_full_step(
-    struct llama_magi2_preview_session * session, const struct llama_magi2_preview_request * request,
-    struct llama_magi2_preview_window_receipt * receipt, char * error, size_t error_size);
-
 
 // Counts are float elements, not bytes. This API represents the official
 // Preview 10-second T2V geometry with caller-selected compatible resolution.

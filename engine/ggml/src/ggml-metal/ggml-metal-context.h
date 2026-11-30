@@ -1,7 +1,6 @@
 #pragma once
 
 #include "ggml-metal-device.h"
-#include "ggml-ssd/gpu/main-intervals.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -23,10 +22,6 @@ void ggml_metal_synchronize(ggml_metal_t ctx);
 // The most recently synchronized graph's nonempty command buffers only.
 // All durations are microseconds; unavailable driver/queue sums are -1.
 bool ggml_metal_graph_times(ggml_metal_t ctx, double * active, double * scheduled, double * queued);
-
-// Optional per-main-context observer. Caller owns out until end; no sync.
-bool ggml_metal_main_intervals_begin(ggml_metal_t ctx, struct ggml_ssd_main_receipt * out);
-void ggml_metal_main_intervals_end(ggml_metal_t ctx, struct ggml_ssd_main_receipt * out);
 
 void ggml_metal_set_tensor_async(ggml_metal_t ctx, struct ggml_tensor * tensor, const void * data, size_t offset, size_t size);
 void ggml_metal_get_tensor_async(ggml_metal_t ctx, const struct ggml_tensor * tensor, void * data, size_t offset, size_t size);

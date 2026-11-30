@@ -53,10 +53,6 @@ void ggml_graph_optimize(struct ggml_cgraph * gf);
 
 // whether the few-row MMA kernels take mat-mul op: 2..16 src1 rows, from the per-type row count at which they beat mat-vec
 bool ggml_metal_op_mul_mat_use_mma(const struct ggml_tensor * op);
-bool ggml_metal_op_is_ssd_indexed_bf16(const struct ggml_tensor * op);
-bool ggml_metal_op_is_ssd_raw_bf16(const struct ggml_tensor * op);
-bool ggml_metal_op_ssd_raw_bf16_supported(const struct ggml_tensor * op);
-bool ggml_metal_op_ssd_packed_bf16_supported(const struct ggml_tensor * op);
 
 // the few-row MMA kernel for a src0 type and rt src1 tiles: per 32-weight block (q4_0, q8_0 with one tile), q5_K, or the generic 64-weight chunk kernel
 enum ggml_metal_mma_kind { GGML_METAL_MMA_KIND_BLK, GGML_METAL_MMA_KIND_Q5_K, GGML_METAL_MMA_KIND_GEN };

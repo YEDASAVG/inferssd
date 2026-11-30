@@ -791,42 +791,7 @@ struct ggml_backend_sched_split {
     int n_inputs;
     // graph view of this split
     struct ggml_cgraph graph;
-#if defined(__APPLE__) && defined(__aarch64__)
-    int resident_prefix;
-#endif
 };
-
-#if defined(__APPLE__) && defined(__aarch64__)
-static int magi2_marked_resident_root(const ggml_cgraph & graph) {
-    int root = -1;
-    for (int i = 0; i < graph.n_nodes; ++i) {
-        if (strcmp(graph.nodes[i]->name,"magi2.phase.resident_ffn_overlap_cut") == 0) {
-            if (root >= 0) { return -1; }
-            root = i;
-        }
-    }
-    return root;
-}
-
-static void magi2_optimize_split(ggml_backend_t backend, ggml_backend_sched_split & split, bool overlap) {
-    split.resident_prefix = 0;
-    const auto dev = ggml_backend_get_device(backend);
-    if (overlap && dev && strcmp(ggml_backend_dev_name(dev),"MTL0") == 0) {
-        const int root = magi2_marked_resident_root(split.graph);
-        if (root >= 0 && root + 1 < split.graph.n_nodes) {
-            // The frontend built the resident closure first. Preserve its
-            // boundary through backend reordering and allocator liveness.
-            split.resident_prefix = root + 1;
-            auto prefix = ggml_graph_view(&split.graph,0,split.resident_prefix);
-            auto suffix = ggml_graph_view(&split.graph,split.resident_prefix,split.graph.n_nodes);
-            ggml_backend_graph_optimize(backend,&prefix);
-            ggml_backend_graph_optimize(backend,&suffix);
-            return;
-        }
-    }
-    ggml_backend_graph_optimize(backend,&split.graph);
-}
-#endif
 
 struct ggml_backend_sched {
     bool is_reset; // true if the scheduler has been reset since the last graph split
@@ -884,8 +849,6 @@ struct ggml_backend_sched {
     bool op_offload;
     const struct ggml_backend_sched_ssd_hooks * ssd_hooks;
     void * ssd_userdata;
-    bool ssd_resident_prefix_overlap;
-    bool ssd_resident_prefix_audit;
 
     // the streamed weights of the split graph (ggml_backend_sched_ssd_hooks) in the order the splits copy them: the
     // weights, their copies, the last split that reads each copy, and whether the runtime placed the copies
@@ -1768,20 +1731,13 @@ static void ggml_backend_sched_split_graph_impl(ggml_backend_sched_t sched, stru
 
     struct ggml_cgraph * graph_copy = &sched->graph;
 
-#if defined(__APPLE__) && defined(__aarch64__)
-    const bool overlap_resident = sched->ssd_resident_prefix_overlap;
-#endif
     for (int i = 0; i < sched->n_splits; i++) {
         struct ggml_backend_sched_split * split = &sched->splits[i];
         split->graph = ggml_graph_view(graph, split->i_start, split->i_end);
 
         // Optimize this split of the graph. This needs to happen before we make graph_copy,
         // so they are in sync.
-#if defined(__APPLE__) && defined(__aarch64__)
-        magi2_optimize_split(sched->backends[split->backend_id],*split,overlap_resident);
-#else
         ggml_backend_graph_optimize(sched->backends[split->backend_id], &split->graph);
-#endif
 
         // add inputs to the graph copy so that they are allocated by ggml-alloc at the start of the split
         for (int j = 0; j < split->n_inputs; j++) {
@@ -1960,12 +1916,6 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
     return true;
 }
 
-
-void ggml_backend_sched_set_ssd_resident_prefix(ggml_backend_sched_t sched, bool overlap, bool audit) {
-    sched->ssd_resident_prefix_overlap = overlap;
-    sched->ssd_resident_prefix_audit = audit;
-}
-
 void ggml_backend_sched_set_ssd_runtime(ggml_backend_sched_t sched,
         const struct ggml_backend_sched_ssd_hooks * hooks, void * userdata) {
     GGML_ASSERT(sched && !sched->is_alloc);
@@ -1991,268 +1941,6 @@ void ggml_backend_sched_ssd_copy_stats_get(ggml_backend_sched_t sched,
     if (sched && sched->ssd_hooks) { sched->ssd_hooks->stats(sched->ssd_userdata, stats); }
 }
 
-#if defined(__APPLE__) && defined(__aarch64__)
-struct magi2_tensor_bytes {
-    ggml_backend_buffer_t buffer = nullptr;
-    uintptr_t start = 0;
-    size_t size = 0;
-};
-
-static magi2_tensor_bytes magi2_allocated_bytes(const ggml_tensor * tensor, bool writes) {
-    if (!tensor || !tensor->data || !tensor->buffer || ggml_is_empty(tensor)) {
-        return {};
-    }
-    const size_t bytes = writes ? ggml_backend_buffer_get_alloc_size(tensor->buffer, tensor) : ggml_nbytes(tensor);
-    return {tensor->buffer, reinterpret_cast<uintptr_t>(tensor->data), bytes};
-}
-
-static bool magi2_bytes_overlap(const magi2_tensor_bytes & a, const magi2_tensor_bytes & b) {
-    if (!a.buffer || a.buffer != b.buffer || !a.size || !b.size) {
-        return false;
-    }
-    if (a.start <= b.start) {
-        return b.start - a.start < a.size;
-    }
-    return a.start - b.start < b.size;
-}
-
-static ggml_tensor * magi2_custom_node(const ggml_backend_sched_split & split) {
-    ggml_tensor * custom = nullptr;
-    for (int i = 0; i < split.graph.n_nodes; ++i) {
-        auto * node = split.graph.nodes[i];
-        if (node->op == GGML_OP_NONE || ggml_is_view_op(node->op)) {
-            continue;
-        }
-        if (custom || node->op != GGML_OP_CUSTOM ||
-                strcmp(ggml_get_name(node), "magi2.phase.shared_ssd_experts") != 0) {
-            return nullptr;
-        }
-        custom = node;
-    }
-    return custom;
-}
-
-// The normal split can alias scratch between dependent and independent work.
-// Observe the already allocated native ranges before considering time reversal.
-static void ggml_backend_sched_magi2_resident_cut_audit(ggml_backend_sched_t sched, int id) {
-    auto & custom = sched->splits[id];
-    const auto * custom_node = magi2_custom_node(custom);
-    if (!custom_node) {
-        return;
-    }
-    auto * target = id + 1 < sched->n_splits
-        ? ggml_backend_get_device(sched->backends[sched->splits[id + 1].backend_id]) : nullptr;
-    if (!target || custom.backend_id == sched->splits[id + 1].backend_id ||
-            strcmp(ggml_backend_dev_name(target), "MTL0") != 0) {
-        fprintf(stderr, "MAGI2_RESIDENT_CUT_AUDIT split=%d reachable=0\n", id);
-        return;
-    }
-    auto & native = sched->splits[id + 1];
-    std::unordered_set<const ggml_tensor *> await_copy;
-    for (int i = 0; i < native.n_inputs; ++i) {
-        const auto * copy = tensor_copy(native.inputs[i], native.backend_id, sched->cur_copy);
-        if (copy) {
-            await_copy.insert(copy);
-        }
-    }
-    await_copy.insert(custom_node);
-    struct accesses {
-        bool requires_later_copy;
-        magi2_tensor_bytes write;
-        std::vector<magi2_tensor_bytes> reads;
-    };
-    std::vector<accesses> activity;
-    activity.reserve(native.graph.n_nodes);
-    size_t independent_work = 0, dependent_work = 0, unknown_ranges = 0;
-    for (int i = 0; i < native.graph.n_nodes; ++i) {
-        const auto * node = native.graph.nodes[i];
-        const bool work = node->op != GGML_OP_NONE && !ggml_is_view_op(node->op) && !ggml_is_empty(node);
-        accesses entry{false, {}, {}};
-        for (const auto * source : node->src) {
-            if (!source) {
-                continue;
-            }
-            for (const auto * alias = source; alias; alias = alias->view_src) {
-                if (await_copy.count(alias)) {
-                    entry.requires_later_copy = true;
-                    break;
-                }
-            }
-            if (work) {
-                const auto bytes = magi2_allocated_bytes(source, false);
-                if (!bytes.size && !ggml_is_empty(source)) {
-                    ++unknown_ranges;
-                }
-                entry.reads.push_back(bytes);
-            }
-        }
-        if (entry.requires_later_copy) {
-            await_copy.insert(node);
-        }
-        if (work) {
-            entry.write = magi2_allocated_bytes(node, true);
-            unknown_ranges += entry.write.size == 0;
-            if (entry.requires_later_copy) {
-                ++dependent_work;
-            } else {
-                ++independent_work;
-            }
-        }
-        activity.push_back(std::move(entry));
-    }
-    size_t hazards = 0;
-    for (size_t i = 0; i < activity.size(); ++i) {
-        const auto & a = activity[i];
-        if (!a.requires_later_copy || !a.write.size) {
-            continue;
-        }
-        for (size_t j = i + 1; j < activity.size(); ++j) {
-            const auto & b = activity[j];
-            if (b.requires_later_copy || !b.write.size) {
-                continue;
-            }
-            const auto overlaps_a_write = [&](const magi2_tensor_bytes & x) { return magi2_bytes_overlap(a.write, x); };
-            const auto overlaps_b_write = [&](const magi2_tensor_bytes & x) { return magi2_bytes_overlap(b.write, x); };
-            if (overlaps_a_write(b.write) || std::any_of(b.reads.begin(), b.reads.end(), overlaps_a_write) ||
-                    std::any_of(a.reads.begin(), a.reads.end(), overlaps_b_write)) {
-                ++hazards;
-            }
-        }
-    }
-    fprintf(stderr, "MAGI2_RESIDENT_CUT_AUDIT split=%d reachable=1 independent=%zu dependent=%zu "
-                    "cross_node_alias_hazards=%zu unknown_ranges=%zu\n",
-            id, independent_work, dependent_work, hazards, unknown_ranges);
-}
-
-static bool magi2_mapped_interval(const magi2_tensor_bytes & range) {
-    if (!range.buffer || !range.size || range.start > UINTPTR_MAX - range.size) {
-        return false;
-    }
-    if (ggml_backend_buffer_is_host(range.buffer)) {
-        const uintptr_t base = reinterpret_cast<uintptr_t>(ggml_backend_buffer_get_base(range.buffer));
-        const size_t capacity = ggml_backend_buffer_get_size(range.buffer);
-        return base && range.start >= base && range.size <= capacity &&
-            range.start - base <= capacity - range.size;
-    }
-    const auto device = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(range.buffer));
-    const auto registry = device ? ggml_backend_dev_backend_reg(device) : nullptr;
-    if (!registry || strcmp(ggml_backend_dev_name(device),"MTL0") != 0) {
-        return false;
-    }
-    using shared_range_fn = bool (*)(ggml_backend_buffer_t, uintptr_t, size_t);
-    const auto shared_range = reinterpret_cast<shared_range_fn>(
-        ggml_backend_reg_get_proc_address(registry,"ggml_backend_ssd_mapped_range_v1"));
-    return shared_range && shared_range(range.buffer, range.start, range.size);
-}
-
-// Both arenas are mapped on the original Apple host. Check virtual byte
-// addresses even when two views use distinct buffer wrappers.
-static bool magi2_mapped_overlap(const magi2_tensor_bytes & a, const magi2_tensor_bytes & b) {
-    return a.start <= b.start ? b.start - a.start < a.size : a.start - b.start < b.size;
-}
-
-static bool magi2_resident_prefix_op(ggml_op op) {
-    switch (op) {
-        case GGML_OP_ADD:
-        case GGML_OP_CONCAT:
-        case GGML_OP_CONT:
-        case GGML_OP_CPY:
-        case GGML_OP_GLU:
-        case GGML_OP_MUL_MAT:
-            return true;
-        default:
-            return false;
-    }
-}
-
-static int magi2_resident_prefix_cut(ggml_backend_sched_t sched, const ggml_tensor * custom,
-        const ggml_backend_sched_split & next, const char ** reason = nullptr) {
-    const auto reject = [&](const char * message) {
-        if (reason) { *reason = message; }
-        return 0;
-    };
-    const int cut = next.resident_prefix;
-    const int root = magi2_marked_resident_root(next.graph);
-    if (cut <= 0 || cut >= next.graph.n_nodes || root < 0 || root >= cut) {
-        return reject("resident root did not stay inside its allocation boundary");
-    }
-
-    const std::unordered_set<const ggml_tensor *> prefix(next.graph.nodes,next.graph.nodes+cut);
-    std::unordered_set<const ggml_tensor *> reachable;
-    std::vector<const ggml_tensor *> pending{next.graph.nodes[root]};
-    while (!pending.empty()) {
-        const auto * tensor = pending.back();
-        pending.pop_back();
-        if (!tensor || !prefix.count(tensor) || !reachable.insert(tensor).second) { continue; }
-        pending.push_back(tensor->view_src);
-        for (const auto * src : tensor->src) { pending.push_back(src); }
-    }
-
-    std::unordered_set<const ggml_tensor *> unavailable{custom};
-    for (int i = cut; i < next.graph.n_nodes; ++i) {
-        unavailable.insert(next.graph.nodes[i]);
-    }
-    std::vector<magi2_tensor_bytes> late_copies;
-    for (int i = 0; i < next.n_inputs; ++i) {
-        const auto * copy = tensor_copy(next.inputs[i], next.backend_id, sched->cur_copy);
-        const auto range = magi2_allocated_bytes(copy, true);
-        if (!magi2_mapped_interval(range)) { return reject("unmapped successor copy"); }
-        unavailable.insert(copy);
-        late_copies.push_back(range);
-    }
-    std::vector<magi2_tensor_bytes> cpu_reads;
-    for (const auto * src : custom->src) {
-        if (!src) { continue; }
-        const auto range = magi2_allocated_bytes(src, false);
-        if (!magi2_mapped_interval(range)) { return reject("unmapped CPU input"); }
-        cpu_reads.push_back(range);
-    }
-    const auto cpu_write = magi2_allocated_bytes(custom, true);
-    if (!magi2_mapped_interval(cpu_write)) { return reject("unmapped CPU output"); }
-    const auto alias_of = [&](const magi2_tensor_bytes & range, const auto & others) {
-        return std::any_of(others.begin(), others.end(), [&](const magi2_tensor_bytes & other) {
-            return magi2_mapped_overlap(range,other);
-        });
-    };
-    const auto needs_future_value = [&](const ggml_tensor * src) {
-        for (auto * view = src; view; view = view->view_src) {
-            if (unavailable.count(view)) { return true; }
-        }
-        return false;
-    };
-    int matmuls = 0, glus = 0;
-    for (int i = 0; i < cut; ++i) {
-        const auto * node = next.graph.nodes[i];
-        if (needs_future_value(node)) { return reject("resident output is a view of later storage"); }
-        const bool work = node->op != GGML_OP_NONE && !ggml_is_view_op(node->op) && !ggml_is_empty(node);
-        if (work) {
-            if (!reachable.count(node) || !magi2_resident_prefix_op(node->op)) {
-                fprintf(stderr,"MAGI2_RESIDENT_OVERLAP prefix_op=%s node=%s index=%d prefix=%d reachable=%d\n",
-                        ggml_op_name(node->op),node->name,i,cut,int(reachable.count(node)));
-                return reject("nonresident operation entered the allocated prefix");
-            }
-            matmuls += node->op == GGML_OP_MUL_MAT;
-            glus += node->op == GGML_OP_GLU;
-            const auto range = magi2_allocated_bytes(node, true);
-            if (!magi2_mapped_interval(range) || magi2_mapped_overlap(range,cpu_write) ||
-                    alias_of(range,cpu_reads) || alias_of(range,late_copies)) {
-                return reject("resident write conflicts with CPU or pending copy");
-            }
-        }
-        for (const auto * src : node->src) {
-            if (!src || src == node) { continue; } // Self-copy is an output annotation.
-            if (needs_future_value(src)) { return reject("resident input depends on later work"); }
-            if (work) {
-                const auto range = magi2_allocated_bytes(src, false);
-                if (!magi2_mapped_interval(range) || magi2_mapped_overlap(range,cpu_write) ||
-                        alias_of(range,late_copies)) { return reject("resident read conflicts with CPU or pending copy"); }
-            }
-        }
-    }
-    return matmuls == 8 && glus == 4 ? cut : reject("resident prefix does not contain all four exact branches");
-}
-#endif
-
 static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
     struct ggml_backend_sched_split * splits = sched->splits;
@@ -2260,11 +1948,6 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
     ggml_tensor * prev_ids_tensor = nullptr;
     std::vector<int32_t> ids;
     std::vector<ggml_bitset_t> used_ids;
-#if defined(__APPLE__) && defined(__aarch64__)
-    const bool overlap_resident = sched->ssd_resident_prefix_overlap;
-    int launched_prefix = 0;
-    ggml_cgraph early_graph{};
-#endif
 
     int prev_backend_id = -1;
 
@@ -2283,19 +1966,6 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             }
         }
 
-        ggml_cgraph * compute_graph = &split->graph;
-#if defined(__APPLE__) && defined(__aarch64__)
-        ggml_cgraph suffix{};
-        if (launched_prefix) {
-            // Complete the first Metal submission before the normal copy or
-            // submission path can replace its command receipt.
-            ggml_backend_synchronize(split_backend);
-            suffix = ggml_graph_view(&split->graph,launched_prefix,split->graph.n_nodes);
-            suffix.uid = ggml_graph_next_uid();
-            compute_graph = &suffix;
-            launched_prefix = 0;
-        }
-#endif
         // the backends whose reads of this split's inputs are queued, synchronized once each before the split runs
         ggml_backend_t queued_reads[GGML_SCHED_MAX_BACKENDS];
         int n_queued_reads = 0;
@@ -2455,40 +2125,8 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             ggml_backend_synchronize(queued_reads[i]);
         }
 
-#if defined(__APPLE__) && defined(__aarch64__)
-        if (sched->ssd_resident_prefix_audit) {
-            ggml_backend_sched_magi2_resident_cut_audit(sched, split_id);
-        }
-        if (overlap_resident) {
-            const auto * custom = magi2_custom_node(*split);
-            if (custom) {
-                if (sched->callback_eval || sched->n_stream || split_id + 1 >= sched->n_splits) {
-                    return GGML_STATUS_FAILED;
-                }
-                auto & next = splits[split_id + 1];
-                auto * metal = sched->backends[next.backend_id];
-                auto * dev = ggml_backend_get_device(metal);
-                const bool matches = next.backend_id != split_backend_id && dev &&
-                    strcmp(ggml_backend_dev_name(dev),"MTL0") == 0;
-                const char * reject_reason = "successor is not the native Metal backend";
-                launched_prefix = matches ? magi2_resident_prefix_cut(sched,custom,next,&reject_reason) : 0;
-                if (!launched_prefix) {
-                    fprintf(stderr,"MAGI2_RESIDENT_OVERLAP rejected split=%d reason=%s\n",split_id,reject_reason);
-                    return GGML_STATUS_FAILED;
-                }
-                early_graph = ggml_graph_view(&next.graph,0,launched_prefix);
-                early_graph.uid = ggml_graph_next_uid();
-                // The prior Metal split produces resident-prefix reads and
-                // the CPU inputs. Explicitly close its command receipt.
-                ggml_backend_synchronize(metal);
-                const auto ec = ggml_backend_graph_compute_async(metal,&early_graph);
-                if (ec != GGML_STATUS_SUCCESS) { return ec; }
-                fprintf(stderr,"MAGI2_RESIDENT_OVERLAP submitted split=%d nodes=%d\n",split_id,launched_prefix);
-            }
-        }
-#endif
         if (!sched->callback_eval) {
-            enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, compute_graph);
+            enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
             if (ec != GGML_STATUS_SUCCESS) {
                 return ec;
             }

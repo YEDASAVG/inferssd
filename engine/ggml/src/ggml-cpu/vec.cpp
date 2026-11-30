@@ -136,44 +136,6 @@ void ggml_vec_dot_f32(int n, float * GGML_RESTRICT s, size_t bs, const float * G
     *s = sumf;
 }
 
-#ifdef GGML_BF16_AVX2_PAIR
-static inline __m256 bf16_avx2_load(const ggml_bf16_t * values) {
-    return _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(
-        _mm_loadu_si128(reinterpret_cast<const __m128i *>(values))), 16));
-}
-
-static inline void bf16_avx2_accumulate(__m256 & first, __m256 & second,
-        const ggml_bf16_t * weights, const ggml_bf16_t * y0, const ggml_bf16_t * y1) {
-    const __m256 w = bf16_avx2_load(weights);
-    first = _mm256_add_ps(_mm256_mul_ps(w, bf16_avx2_load(y0)), first);
-    second = _mm256_add_ps(_mm256_mul_ps(w, bf16_avx2_load(y1)), second);
-}
-
-static inline float bf16_avx2_reduce(const __m256 (&sum)[4]) {
-    const __m256 combined = _mm256_add_ps(_mm256_add_ps(sum[0], sum[2]), _mm256_add_ps(sum[1], sum[3]));
-    __m128 lanes = _mm_add_ps(_mm256_extractf128_ps(combined, 1), _mm256_castps256_ps128(combined));
-    lanes = _mm_add_ps(lanes, _mm_movehl_ps(lanes, lanes));
-    lanes = _mm_add_ss(lanes, _mm_movehdup_ps(lanes));
-    return _mm_cvtss_f32(lanes);
-}
-
-// The two token columns share weight loads and keep independent accumulators.
-// Each output uses the same arithmetic and reduction as a single BF16 dot.
-void ggml_vec_dot_bf16_2x(int n, float * s, const ggml_bf16_t * x,
-        const ggml_bf16_t * y0, const ggml_bf16_t * y1) {
-    assert(n % 32 == 0);
-    __m256 first[4]{}, second[4]{};
-    for (int i = 0; i < n; i += 32) {
-        bf16_avx2_accumulate(first[0], second[0], x + i,      y0 + i,      y1 + i);
-        bf16_avx2_accumulate(first[1], second[1], x + i + 8,  y0 + i + 8,  y1 + i + 8);
-        bf16_avx2_accumulate(first[2], second[2], x + i + 16, y0 + i + 16, y1 + i + 16);
-        bf16_avx2_accumulate(first[3], second[3], x + i + 24, y0 + i + 24, y1 + i + 24);
-    }
-    s[0] = bf16_avx2_reduce(first);
-    s[1] = bf16_avx2_reduce(second);
-}
-#endif
-
 void ggml_vec_dot_bf16(int n, float * GGML_RESTRICT s, size_t bs, ggml_bf16_t * GGML_RESTRICT x, size_t bx, ggml_bf16_t * GGML_RESTRICT y, size_t by, int nrc) {
     assert(nrc == 1);
     GGML_UNUSED(nrc);

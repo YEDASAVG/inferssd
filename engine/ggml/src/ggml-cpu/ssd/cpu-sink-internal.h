@@ -1,9 +1,4 @@
 #pragma once
-namespace ssd::clock_closure { struct reads_window; }
-struct ssd_cpu_sink;
-struct ggml_backend_device;
-ggml_backend_device * ssd_cpu_sink_bound_device(const ssd_cpu_sink *) noexcept;
-ssd::clock_closure::reads_window * ssd_cpu_sink_fixed_original_tensors(struct ssd_cpu_sink *, int layer) noexcept;
 
 #include "cpu-sink.h"
 #include "ggml-cpu.h"
@@ -49,12 +44,12 @@ struct ssd_cpu_expert_kernels {
 // The sink's expert layout, and the kernels of routed layer `layer`'s format (null for any other layer).
 const ssd_expert_layout & ssd_cpu_sink_layout(const struct ssd_cpu_sink * sink) noexcept;
 const ssd_cpu_expert_kernels * ssd_cpu_sink_kernels(const struct ssd_cpu_sink * sink, int32_t layer) noexcept;
-bool ssd_cpu_sink_reserve_routed_accumulator(struct ssd_cpu_sink * sink, int tokens, int max_graph_rows, int top1, int top2,
+bool ssd_cpu_sink_reserve_routed_accumulator(struct ssd_cpu_sink * sink, int tokens, int max_graph_rows,
         char * error, size_t error_size);
 
 using ssd_cpu_sink_parallel_fn = void (*)(void * userdata, int ith, int nth);
 using ssd_cpu_sink_consumer_fn = void (*)(void * userdata, size_t expert,
-        const void * up, const void * gate, const void * down, bool checked_gpu_tail);
+        const void * up, const void * gate, const void * down);
 
 struct ssd_cpu_sink_prefill_batch {
     const float * f32_input;
@@ -65,7 +60,6 @@ struct ssd_cpu_sink_prefill_batch {
     int ntokens;
     struct ssd_cpu_sink_activation activation;
     float * output;
-    bool observe_checked_gpu_tail;
     uint64_t gpu_experts;
     uint64_t gpu_routes;
     uint64_t gpu_transient_experts;
@@ -99,15 +93,6 @@ void ssd_cpu_sink_host_grow(struct ssd_cpu_sink * sink, uint64_t bytes, const st
         bool pass = false);
 void ssd_cpu_sink_parallel_last(struct ssd_cpu_sink * sink,
         ssd_cpu_sink_parallel_fn function, void * userdata);
-
-// Only from the active checked CPU consumer. The ready slot remains owned
-// by its future consumer. Copy operands synchronously before returning.
-struct ssd_cpu_sink_ready_expert {
-    size_t request = 0;
-    const void * up = nullptr;
-    const void * gate = nullptr;
-};
-ssd_cpu_sink_ready_expert ssd_cpu_sink_peek_next_cpu_expert(struct ssd_cpu_sink * sink, size_t current);
 bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const int32_t * ids, int nexperts,
         struct ssd_cpu_sink_prefill_batch * batch,
         ssd_cpu_sink_consumer_fn consumer, void * userdata,

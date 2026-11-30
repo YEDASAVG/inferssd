@@ -409,25 +409,6 @@ if (TARGET ggml-cpu)
     set_tests_properties(ssd_prepared_graph PROPERTIES LABELS main TIMEOUT 30)
     inferssd_ci_test(test-ssd-prepared-graph ssd_prepared_graph)
 
-    # Shared resident ownership only: no payload or backend launch.
-    add_executable(test-ssd-resident-window ssd/test-ssd-resident-window.cpp)
-    target_compile_features(test-ssd-resident-window PRIVATE cxx_std_17)
-    target_include_directories(test-ssd-resident-window PRIVATE ../src ../ggml/src)
-    target_link_libraries(test-ssd-resident-window PRIVATE ggml-base)
-    add_test(NAME ssd_resident_window COMMAND test-ssd-resident-window)
-    set_tests_properties(ssd_resident_window PROPERTIES LABELS main TIMEOUT 30)
-    inferssd_ci_test(test-ssd-resident-window ssd_resident_window)
-
-    if (TARGET ggml-ssd-host AND TARGET ggml-ssd-c0-store)
-        add_executable(test-ssd-resident-native-admission ssd/test-ssd-resident-native-admission.cpp)
-        target_compile_features(test-ssd-resident-native-admission PRIVATE cxx_std_17)
-        target_include_directories(test-ssd-resident-native-admission PRIVATE ../src ../ggml/src)
-        target_link_libraries(test-ssd-resident-native-admission PRIVATE ggml-ssd-host ggml-ssd-c0-store ggml-base Threads::Threads)
-        add_test(NAME ssd_resident_native_admission COMMAND test-ssd-resident-native-admission "${CMAKE_CURRENT_BINARY_DIR}/ssd-resident-native-fixture")
-        set_tests_properties(ssd_resident_native_admission PROPERTIES LABELS main TIMEOUT 30)
-        inferssd_ci_test(test-ssd-resident-native-admission ssd_resident_native_admission)
-    endif()
-
     # Not on Windows: they build llama's internal classes, which llama.dll does not export.
     if (UNIX)
         add_executable(test-ssd-runtime-options ssd/test-runtime-options.cpp)

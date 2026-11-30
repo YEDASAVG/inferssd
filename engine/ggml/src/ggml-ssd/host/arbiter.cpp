@@ -44,7 +44,6 @@ struct client_state {
     uint64_t id = 0;
     bool configured = false, closing = false, closed = false;
     client_config config;
-    uint64_t private_owned_max=0, private_owned_spare=0;
     uint64_t prefill_pages = 0, committed_grants = 0, pending = 0, external_pending = 0, device_held = 0;
     size_t operations = 0, tickets = 0;
     bool interval_open = false, interval_overlap = false;
@@ -220,23 +219,6 @@ result<std::unique_ptr<context_client>> process_arbiter::make_client() noexcept 
 context_client::context_client(std::shared_ptr<process_arbiter> owner, std::shared_ptr<detail::client_state> state) noexcept
     : owner_(std::move(owner)), state_(std::move(state)) {}
 context_client::~context_client() { close(); }
-result<void> context_client::qualify_private_owned_pre_touch(uint64_t strict_max,uint64_t spare) noexcept {
-    return guarded<void>([&]() -> result<void> {
-#if defined(__APPLE__)
-        auto & owner=*owner_->impl_;
-        std::lock_guard<std::mutex> lock(owner.mutex);
-        if (owner.invalid(*state_,false) || state_->configured || state_->operations || state_->tickets ||
-                state_->private_owned_max || !strict_max || !spare || spare>=strict_max) {
-            return failed<void>(status::invalid,"private owned guard can only bind once before native admission");
-        }
-        state_->private_owned_max=strict_max;state_->private_owned_spare=spare;
-        return {};
-#else
-        (void)strict_max;(void)spare;
-        return failed<void>(status::invalid,"private owned scope requires real Darwin footprint");
-#endif
-    });
-}
 result<void> context_client::configure(const client_config & config) noexcept {
     return guarded<void>([&]() -> result<void> {
         auto & owner = *owner_->impl_;
@@ -379,32 +361,6 @@ result<allocation_ticket> context_client::take(uint64_t host, uint64_t device, r
             // the cgroup's and /proc's memory files.
             room observed;
             if (extra) {
-#if defined(__APPLE__)
-                if (const auto hard=state_->private_owned_max) {
-                    // This is conservative while another ticket is partly
-                    // first-touched: charge its gross pending again. This
-                    // check is in BOTH the stock initial and by_limits paths.
-                    uint64_t footprint=0;
-                    const auto spare=state_->private_owned_spare;
-                    if (!native::process_use(footprint) || !footprint || footprint>hard ||
-                            owner.pending>hard-footprint || spare>hard-footprint-owner.pending ||
-                            extra>hard-footprint-owner.pending-spare) {
-                        // Hard invalid is intentionally not resource/admit(io):
-                        // never request reclaim, retry a different policy or
-                        // return a fake successful lease. No previous handle
-                        // is deducted by API release or guesswork.
-                        std::fprintf(stderr,"[ssd_private_owned_guard] denied=1 observed=%llu pending=%llu gross=%llu spare=%llu own=%llu\n",
-                            (unsigned long long)footprint,(unsigned long long)owner.pending,
-                            (unsigned long long)extra,(unsigned long long)spare,(unsigned long long)hard);
-                        return failed<allocation_ticket>(status::invalid,"private pre-touch own cap refused");
-                    }
-                    if (extra>=(32ull<<20)) {
-                        std::fprintf(stderr,"[ssd_private_owned_guard] denied=0 observed=%llu pending=%llu gross=%llu spare=%llu own=%llu\n",
-                            (unsigned long long)footprint,(unsigned long long)owner.pending,
-                            (unsigned long long)extra,(unsigned long long)spare,(unsigned long long)hard);
-                    }
-                }
-#endif
                 observed = owner.measure(extra, true);
                 const bool readable = by != admission::both ? observed.limits != room_unreadable :
                     (observed.system || observed.cgroup != room_unreadable) &&

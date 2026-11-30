@@ -17,5 +17,3 @@ SSD_SETTING("host.budget_mib", integer, 0, 17592186044415, "0", "MiB", "plan", s
 SSD_SETTING("kv.spill_directory", paths, 0, 0, "[]", "path", "launch", scope_all, "", "One local SSD directory for attention KV spill; empty keeps the cache in memory")
 SSD_SETTING("model.engram_prefetch", integer, 0, 1, "0", "boolean", "model", scope_all, "", "Read ahead DeepSeek Engram rows; changes I/O timing only")
 SSD_SETTING("model.hc_fused", integer, 0, 1, "1", "boolean", "model", scope_all, "", "Use the fused hyper connection operations of DeepSeek-V4.1 and Qwen3.8-Flash-Next")
-
-SSD_SETTING("prefill.graph_lane_scratch_owners", integer, 0, 8, "8", "owners", "plan", scope_all, "", "Experimental completed-wave expert scratch width: 8 stock, explicit 8/2/1, 0 admitted auto; default unchanged")

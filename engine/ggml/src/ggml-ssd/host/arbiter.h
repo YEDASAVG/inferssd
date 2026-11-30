@@ -126,10 +126,6 @@ class context_client {
     // Repeating the identical configuration is harmless; changing it returns
     // invalid. Clients must agree on the owner's physical DRAM/reclaim domain.
     [[nodiscard]] result<void> configure(const client_config &) noexcept;
-    // Internal private qualification only; before configure/admission, never
-    // enabled for an ordinary runtime. Does not replace any stock envelope.
-    [[nodiscard]] result<void> qualify_private_owned_pre_touch(uint64_t strict_max,
-                                                               uint64_t nonallocating_spare) noexcept;
     [[nodiscard]] result<snapshot> state() const noexcept;
     [[nodiscard]] result<void> set_prefill_pages(uint64_t) noexcept;
     // Unified memory: the device memory this context's caches hold in the host's DRAM (the GPU tier's blocks and

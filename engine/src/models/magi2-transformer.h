@@ -43,5 +43,5 @@ ggml_tensor * build_preview_block(
         std::vector<std::unique_ptr<llama_ssd_cpu_sink_node>> & nodes, llama_ssd_cpu_sink_runtime & runtime,
         ggml_tensor * grouped_residual, const preview_block_weights & weights, const llama_magi2_row_order & row_order,
         ggml_tensor * sin, ggml_tensor * cos, const int64_t * sample_offsets, int64_t samples,
-        llama_ssd::head_routes * observed_routes = nullptr, routed_resident_full40_witness * witness = nullptr);
+        llama_ssd::head_routes * observed_routes = nullptr);
 } // namespace llama_magi2

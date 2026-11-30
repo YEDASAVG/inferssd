@@ -1,7 +1,0 @@
-// SPDX-License-Identifier: Apache-2.0
-#pragma once
-
-static const char exact_upper_source[] = R"ssdmetal(
-@SSD_EXACT_GRID_HEADER@
-@SSD_EXACT_GRID_METAL@
-)ssdmetal";

@@ -1,6 +1,3 @@
-#include "ggml-ssd/telemetry/fixed-work-v1.h"
-#include "ggml-ssd/telemetry/warm_control_data.h"
-#include "ggml-ssd/telemetry/warm_native_table_block.h"
 #include "ssd/cpu-sink.h"
 #include "ssd/cpu-sink-internal.h"
 #include "ssd/runtime.h"
@@ -9,14 +6,12 @@
 #include "ggml-ssd/settings/settings.h"
 #include "ggml-ssd/gpu-tier-settings.h"
 #include "ggml-ssd/telemetry/telemetry.h"
-#include "ggml-ssd/telemetry/same-run-window.h"
 #include "ggml-ssd/place/runtime-policy.h"
 #include "ggml-ssd/host/page-lock.h"
 #include "ggml-ssd/host/arbiter.h"
 #include "ggml-ssd/host/expert-cache.h"
 #include "ggml-ssd/gpu/vram-tier-api.h"
 #include "ggml-ssd/io/read-ring.h"
-#include "ggml-ssd/io/partitioned-issue.h"
 #include "ggml-ssd/platform/file.h"
 #include "ggml-ssd/platform/memory.h"
 #include "ggml-ssd/platform/threads.h"
@@ -250,7 +245,6 @@ struct sink_configuration {
     ssd::gpu::provider_v1 gpu{};
     bool has_gpu = false;
     int gpu_device = 0;
-    ggml_backend_device * bound_gpu_device = nullptr;
     const ssd::store::source_view * source = nullptr;
     void * gpu_transport = nullptr;
     ssd::cpu::testing::execution_policy policy;
@@ -379,7 +373,6 @@ static void sink_copy_services(sink_configuration & value, const ssd::runtime_se
         }
         value.gpu = *gpu;
         value.gpu_device = services->gpu_device;
-        value.bound_gpu_device = services->bound_gpu_device;
         value.has_gpu = true;
     }
 }
@@ -662,7 +655,6 @@ struct ssd_cpu_sink {
     std::vector<sink_request> row_requests;
     std::vector<size_t> row_union;
     std::vector<size_t> io_requests;
-    ssd::io::partitioned_issue io_partition;
     sink_cache cache;
     sink_vram vram;
     uint64_t ledger_refusals = 0; // make_room answers that were no
@@ -955,16 +947,12 @@ struct ssd_cpu_sink {
     const bool trace_enabled;
     const bool timeline_enabled;
     bool timeline_active = false;
-    ssd::clock_closure::reads_window * closure_reads=nullptr;
     std::array<uint64_t, 6> timeline_call = {}; // enter, prepare end, quant end, job, I/O end, exit
     std::vector<sink_timeline_expert> timeline;
     uint64_t trace_epoch = 0, trace_token = 0, trace_call = 0;
     bool trace_has_token = false, trace_decode = false;
     int trace_layer = -1;
     sink_mrc mrc;
-    ssd_place_table private_fixed_first_table{};
-    bool private_fixed_has_table=false;
-    double private_fixed_route_bytes=0;
     double caller_cpu_start = 0;
     sink_clock::time_point phase_dispatch;
     std::vector<sink_worker_profile> worker_profiles; // one per participant of the open call
@@ -1064,7 +1052,7 @@ struct ssd_cpu_sink {
             if (!std::isfinite(value) || value <= 0) { throw std::runtime_error("invalid explicit row weight"); }
         }
         if (configuration.events) {
-            const auto healthy = configuration.events->check_provider_startup();
+            const auto healthy = configuration.events->flush();
             if (!healthy) { throw std::runtime_error(healthy.error); }
         }
         // The kernels of every format, so that a layer the CPU cannot compute refuses the model here.
@@ -2641,12 +2629,6 @@ struct ssd_cpu_sink {
         trace_decode = decode;
         if (!decode) { trace_has_token = false; }
         trace_layer = layer;
-        const int closure_scope=ssd::clock_closure::routed_scope_slot(layer);
-        const auto & closure_owner=configuration.debug.same_run;
-        closure_reads=!decode && closure_owner && closure_owner->data && closure_scope>=0 ?
-            &closure_owner->data->io[size_t(closure_scope)] : nullptr;
-
-
         if (profile_enabled) {
             caller_cpu_start = sink_thread_cpu_us();
             // between phases: no participant writes its profile
@@ -2918,30 +2900,14 @@ struct ssd_cpu_sink {
             if (io_inflight && !consumed) {
                 const bool time_wait = profile_enabled || layout.nvfp4;
                 const auto wait_start = time_wait ? sink_clock::now() : sink_clock::time_point();
-                const auto cl=closure_reads?ssd::clock_closure::host_now_ns():0;
                 sink_io_value(ring.wait());
-                if(closure_reads) closure_reads->waiting_io(1,0,cl,ssd::clock_closure::host_now_ns());
                 if (time_wait) { current.io_wait_us += elapsed_us(wait_start); }
             } else if (!io_inflight && io_next < io_requests.size()) {
                 // Always timed: the drive is idle here, and the prefill cost model takes the drive rate
                 // from the read bytes over the I/O time without these waits.
                 const auto wait_start = sink_clock::now();
-                const auto cl=closure_reads?ssd::clock_closure::host_now_ns():0;
                 std::unique_lock<std::mutex> lock(io_mutex);
-                size_t blocked_slot = io_next % slots.size();
-                if (io_partition.active()) {
-                    const auto head = io_partition.next([](size_t) { return true; });
-                    if (!head) { throw std::runtime_error("partitioned direct ring lost its next request"); }
-                    blocked_slot = head->slot;
-                    io_cv.wait(lock, [&] {
-                        return io_cancel || bool(io_partition.next([&](size_t slot) {
-                            return slots[slot].state == sink_slot::empty;
-                        }));
-                    });
-                } else {
-                    io_cv.wait(lock, [&] { return io_cancel || slots[blocked_slot].state == sink_slot::empty; });
-                }
-                if(closure_reads) closure_reads->waiting_io(2,uint32_t(blocked_slot),cl,ssd::clock_closure::host_now_ns());
+                io_cv.wait(lock, [&] { return io_cancel || slots[io_next % slots.size()].state == sink_slot::empty; });
                 current.io_credit_wait_us += elapsed_us(wait_start);
             }
         }
@@ -2950,22 +2916,13 @@ struct ssd_cpu_sink {
     // Queues the run's next reads, as many as the free ring slots take, and submits them.
     void io_issue() {
         const size_t batch_begin = io_next;
-        std::array<size_t, ssd::io::partitioned_issue::depth> split_batch{};
-        size_t split_count = 0;
         unsigned queued = 0;
-        const auto visit_batch = [&](auto && visit) {
-            if (io_partition.active()) {
-                for (size_t j = 0; j < split_count; ++j) { visit(split_batch[j]); }
-            } else {
-                for (size_t j = batch_begin; j < io_next; ++j) { visit(io_requests[j]); }
-            }
-        };
         {
             std::lock_guard<std::mutex> lock(io_mutex);
             io_failed = io_failed || io_cancel;
-            auto queue_role = [&](size_t req, unsigned role) {
-                auto & request = requests[req];
-                const size_t index = request.io_slot;
+            auto queue_role = [&](size_t ordinal, unsigned role) {
+                const size_t index = ordinal % slots.size();
+                auto & request = requests[io_requests[ordinal]];
                 const bool cache_fill = request.cache_admit >= 0;
                 const bool external_target = cache_fill ||
                     (request.vram_ssd_transient && !request.vram_ssd_streaming);
@@ -2973,7 +2930,6 @@ struct ssd_cpu_sink {
                 const auto & source = request.role[role];
                 sink_io_value(ring.queue({source.fd_direct, source.offset, source.nbytes},
                     source.read_target(request.read_target[role]), 3 * index + role, fixed));
-                if (closure_reads) { closure_reads->queued(req, role, index, source.offset, source.nbytes); }
                 ++queued;
                 ++current.read_requests;
                 if (cache_fill) { ++current.cache_fill_read_requests; }
@@ -2981,55 +2937,37 @@ struct ssd_cpu_sink {
                 if (fixed) { ++current.fixed_read_requests; }
             };
             while (!io_failed && io_next < io_requests.size()) {
-                size_t ordinal = io_next;
-                size_t index = ordinal % slots.size();
-                if (io_partition.active()) {
-                    const auto next = io_partition.next([&](size_t slot) { return slots[slot].state == sink_slot::empty; });
-                    if (!next) { break; }
-                    ordinal = next->rank;
-                    index = next->slot;
-                    if (ordinal >= io_requests.size() || split_count == split_batch.size()) {
-                        throw std::runtime_error("partitioned direct ring batch escaped its allocation");
-                    }
-                    split_batch[split_count++] = io_requests[ordinal];
-                    io_partition.issued(*next);
-                }
+                const size_t index = io_next % slots.size();
                 sink_slot & slot = slots[index];
                 if (slot.state != sink_slot::empty) { break; }
-                const size_t request = io_requests[ordinal];
-                if (requests[request].io_slot != index) {
-                    throw std::runtime_error("direct ring request changed its prebound physical slot");
-                }
                 slot.state = sink_slot::reading;
                 slot.remaining = 3;
                 slot.ready_roles = 0;
-                slot.request = request;
+                slot.request = io_requests[io_next];
                 if (timeline_active) { timeline[slot.request].io[0] = ggml_time_us(); }
-                if (!role_major) { for (unsigned role = 0; role < 3; ++role) { queue_role(request, role); } }
+                if (!role_major) { for (unsigned role = 0; role < 3; ++role) { queue_role(io_next, role); } }
                 ++io_next;
             }
             if (role_major) {
                 // Keep one submit for the whole batch, but put every
                 // expert's up/gate before any down so early-up-gate can
                 // overlap the CPU work with the streamed down reads.
-                visit_batch([&](size_t req) { queue_role(req, 0); queue_role(req, 1); });
-                visit_batch([&](size_t req) { queue_role(req, 2); });
+                for (size_t j = batch_begin; j < io_next; ++j) {
+                    queue_role(j, 0);
+                    queue_role(j, 1);
+                }
+                for (size_t j = batch_begin; j < io_next; ++j) { queue_role(j, 2); }
             }
         }
         if (!queued) { return; }
         const uint64_t submit_begin = timeline_active ? ggml_time_us() : 0;
-        const auto closure_before=closure_reads?ssd::clock_closure::host_now_ns():0;
         sink_io_value(ring.submit(queued)); io_inflight += queued;
-        if(closure_reads){
-            const auto end=ssd::clock_closure::host_now_ns();
-            visit_batch([&](size_t req) { closure_reads->submitted(req,closure_before,end); });
-        }
         if (timeline_active) {
             const uint64_t submit_end = ggml_time_us();
-            visit_batch([&](size_t req) {
-                auto & t = timeline[req];
+            for (size_t j = batch_begin; j < io_next; ++j) {
+                auto & t = timeline[io_requests[j]];
                 t.io[1] = submit_begin; t.io[2] = submit_end;
-            });
+            }
         }
     }
 
@@ -3076,7 +3014,6 @@ struct ssd_cpu_sink {
                                " expected=" + std::to_string(range.nbytes);
                 }
             } else {
-                if(closure_reads) closure_reads->cqe(slot.request,role,ssd::clock_closure::host_now_ns(),uint64_t(cqe.res));
                 slot.ready_roles |= 1u << role;
             }
             if (!--slot.remaining) { slot.state = sink_slot::ready; }
@@ -4268,13 +4205,6 @@ struct ssd_cpu_sink {
     }
 };
 
-ssd::clock_closure::reads_window * ssd_cpu_sink_fixed_original_tensors(struct ssd_cpu_sink * sink, int layer) noexcept {
-    if (!sink || !sink->configuration.debug.same_run || !sink->configuration.debug.same_run->fixed_work ||
-            !sink->configuration.debug.same_run->data) return nullptr;
-    const auto slot=ssd::clock_closure::routed_scope_slot(layer);
-    return slot<0?nullptr:&sink->configuration.debug.same_run->data->io[size_t(slot)];
-}
-
 // A prefill consumer runs while the stream owns run_mutex, so its phases and
 // the role buffers cannot concurrently be used by decode. The phase runs on
 // every participant of the open call.
@@ -4290,28 +4220,6 @@ void ssd_cpu_sink_parallel_last(struct ssd_cpu_sink * sink,
     std::lock_guard<sink_run_mutex> serial(sink->run_mutex);
     sink->begin_participants(false);
     sink->parallel_phase(function, userdata, true);
-}
-
-ssd_cpu_sink_ready_expert ssd_cpu_sink_peek_next_cpu_expert(struct ssd_cpu_sink * sink, size_t current) {
-    if (!sink->io_partition.active() || !sink->closure_reads || current >= sink->requests.size()) { return {}; }
-    size_t next = current+1;
-    while (next < sink->requests.size() &&
-            (sink->requests[next].vram_slot >= 0 || sink->requests[next].vram_transient)) { ++next; }
-    if (next == sink->requests.size()) { return {}; }
-    const auto & request = sink->requests[next];
-    if (request.cache_hit >= 0 || !sink->closure_reads->want(next)) { return {}; }
-    std::lock_guard<std::mutex> lock(sink->io_mutex);
-    const auto & slot = sink->slots[request.io_slot];
-    if (!sink->io_error.empty() || slot.state != sink_slot::ready || slot.request != next ||
-            !std::all_of(sink->closure_reads->reads[next].begin(), sink->closure_reads->reads[next].end(),
-                         [](const auto & role) { return role.verified && role.cqe; })) { return {}; }
-    const void * up = static_cast<const char *>(request.read_target[SSD_EXPERT_UP]) + request.role[SSD_EXPERT_UP].data_offset;
-    const void * gate = static_cast<const char *>(request.read_target[SSD_EXPERT_GATE]) + request.role[SSD_EXPERT_GATE].data_offset;
-    return {next, up, gate};
-}
-
-ggml_backend_device * ssd_cpu_sink_bound_device(const ssd_cpu_sink * sink) noexcept {
-    return sink ? sink->configuration.bound_gpu_device : nullptr;
 }
 
 void ssd_cpu_sink_host_grow(struct ssd_cpu_sink * sink, uint64_t bytes, const std::function<void()> & grow, bool pass) {
@@ -4330,10 +4238,7 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
     sink_error(error, error_size, "");
     if (stats) { *stats = {}; }
     if (!sink) { sink_error(error, error_size, "null CPU sink"); return false; }
-    std::lock_guard<sink_run_mutex> serial(sink->run_mutex);
-    const auto closure_enter=sink->configuration.debug.same_run ?
-        ssd::clock_closure::host_now_ns() : 0;
-    sink->prefetch_drain();
+    std::lock_guard<sink_run_mutex> serial(sink->run_mutex); sink->prefetch_drain();
     // the previous layer's read-ahead of this one stops, and its reads in flight land: the ring is this call's
     const int index = sink->index_of(layer);
     sink->lookahead_handover(index < 0 ? -1 : layer);
@@ -4345,11 +4250,6 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
     sink->reset_nvfp4_read_timing();
     sink->requests.clear();
     sink->begin_observation(layer, false);
-    if (sink->closure_reads) { sink->closure_reads->custom_enter=closure_enter; }
-    struct clear_partition {
-        ssd::io::partitioned_issue & partition;
-        ~clear_partition() { partition.reset(); }
-    } partition_scope{sink->io_partition};
     try {
         if (index < 0) { throw std::runtime_error("CPU sink prefill of a layer that is not a routed layer"); }
         sink->begin_participants(false);
@@ -4404,19 +4304,14 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
             if (request_index < 0 || size_t(request_index) >= owner->requests.size()) { return 0; }
             const auto & request = owner->requests[size_t(request_index)];
             auto & slot = owner->slots[request.io_slot];
-            const auto maybe_wait=phase==0 && owner->closure_reads ?
-                ssd::clock_closure::host_now_ns() : 0;
             std::unique_lock<std::mutex> lock(owner->io_mutex);
             if (phase == 0) {
                 owner->io_cv.wait(lock, [&] {
                     return (slot.state == sink_slot::ready && slot.request == size_t(request_index)) ||
                         !owner->io_error.empty() || owner->io_cancel || owner->io_done;
                 });
-                const bool ok=slot.state == sink_slot::ready && slot.request == size_t(request_index) &&
+                return slot.state == sink_slot::ready && slot.request == size_t(request_index) &&
                     owner->io_error.empty() && !owner->io_cancel;
-                if(ok && owner->closure_reads) owner->closure_reads->waited(true,size_t(request_index),maybe_wait,
-                    ssd::clock_closure::host_now_ns());
-                return ok;
             }
             if (phase == 2) {
                 return slot.state == sink_slot::ready && slot.request == size_t(request_index) &&
@@ -4424,10 +4319,7 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
             }
             if (phase != 1 || slot.state != sink_slot::ready ||
                     slot.request != size_t(request_index)) { return 0; }
-            const auto checked_release=owner->closure_reads?ssd::clock_closure::host_now_ns():0;
             slot.state = sink_slot::empty;
-            if(owner->closure_reads) owner->closure_reads->ack(size_t(request_index),true,checked_release,
-                                                        ssd::clock_closure::host_now_ns());
             lock.unlock();
             owner->io_cv.notify_all();
             return 1;
@@ -4472,47 +4364,9 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
                 "[ssd_prefill_staging] selected_cap=%zu ring_buffers=%zu streaming=1\n",
                 staging_limit, sink->slots.size());
         }
-        auto placement_table=sink->place_table(batch->ntokens, route_bytes);
-        const ssd::clock_closure::warm_control::layer_descriptor * warm=nullptr;
-#if defined(__APPLE__)
-        const auto & replay = sink->configuration.debug.same_run;
-        const bool fixed = sink->closure_reads && replay && replay->fixed_work;
-        if (fixed) {
-            if (sink->layout.nvfp4) {
-                throw std::runtime_error("MAGI-2 Metal fixed-work replay requires the original BF16 checkpoint");
-            }
-            if (!ssd::clock_closure::fixed_work::original_in_place_scope(streaming_ssd,batch->ntokens,batch->nslots,
-                    route_bytes,sink->slots.size(),sink->requests.size(),sink->current.cache_hits,
-                    batch->gpu_experts,sink->vram.prefill_lane.in_place!=0,placement_table.in_place,placement_table.in_place_only)) {
-                throw std::runtime_error("fixed-work native in-place drain witness streaming="+std::to_string(streaming_ssd)+
-                    " tokens="+std::to_string(batch->ntokens)+" slots="+std::to_string(batch->nslots)+
-                    " bytes_over_link="+std::to_string(uint64_t(route_bytes))+" ring="+std::to_string(sink->slots.size())+
-                    " requests="+std::to_string(sink->requests.size())+" hits="+std::to_string(sink->current.cache_hits)+
-                    " resident="+std::to_string(batch->gpu_experts)+" admitted_inplace="+std::to_string(placement_table.in_place)+
-                    " inplace_only="+std::to_string(placement_table.in_place_only));
-            }
-            if (replay->warm_control) {
-                warm=&ssd::clock_closure::warm_control::recorded(layer);
-                if (!warm_native_placement::decode_registered_in_place_table(warm->table,205,placement_table)) {
-                    throw std::runtime_error("actual native warmed table image malformed");
-                }
-            } else {
-                if (!sink->private_fixed_has_table) {
-                    if (layer!=2) { throw std::runtime_error("fixed work table did not begin at original L2"); }
-                    sink->private_fixed_first_table=placement_table;
-                    sink->private_fixed_route_bytes=route_bytes;
-                    sink->private_fixed_has_table=true;
-                }
-                if (sink->private_fixed_route_bytes!=route_bytes) {
-                    throw std::runtime_error("fixed work geometry changed across routed layers");
-                }
-                placement_table=sink->private_fixed_first_table;
-            }
-            sink->closure_reads->fixed_table_sha=ssd::clock_closure::fixed_work::initial_placement_hash(placement_table);
-        }
-#endif
         sink->vram.select_prefill_transient(
-            sink->requests, *batch, sink->cache, staging_limit, sink->slots.size(), placement_table, warm);
+            sink->requests, *batch, sink->cache, staging_limit, sink->slots.size(),
+            sink->place_table(batch->ntokens, route_bytes));
         sink->slot_import_pass();
 
         size_t ssd_transient_count = 0;
@@ -4546,26 +4400,9 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
         }
 
         sink->io_requests.clear();
-#if defined(__APPLE__)
-        if (const char * mode = replay ? replay->setting("INFERSSD_TEST_MTL0_REAL_WARM_RING_GPU_SLOTS_V1") : nullptr) {
-            if (std::strcmp(mode,"0") && std::strcmp(mode,"5")) {
-                throw std::runtime_error("invalid original ring GPU slot count");
-            }
-            if (mode[0] == '5') {
-                if (!fixed || !warm || !streaming_ssd ||
-                        sink->slots.size() != ssd::io::partitioned_issue::depth || !sink->role_major ||
-                        sink->requests.size() > UINT16_MAX || ssd_transient_requests.empty()) {
-                    throw std::runtime_error("ring partition requires original fixed direct eight-slot prefill");
-                }
-                sink->io_partition.reset(5);
-            }
-        }
-#endif
         auto append_io_request = [&](size_t i) {
             auto & request = sink->requests[i];
-            const size_t rank = sink->io_requests.size();
-            request.io_slot = sink->io_partition.active() ?
-                sink->io_partition.append(uint16_t(rank),request.vram_ssd_transient) : rank % sink->slots.size();
+            request.io_slot = sink->io_requests.size() % sink->slots.size();
             if (!request.vram_ssd_transient || request.vram_ssd_streaming) {
                 for (int role = 0; role < 3; ++role) {
                     request.read_target[role] = sink->slots[request.io_slot].role[role].data;
@@ -4620,34 +4457,6 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
                 };
                 sink->vram.bind_prefill_ssd_transient(i, data, streaming_stage, sink);
             }
-        }
-        if (sink->closure_reads) {
-            auto & x=*sink->closure_reads;
-            if (sink->requests.size()>x.source_ids.size()) { x.bad_io=true; }
-            else {
-                x.count=sink->requests.size();
-                for (size_t n=0;n<x.count;++n) { x.source_ids[n]=sink->requests[n].id; }
-            }
-#if defined(__APPLE__)
-            if (fixed) {
-                if (x.bad_io || sink->io_requests.size()!=sink->requests.size() || ssd_transient_requests.empty() ||
-                        ssd_transient_requests.size()==sink->requests.size() || sink->requests.size()>x.fixed_issue_ordinal.size()) {
-                    throw std::runtime_error("fixed work actual source not fully direct and mixed");
-                }
-                x.fixed_ring=uint32_t(sink->slots.size());
-                for (size_t n=0;n<sink->io_requests.size();++n) {
-                    const auto request=sink->io_requests[n];
-                    if (request>=x.count || x.fixed_issue_ordinal[request] ||
-                            (!sink->io_partition.active() && sink->requests[request].io_slot!=n%x.fixed_ring))
-                        throw std::runtime_error("fixed work producer issue ordinal/credit mismatch");
-                    if (warm && request!=warm->io_order[n]) {
-                        throw std::runtime_error("actual native warm direct read logical issue order differs");
-                    }
-                    x.fixed_issue_ordinal[request]=uint16_t(n+1);
-                }
-            }
-#endif
-            x.work_list_ready=ssd::clock_closure::host_now_ns();
         }
         sink->current.cache_misses = sink->io_requests.size();
         sink->cache.stats.prefill_misses += sink->current.cache_misses;
@@ -4708,7 +4517,6 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
             sink_slot * slot = nullptr;
             if (request.cache_hit < 0) {
                 slot = &sink->slots[request.io_slot];
-                const auto closure_wait=sink->closure_reads?ssd::clock_closure::host_now_ns():0;
                 const auto wait_start = sink_clock::now();
                 {
                     std::unique_lock<std::mutex> lock(sink->io_mutex);
@@ -4718,29 +4526,18 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
                     });
                     sink->current.wait_io_us += elapsed_us(wait_start);
                     if (!sink->io_error.empty()) { break; }
-                    if(sink->closure_reads) sink->closure_reads->waited(false,expert,closure_wait,
-                        ssd::clock_closure::host_now_ns());
                 }
             }
             const auto compute_start = sink_clock::now();
             const double cpu_start = sink->profile_enabled ? sink_thread_cpu_us() : 0.0;
-            const auto closure_cpu_start=sink->closure_reads?ssd::clock_closure::host_now_ns():0;
             const void * data[3];
             for (int role = 0; role < 3; ++role) {
                 data[role] = static_cast<const char *>(request.cache_hit >= 0 ? sink->cache.data(request.cache_hit, role) : request.read_target[role]) + request.role[role].data_offset;
             }
             // a seed's copy reads the payload beside the compute; it is done before the payload goes back
             sink->vram.seed_host(expert, data);
-            bool checked_gpu_tail = false;
-            if (batch->observe_checked_gpu_tail && streaming_ssd && sink->io_partition.active() &&
-                    !ssd_transient_requests.empty() && sink->closure_reads) {
-                // GPU raw slots are acknowledged only after their native graph terminal.
-                std::lock_guard<std::mutex> lock(sink->io_mutex);
-                checked_gpu_tail = !sink->closure_reads->bad_gpu &&
-                    sink->closure_reads->gpu_count == ssd_transient_requests.size();
-            }
             try {
-                consumer(userdata, expert, data[0], data[1], data[2], checked_gpu_tail);
+                consumer(userdata, expert, data[0], data[1], data[2]);
                 sink->vram.seed_wait(expert);
             } catch (...) {
                 try { sink->vram.seed_wait(expert); } catch (...) {}
@@ -4754,7 +4551,6 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
                 sink->cache.release_lease(request.cache_hit);
                 request.cache_lease = false;
             }
-            if (sink->closure_reads) sink->closure_reads->cpu_work(expert,closure_cpu_start,ssd::clock_closure::host_now_ns());
             const double compute_us = elapsed_us(compute_start);
             sink->current.compute_us += compute_us;
             // the grouped path's line, from the passes of the batched engine (a one-token pass is priced as decode)
@@ -4763,7 +4559,6 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
             if (slot) {
                 std::lock_guard<std::mutex> lock(sink->io_mutex);
                 slot->state = sink_slot::empty;
-                if(sink->closure_reads) sink->closure_reads->ack(expert,false,closure_cpu_start,ssd::clock_closure::host_now_ns());
             }
             // Every waiter: with streamed GPU transients the tier's worker waits on io_cv for its read beside the
             // I/O thread waiting for this ring slot, and a single wakeup that reached the worker left both asleep.
@@ -4833,55 +4628,6 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
         sink->print_observation(true);
         const auto published = sink->publish_observation(true);
         if (!published) { sink_error(error, error_size, published.error.c_str()); return false; }
-        if (sink->closure_reads) {
-            auto & x=*sink->closure_reads;
-            x.custom_leave=ssd::clock_closure::host_now_ns();
-            const bool sealed=!sink->current.pending_reads && !sink->current.read_errors &&
-                x.seal(sink->io_requests.size(),sink->current.read_completions);
-#if defined(__APPLE__)
-            if (warm) {
-                if (!sealed || x.count!=warm->request_count || x.gpu_count!=warm->gpu_count) {
-                    throw std::runtime_error("actual warmed mixed source native drain differs");
-                }
-                ssd::clock_closure::fixed_work::sha256 roles;
-                std::array<size_t,2> owner_count{};
-                for(size_t i=0;i<sink->io_requests.size();++i) {
-                    auto r=sink->io_requests[i];
-                    const bool gpu = x.gpu[r].set;
-                    const size_t rank = owner_count[gpu]++;
-                    const size_t recorded_slot = i % x.fixed_ring;
-                    const size_t actual_slot = sink->io_partition.active() ?
-                        ssd::io::partitioned_issue::slot_for(sink->io_partition.gpu_slots(),gpu,rank) :
-                        recorded_slot;
-                    for(uint8_t k=0;k<3;++k) {
-                        const auto & a=x.reads[r][k];
-                        if (a.slot != actual_slot || sink->requests[r].io_slot != actual_slot) {
-                            throw std::runtime_error("actual original read used a different physical slot");
-                        }
-                        // The archived digest identifies the original source
-                        // and consumer. The independently checked slot
-                        // assignment is intentionally varied by this mode.
-                        roles.scalar(uint16_t(i));roles.scalar(uint16_t(x.source_ids[r]));roles.scalar(k);
-                        roles.scalar(uint8_t(recorded_slot));roles.scalar(a.offset);roles.scalar(a.asked);
-                        roles.scalar(a.verified);roles.scalar(uint8_t(gpu));
-                    }
-                }
-                const auto actual=roles.finish();
-                if (!std::equal(actual.begin(),actual.end(),warm->roles_sha)) {
-                    throw std::runtime_error("actual native warmed direct range/read bytes/owner differ");
-                }
-                if (sink->configuration.events) {
-                    const auto receipt = sink->configuration.events->event("ssd.io.ring_owner_split",
-                        "{\"layer\":" + std::to_string(layer) +
-                        ",\"gpu_slots\":" + std::to_string(sink->io_partition.gpu_slots()) +
-                        ",\"cpu_requests\":" + std::to_string(owner_count[0]) +
-                        ",\"gpu_requests\":" + std::to_string(owner_count[1]) + "}");
-                    if (!receipt) { throw std::runtime_error(receipt.error); }
-                }
-                std::fprintf(stderr,"[ssd_owned_warm_exact_work] layer=%d native_plan_and_direct_roles=1 lanes=2\n",layer);
-            }
-#endif
-        }
         return true;
     } catch (const std::exception & e) {
         // Stop new submissions and drain before returning, including an
@@ -5154,15 +4900,15 @@ extern "C" bool ssd_cpu_sink_vram_phase_complete(
 
 extern "C" bool ssd_cpu_sink_vram_reserve_accumulator(
         struct ssd_cpu_sink * sink, int tokens, char * error, size_t error_size) {
-    return ssd_cpu_sink_reserve_routed_accumulator(sink, tokens, tokens, 0, 0, error, error_size);
+    return ssd_cpu_sink_reserve_routed_accumulator(sink, tokens, tokens, error, error_size);
 }
 
-bool ssd_cpu_sink_reserve_routed_accumulator(struct ssd_cpu_sink * sink, int tokens, int max_graph_rows, int top1, int top2,
+bool ssd_cpu_sink_reserve_routed_accumulator(struct ssd_cpu_sink * sink, int tokens, int max_graph_rows,
         char * error, size_t error_size) {
     sink_error(error, error_size, "");
     if (!sink) { sink_error(error, error_size, "null CPU sink"); return false; }
     std::lock_guard<sink_run_mutex> serial(sink->run_mutex); sink->prefetch_drain();
-    try { sink->vram.reserve_accumulate(tokens, max_graph_rows, top1, top2); return true; }
+    try { sink->vram.reserve_accumulate(tokens, max_graph_rows); return true; }
     catch (const std::exception & e) { sink_error(error, error_size, e.what()); return false; }
 }
 

@@ -1,6 +1,5 @@
 #import "ggml-metal-device.h"
 
-#import "ggml-metal-common.h"
 #import "ggml-impl.h"
 
 #include <Foundation/Foundation.h>
@@ -1236,15 +1235,6 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
             return has_simdgroup_reduction && op->src[2]->ne[0] % 32 == 0;
         case GGML_OP_SOLVE_TRI:
         case GGML_OP_MUL_MAT:
-            if (op->src[1]->type == GGML_TYPE_BF16) {
-                return has_simdgroup_mm && has_bfloat && !dev->props.has_tensor &&
-                    ggml_metal_op_ssd_packed_bf16_supported(op);
-            }
-            if (ggml_metal_op_is_ssd_raw_bf16(op)) {
-                return has_simdgroup_mm && has_bfloat && !dev->props.has_tensor &&
-                    ggml_metal_op_ssd_raw_bf16_supported(op);
-            }
-            return has_simdgroup_reduction && ggml_metal_mul_mat_type_supported(op->src[0]->type);
         case GGML_OP_MUL_MAT_ID:
             return has_simdgroup_reduction && ggml_metal_mul_mat_type_supported(op->src[0]->type);
         case GGML_OP_SET:

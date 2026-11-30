@@ -4,8 +4,6 @@
 #if defined(LLAMA_SSD_STORE)
 #include "ssd/options.h"
 #include "ssd/resident-tensors.h"
-#include "ssd/resident-window-native.h"
-#include "magi2-preview-l0-l1-partition.h"
 #include "magi2-transformer.h"
 #include "ggml-cpu/ssd/api.h"
 #include "ggml-alloc.h"
@@ -121,35 +119,6 @@ void llama_magi2_preview_model::bind_experts(llama_ssd_context & runtime, llama_
 
 void llama_magi2_preview_model::materialize(llama_ssd_context & runtime, ggml_backend_t cpu,
         ggml_backend_buffer_type_t resident_type) {
-    materialize_specs(runtime, cpu, resident_type, llama_magi2_preview_tensor_schema().resident);
-}
-
-void llama_magi2_preview_model::materialize_l0_l1_probe_fixed(llama_ssd_context & runtime,
-        ggml_backend_t cpu, ggml_backend_t target, llama_ssd_resident_read_receipt & receipt) {
-    using namespace ssd::resident;
-    if (!target || !cpu || target==cpu || runtime.source_owner.get()!=source_.get() || resident_buffer_) {
-        throw std::runtime_error("L0/L1 probe requires one fresh native source/backend");
-    }
-    const auto buft=ggml_backend_get_default_buffer_type(target);
-    if (!registry_store_certificate(target,buft,blocking_store::metal_shared_store) &&
-        !registry_store_certificate(target,buft,blocking_store::cuda_blocking_store)) {
-        throw std::runtime_error("L0/L1 probe requires exact same-build blocking store certificate");
-    }
-    const auto parts=llama_magi2::partition_preview_l0_l1(llama_magi2_preview_tensor_schema());
-    // Original complete source was opened once, includes L0, L1 and experts.
-    // Only the existing materialization subset changes, never checkpoint reads.
-    materialize_specs(runtime,cpu,buft,parts.fixed,&receipt);
-    if (receipt.read_bytes!=parts.fixed_bytes || receipt.tensors!=11 ||
-        receipt.read_calls!=70 || !receipt.buffer_bytes || receipt.buffer_bytes>receipt.admitted_bytes) {
-        throw std::runtime_error("fixed resident receipt mismatch");
-    }
-    probe_l0_l1_target_=target;
-}
-
-void llama_magi2_preview_model::materialize_specs(llama_ssd_context & runtime, ggml_backend_t cpu,
-        ggml_backend_buffer_type_t resident_type,
-        const std::vector<ssd::store::safetensor_resident_tensor> & specs,
-        llama_ssd_resident_read_receipt * receipt) {
     if (resident_buffer_ || runtime.source_owner.get() != source_.get() || !cpu || !resident_type) {
         throw std::runtime_error("MAGI-2 materialization needs its model's native SSD context and one resident buffer type");
     }
@@ -159,17 +128,18 @@ void llama_magi2_preview_model::materialize_specs(llama_ssd_context & runtime, g
     const auto * api = get ? get() : nullptr;
     if (!ssd::cpu::valid(api)) { throw std::runtime_error("MAGI-2 needs the shared CPU SSD admission API"); }
 
+    const auto & schema = llama_magi2_preview_tensor_schema();
     const bool host = ggml_backend_buft_is_host(resident_type);
     auto * dev = ggml_backend_buft_get_device(resident_type);
     const auto & services = runtime.services_for(dev);
     if (!host && (!dev || !services.gpu)) {
         throw std::runtime_error("attach the resident GPU to the native SSD context before MAGI-2 materialization");
     }
-    auto loaded = llama_ssd_materialize_resident_set(*source_, specs, resident_type,
+    auto loaded = llama_ssd_materialize_resident_set(*source_, schema.resident, resident_type,
             [&](uint64_t host_bytes, uint64_t device_bytes) {
                 return api->take_room(nullptr, &runtime.settings, &services, host_bytes, device_bytes, UINT64_MAX);
             },
-            [&] { if (services.host) { (void) services.host->note_known_memory_change(); } },nullptr,receipt);
+            [&] { if (services.host) { (void) services.host->note_known_memory_change(); } });
     resident_ctx_ = std::move(loaded.ctx);
     resident_buffer_ = std::move(loaded.buffer);
 }

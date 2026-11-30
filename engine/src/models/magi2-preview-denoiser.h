@@ -3,13 +3,11 @@
 
 #include "magi2-preview-pipeline.h"
 #include "ggml-backend.h"
-#include "llama-magi2.h"
 
 #include <functional>
 
 class llama_magi2_preview_model;
 struct llama_ssd_cpu_sink_runtime;
-struct llama_ssd_context;
 
 namespace llama_magi2 {
 constexpr size_t preview_graph_nodes = 4096;
@@ -33,10 +31,6 @@ struct preview_denoise_stats {
     uint64_t preparation_us = 0, denoise_us = 0;
     size_t peak_device_workspace_bytes = 0; // request buffers + peak GGML reservation, excludes weights and sink
 };
-struct preview_window_only {
-    llama_ssd_context & context;
-    llama_magi2_preview_window_receipt & receipt;
-};
 using preview_block_progress = std::function<void(size_t step, int32_t layer, uint64_t wall_us)>;
 
 // One denoiser request on the caller's existing native graph scheduler,
@@ -49,5 +43,5 @@ preview_denoise_stats run_preview_denoiser(
         ggml_backend_sched_t sched, ggml_backend_t cpu, ggml_backend_t target,
         const preview_t2v_layout & layout, int32_t steps,
         const preview_replay_inputs & input, const preview_denoise_outputs & output,
-        const preview_block_progress & progress = {}, preview_window_only * probe = nullptr);
+        const preview_block_progress & progress = {});
 } // namespace llama_magi2

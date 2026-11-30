@@ -2828,7 +2828,7 @@ extern "C" const ssd_vram_deferred_api * ssd_vram_deferred_get_api(){
 }
 extern "C" const ssd_vram_elastic_api * ssd_vram_elastic_get_api(){
     static const ssd_vram_elastic_api api={SSD_VRAM_ELASTIC_API_VERSION,sizeof(ssd_vram_elastic_api),elastic_phase_complete,elastic_reserve_accumulate,elastic_reserve,
-        elastic_preload_slots,elastic_preload,elastic_reserve_pass,nullptr};return &api;
+        elastic_preload_slots,elastic_preload,elastic_reserve_pass};return &api;
 }
 extern "C" const ssd_vram_format_api * ssd_vram_format_get_api(){
     static const ssd_vram_format_api api={5,sizeof(ssd_vram_format_api),format_prepare,format_launch,format_prepare_rows,

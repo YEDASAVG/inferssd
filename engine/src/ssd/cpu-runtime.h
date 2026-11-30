@@ -653,10 +653,7 @@ inline void llama_ssd_cpu_sink_compute(ggml_tensor * dst, int ith, int nth, void
             ",\"gpu_device\":" + std::to_string(runtime.services.gpu ? runtime.services.gpu_device : -1) +
             ",\"gpu_routes\":" + std::to_string(grouped_stats.gpu_routes + grouped_stats.gpu_transient_routes +
                 grouped_stats.gpu_ssd_transient_routes) +
-            ",\"read_bytes\":" + std::to_string(grouped_stats.ssd_bytes) +
-            ((runtime.services.debug && runtime.services.debug->same_run) ?
-                ",\"shared_cpu_workspace_bytes\":"+std::to_string(grouped_stats.workspace_bytes) +
-                ",\"cpu_participants\":"+std::to_string(nth) : "") + "}");
+            ",\"read_bytes\":" + std::to_string(grouped_stats.ssd_bytes) + "}");
         if (!published) { GGML_ABORT("prefill telemetry failed after layer drain: %s", published.error.c_str()); }
     }
     if (runtime.calls == 1 || (runtime.services.debug && runtime.services.debug->trace)) {

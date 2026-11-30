@@ -12,7 +12,6 @@
 struct llama_ssd_context;
 struct llama_ssd_options;
 struct llama_ssd_executor_group;
-struct llama_ssd_resident_read_receipt;
 
 // The original Preview transformer, not the Qwen encoder or AV decoders.
 // Header declarations are raw Safetensors row-major shapes. Expert metadata
@@ -56,25 +55,11 @@ public:
     // The caller selects an existing ggml buffer type; there is no new policy.
     void materialize(llama_ssd_context & runtime, ggml_backend_t cpu,
             ggml_backend_buffer_type_t resident_type);
-    bool materialized() const noexcept { return bool(resident_buffer_) && !probe_l0_l1_target_; }
-    // Explicit experimental entry. Normal session open still calls materialize
-    // and stock denoiser refuses a fixed-adapter-only model.
-    void materialize_l0_l1_probe_fixed(llama_ssd_context & runtime, ggml_backend_t cpu,
-            ggml_backend_t target, llama_ssd_resident_read_receipt & receipt);
-    const ssd::store::source_index * l0_l1_probe_source() const noexcept {
-        return probe_l0_l1_target_ && resident_buffer_ ? source_.get() : nullptr;
-    }
-    ggml_backend_t l0_l1_probe_target() const noexcept { return probe_l0_l1_target_; }
+    bool materialized() const noexcept { return bool(resident_buffer_); }
     ggml_tensor * resident(const char * name) const noexcept;
-    size_t resident_buffer_bytes() const noexcept { return resident_buffer_ ? ggml_backend_buffer_get_size(resident_buffer_.get()) : 0; }
 
 private:
     llama_magi2_preview_model();
-    void materialize_specs(llama_ssd_context & runtime, ggml_backend_t cpu,
-            ggml_backend_buffer_type_t resident_type,
-            const std::vector<ssd::store::safetensor_resident_tensor> & specs,
-            llama_ssd_resident_read_receipt * receipt = nullptr);
-    ggml_backend_t probe_l0_l1_target_ = nullptr;
     std::string manifest_;
     std::shared_ptr<ssd::store::source_index> source_;
     std::unique_ptr<ggml_context, decltype(&ggml_free)> expert_ctx_;
