@@ -302,7 +302,7 @@ static void test_conversion() {
                 messages.dump(),
             "as a function call of exec_command");
 
-    // the declared tools come last, after the MCP servers' tools, with a point where those end
+    // the app's declared tools precede an optional MCP server, with a checkpoint just before its declaration
     server_chat_params opt{};
     opt.use_jinja          = true;
     opt.prefill_assistant  = true;
@@ -324,14 +324,14 @@ static void test_conversion() {
     const std::string prompt = params.at("prompt").get<std::string>();
     const size_t docs  = prompt.find("<tool>mcp__docs::search</tool>");
     const size_t patch_at = prompt.find("<tool>apply_patch</tool>");
-    require(docs != std::string::npos && patch_at == docs + std::string("<tool>mcp__docs::search</tool>").size() &&
+    require(patch_at != std::string::npos && docs != std::string::npos && patch_at < docs &&
                 prompt.find("<tool>functions::wait</tool>") < docs,
-            "the declared tools after the MCP servers' tools: " + prompt.substr(0, 400));
+            "the app's code-mode tools precede the optional MCP server: " + prompt.substr(0, 400));
     bool point = false;
     for (const json & p : json_value(params, "branch_points_chars", json::array())) {
-        point = point || p.get<size_t>() == patch_at + 1;
+        point = point || p.get<size_t>() == docs + 1;
     }
-    require(point, "a point where the MCP servers' tools end: " + params.at("branch_points_chars").dump());
+    require(point, "a point before the optional MCP tool: " + params.at("branch_points_chars").dump());
     require(params.at(SERVER_CODE_MODE) == body.at(SERVER_CODE_MODE), "the field is passed on");
 }
 

@@ -525,6 +525,24 @@ static void test_chat_request_reports_branch_points() {
                 system + "<tool>functions::exec</tool><tool>read</tool><tool>write</tool><tool>mcp__web::fetch</tool>", 0) == 0,
             "without the field the tool is one of the app's own");
 
+    // An external MCP can be offered directly or by the exec description. Even an alphabetically first
+    // server goes after the app's exec block. Both the old and new render expose the same checkpoint.
+    json desktop = body;
+    desktop["tools"] = json::array({tool("read"), tool("mcp__cua_repl::js"), tool("mcp__codex_app__about")});
+    desktop[SERVER_CODE_MODE] = {{"exec", "functions::exec"}, {"tools", {{"mcp__codex_app__about", false}}}};
+    const auto stock = parse(desktop);
+    desktop["tools"].insert(desktop["tools"].begin(), tool("mcp__aaa::lookup"));
+    desktop["tools"].push_back(tool("mcp__zzz__search"));
+    desktop[SERVER_CODE_MODE]["tools"]["mcp__zzz__search"] = false;
+    const auto extended = parse(desktop);
+    const std::string boundary = system + "<tool>read</tool><tool>mcp__cua_repl::js</tool><tool>mcp__codex_app__about</tool><";
+    const auto stock_points = points(stock), extended_points = points(extended);
+    require(std::find(stock_points.begin(), stock_points.end(), boundary) != stock_points.end() &&
+            std::find(extended_points.begin(), extended_points.end(), boundary) != extended_points.end(),
+            "the stock and extended Code Mode tool lists share their final app-tool checkpoint");
+    require(extended.at("prompt").get<std::string>().rfind(boundary + "tool>mcp__aaa::lookup</tool><tool>mcp__zzz__search</tool>", 0) == 0,
+            "standalone and exec-declared MCP tools follow the complete public tool block");
+
     // a Responses request's user context with the approved commands at its end
     const std::string data = "\n\n## Approved command prefixes\n- [\"git\", \"status\"]";
     json with_data = {
