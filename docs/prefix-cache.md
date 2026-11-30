@@ -139,7 +139,7 @@ variant, passing independent producer and verification requests with the same st
 Build the glossary and the producing request from public client defaults. Keep user skills, paths, permissions and
 private tool declarations out of the producing request. Use the same glossary during generation and serving. On Windows, run the one-shot producer with the same model and template settings as serving:
 
-    inferssd-server -m MODEL.gguf --prefix-cache GLOSSARY_DIR --cache-disk EMPTY_STAGING_DIR --build-desktop-prefix public-responses.json
+    inferssd-server -m MODEL.gguf --prefix-cache GLOSSARY_DIR --cache-disk EMPTY_STAGING_DIR --build-desktop-prefix public-A.json --verify-prefix-with public-B.json
 
 A Windows glossary generated for a new pack can set `"canonical_tool_order": true` to sort
 tool names within each group and move optional app tools behind the mandatory group. Use the same
@@ -168,14 +168,14 @@ The fixture may be a Codex or Desktop Responses request or a Claude Messages req
 For the ordinary layout selected under a tight output budget, use the production template and a pair of
 reviewed fixtures from different user environments, with only public tool definitions and stock instructions:
 
-    inferssd-server -m MODEL.gguf --cache-disk EMPTY_STAGING_DIR --build-native-prefix public-A.json --verify-prefix-with public-B.json
+    inferssd-server -m MODEL.gguf --prefix-cache GLOSSARY_DIR --cache-disk EMPTY_STAGING_DIR --build-native-prefix public-A.json --verify-prefix-with public-B.json
 
-The profiled producer also accepts `--verify-prefix-with`. Both requests are rendered and tokenized. The producer
+With `--verify-prefix-with`, the producer renders and tokenizes both requests. It
 keeps the last common system or tool-group boundary before their first difference and before either user turn.
 Use distinct homes, permissions and plugin catalogs. Identical private content in both fixtures can pass this
 comparison, so each fixture still requires publisher review.
 
-It opens no HTTP listener and prefills only the public system turn. Inspect the staged checkpoint tokens before
+The offline producer exits after prefilling the shared prefix, which can include public tool declarations. Inspect the staged checkpoint tokens before
 publishing. Serving compares the remaining prefill for both layouts against the active cache. An explicit reply
 budget must fit, and an uncapped reply keeps at least the ordinary layout's available space. Changing the rendered glossary requires new checkpoints.
 
