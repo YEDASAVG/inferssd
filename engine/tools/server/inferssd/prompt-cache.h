@@ -358,6 +358,10 @@ struct server_prompt_cache {
     // changes, so a file put there while the server runs serves the next request.
     void use_prefix_dir(const std::string & dir, const std::string & fingerprint);
 
+    // Read-only estimate for a new base-model request. Use the same admitted
+    // entries and rollback/checkpoint rules as the subsequent slot restore.
+    size_t reusable_tokens(const server_tokens & tokens, common_context_seq_rm_type seq_rm_type);
+
     std::list<server_prompt> states; // least recently used first
 
     // in bytes, 0 = no limit

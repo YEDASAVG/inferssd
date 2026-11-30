@@ -93,7 +93,9 @@ def test_anthropic_messages_with_system():
     assert len(res.body["content"]) > 0
 
 
-def test_windows_agent_profile_context_limit(tmp_path, monkeypatch):
+@pytest.mark.parametrize("build_profile", [False, True])
+def test_windows_agent_profile_context_limit(tmp_path, monkeypatch, build_profile):
+    monkeypatch.setenv("INFERSSD_BUILD_PREFIX_PROFILE", "1" if build_profile else "0")
     monkeypatch.setenv("INFERSSD_IDENTIFIERS_OS", "windows")
     monkeypatch.setenv("LLAMA_ARG_PREFIX_CACHE", str(tmp_path))
     base = "Use the shared instructions for this coding project."
@@ -119,7 +121,14 @@ def test_windows_agent_profile_context_limit(tmp_path, monkeypatch):
     profile = {"app": "claude-code", "version": 1, "base": [base], "context": []}
     path = tmp_path / "windows-claude-code-prefix.json"
     path.write_text(json.dumps(profile))
-    assert input_tokens() > original
+    expanded = input_tokens()
+    if build_profile:
+        assert original < expanded < server.n_ctx
+        request["max_tokens"] = server.n_ctx - expanded + 1
+        assert input_tokens() == original
+        request["max_tokens"] = 1
+    else:
+        assert expanded == original
     profile["context"] = ["A public instruction for another installation. " * 128]
     path.write_text(json.dumps(profile))
     assert input_tokens() == original

@@ -73,8 +73,10 @@ def test_responses_stream_with_openai_library():
             assert gathered_text == r.response.output_text
             assert match_regex("(Suddenly)+", r.response.output_text)
 
-def test_windows_desktop_glossary_respects_slot_context(tmp_path, monkeypatch):
+@pytest.mark.parametrize("build_profile", [False, True])
+def test_windows_desktop_glossary_respects_slot_context(tmp_path, monkeypatch, build_profile):
     monkeypatch.setenv("INFERSSD_IDENTIFIERS_OS", "windows")
+    monkeypatch.setenv("INFERSSD_BUILD_PREFIX_PROFILE", "1" if build_profile else "0")
     monkeypatch.setenv("LLAMA_ARG_PREFIX_CACHE", str(tmp_path))
     base = "Use these shared Windows Desktop instructions for this test."
     request = {"instructions": base, "input": [
@@ -93,7 +95,15 @@ def test_windows_desktop_glossary_respects_slot_context(tmp_path, monkeypatch):
     profile = tmp_path / "windows-desktop-profile.json"
     passages = [{"field": "instructions", "text": base}]
     profile.write_text(json.dumps({"version": 1, "passages": passages}))
-    assert input_tokens() > original
+    expanded = input_tokens()
+    if build_profile:
+        assert original < expanded < server.n_ctx
+        # The expanded input fits, but only the original leaves the full reply budget.
+        request["max_output_tokens"] = server.n_ctx - expanded + 1
+        assert input_tokens() == original
+        request["max_output_tokens"] = 1
+    else:
+        assert expanded == original  # no matching native checkpoint is installed
     passages.extend({"field": "skills_instructions", "text": f"- skill-{i}: " + "Inspect the example data. " * 8}
                     for i in range(64))
     profile.write_text(json.dumps({"version": 1, "passages": passages}))

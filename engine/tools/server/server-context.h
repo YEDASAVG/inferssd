@@ -23,6 +23,8 @@ struct server_context_meta {
     bool has_inp_audio;
     json json_webui_settings;
     int slot_n_ctx;
+    server_prompt_cache * prompt_cache;
+    common_context_seq_rm_type cache_seq_rm_type;
     enum llama_pooling_type pooling_type;
 
     // chat params
@@ -130,6 +132,8 @@ struct server_routes {
     server_http_context::handler_t get_lora_adapters;
     server_http_context::handler_t post_lora_adapters;
 private:
+    std::optional<json> native_profile_alternative(const server_http_req & req, const json & data,
+            const server_tokens & tokens, bool anthropic, std::vector<raw_buffer> & native_files) const;
     std::unique_ptr<server_res_generator> handle_completions_impl(
             const server_http_req & req,
             server_task_type type,

@@ -4295,6 +4295,8 @@ server_context_meta server_context::get_meta() const {
         /* has_inp_audio          */ impl->chat_params.allow_audio,
         /* json_webui_settings    */ impl->json_webui_settings,
         /* slot_n_ctx             */ impl->get_slot_n_ctx(),
+        /* prompt_cache           */ impl->params_base.lora_adapters.empty() ? impl->prompt_cache.get() : nullptr,
+        /* cache_seq_rm_type      */ impl->slots.empty() ? COMMON_CONTEXT_SEQ_RM_TYPE_NO : impl->slots.front().cache_seq_rm_type,
         /* pooling_type           */ llama_pooling_type(impl->ctx),
 
         /* chat_params            */ impl->chat_params,
@@ -4355,6 +4357,39 @@ void server_context::on_sleeping_changed(std::function<void(bool)> callback) {
 // server_routes
 //
 
+std::optional<json> server_routes::native_profile_alternative(const server_http_req & req, const json & data,
+        const server_tokens & tokens, bool anthropic, std::vector<raw_buffer> & native_files) const {
+    const auto requested = json_value(data, "n_predict", json_value(data, "max_completion_tokens",
+                               json_value(data, "max_tokens", params.n_predict)));
+    const auto budget = requested < 0 ? params.n_predict : requested;
+    const bool short_on_space = int64_t(tokens.size()) + std::max(1, budget) > meta->slot_n_ctx;
+    // An offline pack builder has to create the first checkpoint before any can match.
+    const char * build = std::getenv("INFERSSD_BUILD_PREFIX_PROFILE");
+    const bool generating = build && std::string_view(build) == "1";
+    if (generating && !short_on_space) {
+        return std::nullopt;
+    }
+    const auto raw = json::parse(req.body);
+    auto original = anthropic ? server_chat_convert_anthropic_to_oai(raw) : server_chat_convert_responses_to_chatcmpl(raw);
+    auto native = oaicompat_chat_params_parse(original, meta->chat_params, native_files);
+    if (!native_files.empty() || !meta->prompt_cache || data.contains("lora") ||
+            !json_value(data, "cache_prompt", params.cache_prompt)) {
+        return native;
+    }
+    const server_tokens plain(tokenize_chat_prompt(ctx_server.vocab, native), false);
+    if (short_on_space && plain.size() < tokens.size()) {
+        return native;
+    }
+    if (!generating) {
+        const size_t hit = meta->prompt_cache->reusable_tokens(tokens, meta->cache_seq_rm_type);
+        const size_t plain_hit = meta->prompt_cache->reusable_tokens(plain, meta->cache_seq_rm_type);
+        if (!hit || tokens.size() - hit >= plain.size() - plain_hit) {
+            return native;
+        }
+    }
+    return std::nullopt;
+}
+
 std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             const server_http_req & req,
             server_task_type type,
@@ -4412,15 +4447,11 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             inputs = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, prompt, true, true);
         }
 
-        // The glossary can describe tools and skills absent from this installation. If it fills
-        // the slot, tokenize the original request once through the ordinary route before posting a task.
-        if (profile_applied && inputs.front().size() >= static_cast<size_t>(meta->slot_n_ctx)) {
-            const auto original_request = json::parse(req.body);
-            json original = res_type == TASK_RESPONSE_TYPE_ANTHROPIC ? server_chat_convert_anthropic_to_oai(original_request) :
-                                                                      server_chat_convert_responses_to_chatcmpl(original_request);
+        if (profile_applied) {
             std::vector<raw_buffer> original_files;
-            auto parsed = oaicompat_chat_params_parse(original, meta->chat_params, original_files);
-            return handle_completions_impl(req, type, parsed, original_files, res_type, usage);
+            if (auto native = native_profile_alternative(req, data, inputs.front(), res_type == TASK_RESPONSE_TYPE_ANTHROPIC, original_files)) {
+                return handle_completions_impl(req, type, *native, original_files, res_type, usage);
+            }
         }
 
         // tasks.reserve(inputs.size()); // TODO: this is inaccurate due to child tasks
@@ -5144,11 +5175,11 @@ void server_routes::init_routes() {
                                                    meta->chat_params, files, profiled);
 
         llama_tokens tokens = tokenize_chat_prompt(ctx_server.vocab, body_parsed);
-        if (profiled && tokens.size() >= static_cast<size_t>(meta->slot_n_ctx)) {
-            files.clear();
-            auto original = server_chat_convert_anthropic_to_oai(json::parse(req.body));
-            auto parsed = oaicompat_chat_params_parse(original, meta->chat_params, files);
-            tokens = tokenize_chat_prompt(ctx_server.vocab, parsed);
+        if (profiled) {
+            std::vector<raw_buffer> native_files;
+            if (auto native = native_profile_alternative(req, body_parsed, server_tokens(tokens, false), true, native_files)) {
+                tokens = tokenize_chat_prompt(ctx_server.vocab, *native);
+            }
         }
         res->ok({{"input_tokens", static_cast<int>(tokens.size())}});
         return res;
