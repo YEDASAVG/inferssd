@@ -14,7 +14,7 @@
 struct server_prompt_cache_testing {
     static bool contains(server_prompt_cache & cache, const server_prompt & prompt,
                          common_context_seq_rm_type seq_rm_type) {
-        return cache.contains(prompt, seq_rm_type);
+        return cache.contains(prompt, seq_rm_type, nullptr);
     }
 
     static server_prompt * alloc_metadata(
@@ -22,7 +22,7 @@ struct server_prompt_cache_testing {
             const server_prompt & prompt,
             size_t bytes,
             common_context_seq_rm_type seq_rm_type) {
-        if (cache.on_disk() || cache.contains(prompt, seq_rm_type)) {
+        if (cache.on_disk() || cache.contains(prompt, seq_rm_type, nullptr)) {
             return nullptr;
         }
         cache.remove_obsolete(prompt, seq_rm_type);
@@ -41,7 +41,7 @@ struct server_prompt_cache_testing {
             const std::string & file,
             size_t bytes,
             common_context_seq_rm_type seq_rm_type) {
-        if (cache.contains(prompt, seq_rm_type)) {
+        if (cache.contains(prompt, seq_rm_type, nullptr)) {
             return nullptr;
         }
         server_prompt entry;
