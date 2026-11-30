@@ -240,7 +240,8 @@ The publisher accepts a path to a reviewed JSON file in that field and embeds it
 The desktop client installs the profile beside the native checkpoints as `windows-<app>-prefix.json`.
 Variants installed together for one engine, model and app must use the same profile.
 
-All four Windows profiles accept the optional JSON boolean `canonical_tool_order`. Claude Desktop
+All four Windows profiles accept the optional JSON booleans `canonical_tool_order` and
+`compact_tool_schemas`. Gemma packs using canonical tool order can opt into compact tool schemas. Claude Desktop
 also accepts `portable_tool_paths`. Set these fields to the values used by the engine that generated
 the checkpoints. Older profiles can omit them. For different public tool sets, list each checkpoint
 as a separate file with the same profile. Each installs under its own SHA-256 in the model directory.
