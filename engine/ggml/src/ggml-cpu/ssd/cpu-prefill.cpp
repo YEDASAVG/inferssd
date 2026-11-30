@@ -1,9 +1,11 @@
 #include "ssd/cpu-prefill.h"
 #include "ssd/cpu-sink-internal.h"
+#include "../../ggml-ssd/io/ring-types.h"
 #include "../quants.h"
 #include "../vec.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -39,6 +41,8 @@ static bool prefill_activation_valid(const ssd_cpu_sink_activation * activation)
             return !std::isnan(activation->swiglu_limit) && activation->swiglu_limit > 1e-6f;
         case SSD_CPU_SINK_ACTIVATION_SWIGLU:
             return true;
+        case SSD_CPU_SINK_ACTIVATION_SWIGLU_OAI_BF16:
+            return !activation->post_exp_norm && std::isfinite(activation->swiglu_limit) && activation->swiglu_limit > 0.0f;
         default:
             return false;
     }
@@ -92,11 +96,14 @@ struct ssd_cpu_prefill {
     // activation_up: SWIGLU's u beside g in activation until the chunk is gated
     std::vector<float> activation, activation_up, routed_output, post_exp_output;
     std::vector<uint8_t> quant_input, quant_hidden;
+    std::array<std::vector<ggml_bf16_t>, SSD_EXPERT_ROLES> canonical_weights;
+    uint32_t output_inner_roles = 0;
     // up and gate may be of different types, each with its own vec_dot, against one quantized input
     ggml_vec_dot_t dot_up = nullptr, dot_gate = nullptr, dot_down = nullptr;
     ggml_from_float_t quantize_input = nullptr, quantize_hidden = nullptr;
     int latent = 0, hidden = 0;
     int ntokens = 0, nslots = 0;
+    int max_graph_rows = 0;
     size_t row_bytes_up = 0, row_bytes_gate = 0, row_bytes_down = 0;
     size_t quant_bytes_input = 0, quant_bytes_hidden = 0;
     const char * up_data = nullptr, * gate_data = nullptr, * down_data = nullptr;
@@ -132,7 +139,17 @@ struct ssd_cpu_prefill {
     // post_exp_output and routed_output in floats, then quant_hidden and quant_input in bytes. Each CPU route's
     // weighted output (routed_output) is kept for the graph's slot-order sum per token; a route the GPU tier serves
     // is never written or read there.
-    struct workspace_sizes { size_t floats[4], bytes[2]; };
+    struct workspace_sizes {
+        size_t floats[4], bytes[2];
+        std::array<size_t, SSD_EXPERT_ROLES> canonical{};
+    };
+    void set_canonical_sizes(workspace_sizes & sizes, uint32_t roles) const {
+        for (int r = 0; r < SSD_EXPERT_ROLES; ++r) {
+            if (ssd::store::output_inner(roles, r)) {
+                sizes.canonical[r] = size_t(latent) * size_t(hidden);
+            }
+        }
+    }
     workspace_sizes sizes_of(size_t columns, size_t ntokens, size_t nslots, const ssd_cpu_expert_kernels & k,
             bool swiglu, bool post_exp_norm) const {
         return {
@@ -158,10 +175,19 @@ struct ssd_cpu_prefill {
             if (exact && bytes[i]->capacity() > sizes.bytes[i]) { std::vector<uint8_t>().swap(*bytes[i]); }
             if (sizes.bytes[i] > bytes[i]->capacity()) { growth += uint64_t(sizes.bytes[i]); }
         }
+        for (int r = 0; r < SSD_EXPERT_ROLES; ++r) {
+            auto & buffer = canonical_weights[r];
+            if (exact && buffer.capacity() > sizes.canonical[r]) { std::vector<ggml_bf16_t>().swap(buffer); }
+            if (sizes.canonical[r] > buffer.capacity()) { growth += uint64_t(sizes.canonical[r]) * sizeof(ggml_bf16_t); }
+        }
         ssd_cpu_sink_host_grow(sink, growth, [&] {
             // reserve allocates exactly the priced size; resize then writes every new element
             for (size_t i = 0; i < 4; ++i) { floats[i]->reserve(sizes.floats[i]); floats[i]->resize(sizes.floats[i]); }
             for (size_t i = 0; i < 2; ++i) { bytes[i]->reserve(sizes.bytes[i]); bytes[i]->resize(sizes.bytes[i]); }
+            for (int r = 0; r < SSD_EXPERT_ROLES; ++r) {
+                canonical_weights[r].reserve(sizes.canonical[r]);
+                canonical_weights[r].resize(sizes.canonical[r]);
+            }
         }, exact);
     }
 
@@ -175,6 +201,7 @@ struct ssd_cpu_prefill {
             const ssd_cpu_expert_kernels * k = ssd_cpu_sink_kernels(sink, layout.layers[i].id);
             if (!k) { continue; }
             const auto sizes = sizes_of(size_t(ntokens), size_t(ntokens), size_t(nslots), *k, swiglu, post_exp_norm);
+            set_canonical_sizes(most, k->output_inner_roles);
             for (size_t j = 0; j < 4; ++j) { most.floats[j] = std::max(most.floats[j], sizes.floats[j]); }
             for (size_t j = 0; j < 2; ++j) { most.bytes[j] = std::max(most.bytes[j], sizes.bytes[j]); }
         }
@@ -185,6 +212,10 @@ struct ssd_cpu_prefill {
     void prepare(int32_t layer, const int32_t * ids, const float * route_weights, int nslots, int ntokens) {
         const ssd_cpu_expert_kernels * k = ssd_cpu_sink_kernels(sink, layer);
         if (!k) { throw std::runtime_error("CPU prefill of a layer that is not a routed layer"); }
+        if (activation_config.kind == SSD_CPU_SINK_ACTIVATION_SWIGLU_OAI_BF16 && !k->bf16) {
+            throw std::runtime_error("OAI SwiGLU BF16 requires BF16 expert projections");
+        }
+        output_inner_roles = k->output_inner_roles;
         const ssd_expert_layout & layout = ssd_cpu_sink_layout(sink);
         latent = layout.latent; hidden = layout.hidden;
 #if defined(__x86_64__) || defined(_M_X64)
@@ -235,14 +266,28 @@ struct ssd_cpu_prefill {
                         static_cast<uint64_t>(group->columns.size()));
             }
         }
-        hold(sizes_of(size_t(current.max_group_tokens), size_t(ntokens), size_t(nslots), *k,
-                activation_config.kind == SSD_CPU_SINK_ACTIVATION_SWIGLU, activation_config.post_exp_norm != nullptr),
-            false);
+        // A shared graph holds no more distinct experts than the read ring. Bound its rows by that many largest
+        // disjoint groups (their duplicate slots already share one column), clipped to the graph lane's token limit.
+        std::array<size_t, ssd::io::expert_ring_depth> busiest{};
+        for (const auto & group : groups) {
+            size_t rows = group.columns.size();
+            for (auto & top : busiest) {
+                if (rows > top) { std::swap(top, rows); }
+            }
+        }
+        size_t graph_rows = 0;
+        for (size_t rows : busiest) { graph_rows += rows; }
+        max_graph_rows = static_cast<int>(std::min(size_t(ntokens), graph_rows));
+        auto sizes = sizes_of(size_t(current.max_group_tokens), size_t(ntokens), size_t(nslots), *k,
+                activation_config.kind == SSD_CPU_SINK_ACTIVATION_SWIGLU, activation_config.post_exp_norm != nullptr);
+        set_canonical_sizes(sizes, output_inner_roles);
+        hold(sizes, false);
         consumed.assign(groups.size(), 0);
         size_t workspace = (activation.capacity() + activation_up.capacity()) * sizeof(float) +
                 quant_hidden.capacity() + quant_input.capacity() + routed_output.capacity() * sizeof(float) +
                 post_exp_output.capacity() * sizeof(float) +
                 groups.capacity() * sizeof(prefill_group) + expert_ids.capacity() * sizeof(int32_t);
+        for (const auto & role : canonical_weights) { workspace += role.capacity() * sizeof(ggml_bf16_t); }
         workspace += (route_request_index.capacity() + group_of_expert.capacity()) * sizeof(int32_t) +
                 consumed.capacity();
         for (const auto & group : groups) {
@@ -300,6 +345,11 @@ struct ssd_cpu_prefill {
                             const float gate_value = std::min(g[offset], limit);
                             const float up_value = std::clamp(u[offset], -limit, limit);
                             value = gate_value / (1.0f + std::exp(-gate_value)) * up_value;
+                        } else if (self.activation_config.kind == SSD_CPU_SINK_ACTIVATION_SWIGLU_OAI_BF16) {
+                            const float limit = self.activation_config.swiglu_limit;
+                            const float gate_value = std::min(g[offset], limit), up_value = std::clamp(u[offset], -limit, limit);
+                            // The existing quantize_hidden callback rounds this value to the down operand's BF16.
+                            value = gate_value / (1.0f + std::exp(-1.702f * gate_value)) * (1.0f + up_value);
                         } else {
                             const float beta = self.activation_config.situ_beta;
                             const float linear_beta = self.activation_config.situ_linear_beta;
@@ -339,7 +389,9 @@ struct ssd_cpu_prefill {
                                 // Store each slot's separate multiplication before
                                 // the final ordered additions. Never fuse scale/sum.
                                 volatile float scaled = values[offset] * self.weights[route];
-                                self.routed_output[static_cast<size_t>(route) * self.latent + row] = scaled;
+                                self.routed_output[static_cast<size_t>(route) * self.latent + row] =
+                                    self.activation_config.kind == SSD_CPU_SINK_ACTIVATION_SWIGLU_OAI_BF16 ?
+                                        ggml_bf16_to_fp32(ggml_fp32_to_bf16(scaled)) : float(scaled);
                             }
                         }
                     }
@@ -374,14 +426,34 @@ struct ssd_cpu_prefill {
         }
     }
 
+    const char * canonical(int role, const void * data) {
+        const auto * source = static_cast<const char *>(data);
+        if (!ssd::store::output_inner(output_inner_roles, role)) { return source; }
+        auto & destination = canonical_weights[role];
+        const int columns = role == SSD_EXPERT_DOWN ? hidden : latent, rows = role == SSD_EXPERT_DOWN ? latent : hidden;
+        constexpr int tile = 32;
+        for (int base_j = 0; base_j < rows; base_j += tile) {
+            for (int base_i = 0; base_i < columns; base_i += tile) {
+                for (int j = base_j; j < std::min(rows, base_j + tile); ++j) {
+                    for (int i = base_i; i < std::min(columns, base_i + tile); ++i) {
+                        // Source spans can start at an unaligned byte offset. Cache entries remain immutable.
+                        std::memcpy(&destination[size_t(j) * columns + i],
+                            source + (size_t(i) * rows + j) * sizeof(ggml_bf16_t), sizeof(ggml_bf16_t));
+                    }
+                }
+            }
+        }
+        return reinterpret_cast<const char *>(destination.data());
+    }
+
     static void consume(void * userdata, size_t expert, const void * up, const void * gate, const void * down) {
         auto & self = *static_cast<ssd_cpu_prefill *>(userdata);
         self.active_group = &self.groups[expert];
-        self.up_data = static_cast<const char *>(up);
-        self.gate_data = static_cast<const char *>(gate);
-        self.down_data = static_cast<const char *>(down);
         self.consumed[expert] = 1;
         auto start = prefill_clock::now();
+        self.up_data = self.canonical(SSD_EXPERT_UP, up);
+        self.gate_data = self.canonical(SSD_EXPERT_GATE, gate);
+        self.down_data = self.canonical(SSD_EXPERT_DOWN, down);
         self.down_phase = false;
         self.dynamic_next.store(0, std::memory_order_relaxed);
         ssd_cpu_sink_parallel(self.sink, parallel_rows, &self);
@@ -505,12 +577,14 @@ extern "C" bool ssd_cpu_prefill_run_activation(
         // The elastic tier must make room for the actual GPU accumulator before
         // the SSD ring is started. A worker allocation failure cannot strand
         // streamed GPU reads holding ring credits.
-        if (!ssd_cpu_sink_vram_reserve_accumulator(prefill->sink, ntokens, error, error_size)) { return false; }
+        prefill->activation_config = *activation;
+        prefill->prepare(layer, ids, weights, nslots, ntokens);
+        if (!ssd_cpu_sink_reserve_routed_accumulator(prefill->sink, ntokens, prefill->max_graph_rows, error, error_size)) {
+            return false;
+        }
         // A lazily-created sink may have missed the context's post-reserve hook;
         // repeated layer calls are harmless. Disarm after the accumulator is ready.
         if (!ssd_cpu_sink_vram_phase_complete(prefill->sink, false, error, error_size)) { return false; }
-        prefill->activation_config = *activation;
-        prefill->prepare(layer, ids, weights, nslots, ntokens);
         if (prefill->active_mxfp4_gemm == 2 && prefill->group_trace) {
             std::string group_list;
             group_list.reserve(prefill->groups.size() * 8);

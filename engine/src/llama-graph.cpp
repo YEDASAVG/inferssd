@@ -2086,48 +2086,31 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         }
         const auto & execution = adapted.execution;
 
-        auto descriptor = std::make_unique<llama_ssd_cpu_sink_node>();
-        descriptor->cpu_reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_cpu));
-        descriptor->runtime = cpu_sink_runtime->by_layer.at(il);
-        descriptor->situ_beta = hparams.situ_beta;
-        descriptor->situ_linear_beta = hparams.situ_linear_beta;
+        ssd_cpu_sink_activation active = {};
+        active.post_exp_norm_eps = execution.post_norm_eps;
         switch (execution.activation) {
             case llama_ssd::expert_activation::swiglu_clamp:
-                descriptor->activation =
-                    ssd_cpu_sink_activation { SSD_CPU_SINK_ACTIVATION_SWIGLU_CLAMP, 0.0f, 0.0f, execution.clamp };
+                active.kind = SSD_CPU_SINK_ACTIVATION_SWIGLU_CLAMP;
+                active.swiglu_limit = execution.clamp;
                 break;
             case llama_ssd::expert_activation::swiglu:
-                descriptor->activation =
-                    ssd_cpu_sink_activation { SSD_CPU_SINK_ACTIVATION_SWIGLU, 0.0f, 0.0f, 0.0f, nullptr, 0.0f };
+                active.kind = SSD_CPU_SINK_ACTIVATION_SWIGLU;
                 break;
             case llama_ssd::expert_activation::situ:
-                descriptor->activation = { SSD_CPU_SINK_ACTIVATION_SITU, hparams.situ_beta, hparams.situ_linear_beta, 0.0f };
+                active.kind = SSD_CPU_SINK_ACTIVATION_SITU;
+                active.situ_beta = hparams.situ_beta;
+                active.situ_linear_beta = hparams.situ_linear_beta;
                 break;
             case llama_ssd::expert_activation::unsupported:
                 GGML_ABORT("invalid accepted SSD expert activation");
         }
-        descriptor->post_exp_norm = execution.post_norm;
-        descriptor->post_exp_norm_eps = execution.post_norm_eps;
-        descriptor->layer = il;
-        descriptor->slots = int(ggml_nelements(selected_experts) / n_tokens);
-        descriptor->prefill = cpu_sink_prefill;
-        ggml_tensor * hint = cpu_sink_prefetch_hint;
-        // slots: input, ids, weights, then the post-expert norm, then the hint
-        ggml_tensor * args[] = {
-            ggml_cont(ctx0, cur), ggml_cont(ctx0, selected_experts), ggml_cont(ctx0, weights),
-            post_exp_norm ? ggml_cont(ctx0, post_exp_norm) : nullptr,
-            hint ? ggml_cont(ctx0, hint) : nullptr,
-        };
-        cb(args[0], "ffn_moe_cpu_sink_in", il);
-        cb(args[1], "ffn_moe_cpu_sink_ids", il);
-        cb(args[2], "ffn_moe_cpu_sink_weights", il);
-        // every CPU thread of the graph is a compute participant of the node's call
-        ggml_tensor * result = ggml_custom_4d(ctx0, GGML_TYPE_F32, n_embd, n_tokens, 1, 1,
-            args, hint ? 5 : post_exp_norm ? 4 : 3, llama_ssd_cpu_sink_compute,
-            GGML_N_TASKS_MAX, descriptor.get());
-        res->cpu_sink_nodes.emplace_back(std::move(descriptor));
+        ggml_tensor * result = llama_ssd_expert_graph_node(ctx0, sched, backend_cpu, res->cpu_sink_nodes,
+            *cpu_sink_runtime->by_layer.at(il), il, cpu_sink_prefill, active, cur, selected_experts, weights,
+            execution.post_norm ? post_exp_norm : nullptr, cpu_sink_prefetch_hint);
+        cb(result->src[0], "ffn_moe_cpu_sink_in", il);
+        cb(result->src[1], "ffn_moe_cpu_sink_ids", il);
+        cb(result->src[2], "ffn_moe_cpu_sink_weights", il);
         cb(result, "ffn_moe_cpu_sink", il);
-        ggml_backend_sched_set_tensor_backend(sched, result, backend_cpu);
         ggml_build_forward_expand(gf, result);
         return result;
     }

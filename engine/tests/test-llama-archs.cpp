@@ -10,6 +10,7 @@
 
 // TODO: replace with #include "llama-ext.h" in the future
 #include "../src/llama-arch.h"
+#include "../src/llama-ext.h"
 #include "../src/llama-model.h"
 #include "../src/llama-model-loader.h"
 #include "../src/ssd/dense-homes.h"
@@ -51,10 +52,11 @@ static double nmse(const std::vector<float> & a, const std::vector<float> & b) {
 }
 
 // random values from the tensor's name, the same for every tensor of that name
-static void set_tensor_data_named(struct ggml_tensor * tensor, const std::string & name, size_t seed) {
+static void set_tensor_data_named(struct ggml_tensor * tensor, const std::string & name, size_t seed,
+        float mean = 0.0f, float deviation = 1.0e-2f) {
     std::hash<std::string> hasher;
     std::mt19937 gen(hasher(name) + seed);
-    std::normal_distribution<float> dis(0.0f, 1.0e-2f);
+    std::normal_distribution<float> dis(mean, deviation);
 
     const int64_t ne = ggml_nelements(tensor);
     if (tensor->type == GGML_TYPE_F32) {
@@ -79,7 +81,7 @@ static void set_tensor_data(struct ggml_tensor * tensor, void * userdata) {
 }
 
 static void usage(char ** argv) {
-    printf("Usage: %s [-a/--arch arch] [-s/--seed seed] [-v/--verbose] [--kv-grow] [--nextn] [--engram-layouts] [--dense-ssd]\n", argv[0]);
+    printf("Usage: %s [-a/--arch arch] [-s/--seed seed] [-v/--verbose] [--kv-grow] [--nextn] [--engram-layouts] [--dense-ssd] [--qwen35-layer-export]\n", argv[0]);
 }
 
 static std::vector<llama_token> get_tokens(const uint32_t n_tokens, const uint32_t n_vocab, const size_t seed){
@@ -108,7 +110,8 @@ static const std::array<llama_token, 2> DSV41_ENGRAM_DEAD_TOKENS = { 5, 70 };
 
 // n_nextn NextN blocks follow the model's blocks in the file, which counts them in block_count and
 // sizes its per-block metadata for them too.
-static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const uint32_t n_ctx = 128, const uint32_t n_nextn = 0) {
+static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const uint32_t n_ctx = 128,
+        const uint32_t n_nextn = 0, const bool small_qwen35_export = false) {
     gguf_context_ptr ret(gguf_init_empty());
     llama_model_saver ms(arch, ret.get());
 
@@ -149,6 +152,16 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         n_vocab = 10240;
     }
 
+    if (small_qwen35_export) {
+        GGML_ASSERT(arch == LLM_ARCH_QWEN35 && !moe && n_nextn == 0);
+        // Keep the real layer index and hybrid schedule without a large model.
+        // All weights still come from the fixture's nonzero deterministic callback.
+        n_layer = 64;
+        n_embd = 64;
+        n_head = 2;
+        n_ff = 96;
+    }
+
     const uint32_t n_embd_head = n_embd / n_head;
     const uint32_t n_block     = n_layer + n_nextn;
 
@@ -178,7 +191,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     ms.add_kv(LLM_KV_LOGIT_SCALE,             1.0f);
     ms.add_kv(LLM_KV_TIME_MIX_EXTRA_DIM,      uint32_t(64));
     ms.add_kv(LLM_KV_TIME_DECAY_EXTRA_DIM,    uint32_t(128));
-    ms.add_kv(LLM_KV_FULL_ATTENTION_INTERVAL, uint32_t(2));
+    ms.add_kv(LLM_KV_FULL_ATTENTION_INTERVAL, uint32_t(small_qwen35_export ? 4 : 2));
 
     if (arch == LLM_ARCH_PLAMO2 || arch == LLM_ARCH_JAMBA || arch == LLM_ARCH_NEMOTRON_H || arch == LLM_ARCH_NEMOTRON_H_MOE ||
             arch == LLM_ARCH_GRANITE_HYBRID || arch == LLM_ARCH_LFM2 || arch == LLM_ARCH_LFM2MOE || arch == LLM_ARCH_KIMI_LINEAR) {
@@ -334,9 +347,10 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     ms.add_kv(LLM_KV_XIELU_ALPHA_P,             1.0f);
     ms.add_kv(LLM_KV_XIELU_BETA,                1.0f);
     ms.add_kv(LLM_KV_XIELU_EPS,                 1.0e-7f);
-    ms.add_kv(LLM_KV_SSM_INNER_SIZE,            arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_QWEN4EXP ? 256 : 2*n_embd);
+    ms.add_kv(LLM_KV_SSM_INNER_SIZE,            small_qwen35_export ? n_embd :
+        arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_QWEN4EXP ? 256 : 2*n_embd);
     ms.add_kv(LLM_KV_SSM_CONV_KERNEL,           uint32_t(4));
-    ms.add_kv(LLM_KV_SSM_STATE_SIZE,            uint32_t(128));
+    ms.add_kv(LLM_KV_SSM_STATE_SIZE,            uint32_t(small_qwen35_export ? 32 : 128));
     ms.add_kv(LLM_KV_SSM_TIME_STEP_RANK,        n_head);
     ms.add_kv(LLM_KV_SSM_GROUP_COUNT,           arch == LLM_ARCH_PLAMO2 ? 0 : uint32_t(2));
     ms.add_kv(LLM_KV_KDA_HEAD_DIM,              uint32_t(128));
@@ -1969,6 +1983,136 @@ static int test_engram_layouts(const size_t seed, const ggml_log_level log_level
     return ok && readers == 0 ? 0 : 1;
 }
 
+static void set_qwen35_export_fixture_data(ggml_tensor * tensor, void * userdata) {
+    // Native Qwen RMS gains are around one; generic 0.01-scale gains make the
+    // two late residual streams numerically indistinguishable in this fixture.
+    const std::string name = ggml_get_name(tensor);
+    const bool norm = ggml_n_dims(tensor) == 1 && name.find("norm") != std::string::npos;
+    const bool delta_decay = name.size() >= 6 && name.compare(name.size() - 6, 6, ".ssm_a") == 0;
+    set_tensor_data_named(tensor, name, *(const size_t *) userdata,
+        norm ? 1.0f : delta_decay ? -0.1f : 0.0f, 0.03f);
+}
+
+// Synthetic, nonzero 64-layer Qwen3.5 using the ordinary architecture fixture.
+// This checks native layer-input export and causal batch semantics ONLY, never
+// claims that these small tensors are MAGI-2's real 5120-wide conditioning.
+static int test_qwen35_layer_export(size_t seed) {
+    constexpr uint32_t rows = 9, width = 64, layer = 62;
+    const std::vector<llama_token> tokens{7, 11, 23, 45, 12, 17, 99, 88, 51};
+    auto metadata = get_gguf_ctx(LLM_ARCH_QWEN35, false, 32, 0, true);
+    llama_model_params mp = llama_model_default_params();
+    ggml_backend_dev_t no_devices[] = { nullptr };
+    mp.devices = no_devices;
+    mp.n_gpu_layers = 0;
+    mp.progress_callback = silent_model_load_progress;
+    llama_model_ptr model(llama_model_init_from_user(metadata.get(), set_qwen35_export_fixture_data, &seed, mp));
+    if (!model || llama_model_n_layer(model.get()) != 64 || llama_model_n_embd(model.get()) != width) {
+        throw std::runtime_error("small Qwen3.5 fixture construction failed");
+    }
+
+    struct observation { std::vector<float> features, previous, last; };
+    auto make_context = [&](uint32_t ubatch) {
+        auto cp = llama_context_default_params();
+        cp.n_ctx = 32;
+        cp.n_batch = rows;
+        cp.n_ubatch = ubatch;
+        cp.n_seq_max = 1;
+        cp.n_threads = cp.n_threads_batch = 1;
+        cp.embeddings = false;
+        cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+        cp.offload_kqv = false;
+        cp.op_offload = false;
+        llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+        if (!ctx) { throw std::runtime_error("small Qwen3.5 context construction failed"); }
+        llama_set_embeddings_layer_inp(ctx.get(), layer - 1, true);
+        llama_set_embeddings_layer_inp(ctx.get(), layer, true);
+        return ctx;
+    };
+    auto run_prompt = [&](llama_context * ctx, const std::vector<llama_token> & prompt,
+                          uint32_t chunk, bool all_logits) {
+        llama_synchronize(ctx);
+        llama_memory_clear(llama_get_memory(ctx), true);
+        observation out;
+        for (uint32_t first = 0; first < prompt.size(); first += chunk) {
+            const uint32_t count = std::min<uint32_t>(chunk, uint32_t(prompt.size()) - first);
+            std::vector<llama_token> input(prompt.begin() + first, prompt.begin() + first + count);
+            std::vector<llama_pos> pos(count);
+            std::vector<int8_t> logits(count, int8_t(all_logits));
+            for (uint32_t i = 0; i < count; ++i) { pos[i] = first + i; }
+            logits.back() = 1;
+            auto batch = llama_batch_get_one(input.data(), int32_t(count));
+            batch.pos = pos.data();
+            batch.logits = logits.data();
+            if (llama_decode(ctx, batch) != 0) { throw std::runtime_error("small Qwen3.5 decode failed"); }
+            const float * feature = llama_get_embeddings_layer_inp(ctx, layer);
+            const float * previous = llama_get_embeddings_layer_inp(ctx, layer - 1);
+            if (!feature || !previous) { throw std::runtime_error("small Qwen3.5 layer export missing"); }
+            out.features.insert(out.features.end(), feature, feature + width * count);
+            out.previous.insert(out.previous.end(), previous, previous + width * count);
+            if (first + count == prompt.size()) {
+                const float * last = llama_get_logits_ith(ctx, -1);
+                if (!last) { throw std::runtime_error("last output logit missing"); }
+                out.last.assign(last, last + llama_vocab_n_tokens(llama_model_get_vocab(model.get())));
+            }
+        }
+        return out;
+    };
+
+    auto complete = make_context(rows);
+    const auto reference = run_prompt(complete.get(), tokens, rows, true);
+    const auto last_only = run_prompt(complete.get(), tokens, rows, false);
+    // Make sure clearing a hybrid context discards a different causal prompt.
+    auto alternate = tokens;
+    std::reverse(alternate.begin(), alternate.end());
+    const auto different = run_prompt(complete.get(), alternate, rows, false);
+    const auto reset = run_prompt(complete.get(), tokens, rows, false);
+    complete.reset();
+
+    auto internal = make_context(3); // one native decode, three ubatches, early ubatches have zero logits
+    const auto internal_split = run_prompt(internal.get(), tokens, rows, false);
+    internal.reset();
+    auto explicit_chunks = make_context(3);
+    const auto explicit_split = run_prompt(explicit_chunks.get(), tokens, 3, false);
+
+    auto valid = [&](const observation & value) {
+        if (value.features.size() != width * rows || value.previous.size() != width * rows || value.last.empty()) {
+            return false;
+        }
+        for (uint32_t row = 0; row < rows; ++row) {
+            double energy = 0;
+            for (uint32_t d = 0; d < width; ++d) {
+                const auto v = value.features[row * width + d];
+                if (!std::isfinite(v)) { return false; }
+                energy += double(v) * v;
+            }
+            if (!(energy > 0)) { return false; }
+        }
+        return std::all_of(value.last.begin(), value.last.end(), [](float v) { return std::isfinite(v); });
+    };
+    if (!valid(reference) || reference.features == reference.previous ||
+            !valid(last_only) || !valid(internal_split) || !valid(explicit_split) ||
+            !valid(reset) || !valid(different) || reference.features == different.features) {
+        std::fprintf(stderr, "QWEN35_LAYER_FIXTURE_VALID ref=%d last=%d internal=%d explicit=%d reset=%d alternate=%d adjacent_diff=%d prompt_diff=%d\n",
+            valid(reference), valid(last_only), valid(internal_split), valid(explicit_split), valid(reset),
+            valid(different), reference.features != reference.previous, reference.features != different.features);
+        throw std::runtime_error("small Qwen3.5 fixture produced invalid or indistinguishable layer features");
+    }
+    bool ok = true;
+    auto compare = [&](const char * label, const observation & value) {
+        const double features = nmse(reference.features, value.features);
+        const double logits = nmse(reference.last, value.last);
+        std::printf("QWEN35_LAYER_EXPORT %s rows=%u feature_nmse=%.9g last_logit_nmse=%.9g\n",
+                label, rows, features, logits);
+        ok = ok && std::isfinite(features) && std::isfinite(logits) && features <= 1e-6 && logits <= 1e-5;
+    };
+    compare("last_only", last_only);
+    compare("internal_ubatch", internal_split);
+    compare("explicit_batches", explicit_split);
+    compare("cleared_hybrid_state", reset);
+    if (ok) { std::puts("QWEN35_LAYER62_FIXTURE_PASS synthetic=1 cpu_only=1"); }
+    return ok ? 0 : 1;
+}
+
 int main(int argc, char ** argv) {
     // FIXME these tests are disabled in the CI for macOS-latest-cmake-arm64 because they are segfaulting
     common_init();
@@ -1982,6 +2126,7 @@ int main(int argc, char ** argv) {
     bool nextn = false;
     bool engram_layouts = false;
     bool dense_ssd = false;
+    bool qwen35_layer_export = false;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--kv-grow") == 0) {
@@ -1994,6 +2139,10 @@ int main(int argc, char ** argv) {
         }
         if (strcmp(argv[i], "--engram-layouts") == 0) {
             engram_layouts = true;
+            continue;
+        }
+        if (strcmp(argv[i], "--qwen35-layer-export") == 0) {
+            qwen35_layer_export = true;
             continue;
         }
         if (strcmp(argv[i], "--dense-ssd") == 0) {
@@ -2051,6 +2200,9 @@ int main(int argc, char ** argv) {
         }
         if (dense_ssd) {
             return test_dense_ssd(seed, log_level);
+        }
+        if (qwen35_layer_export) {
+            return test_qwen35_layer_export(seed);
         }
         return test_backends(arch, seed, log_level);
     } catch (const std::exception & err) {

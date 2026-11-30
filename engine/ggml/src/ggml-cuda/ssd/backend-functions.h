@@ -19,6 +19,15 @@ bool ggml_cuda_moe_stream_mm_reserve(void *, int, int64_t, int64_t, int64_t, cud
 size_t ggml_cuda_moe_stream_mm_operand_bytes(void *, int, int64_t, int64_t);
 bool ggml_cuda_moe_stream_mm_quantize(void *, int, const float *, const int32_t *, int64_t, int64_t, int64_t, void *, cudaStream_t);
 bool ggml_cuda_moe_stream_mm(void *, int, const void *, int64_t, int64_t, const void *, int64_t, float *, cudaStream_t);
+// Grouped products with optional raw BF16 weights stored with output as the inner
+// axis. Use the same orientation for reserve, gather and product. The legacy
+// functions above keep input-inner layout and the existing dispatch thresholds.
+bool ggml_cuda_moe_stream_mm_reserve_layout(void *, int, int64_t, int64_t, int64_t, cudaStream_t, bool output_inner);
+size_t ggml_cuda_moe_stream_mm_operand_bytes_layout(void *, int, int64_t, int64_t, bool output_inner);
+bool ggml_cuda_moe_stream_mm_quantize_layout(void *, int, const float *, const int32_t *, int64_t, int64_t, int64_t,
+    void *, cudaStream_t, bool output_inner);
+bool ggml_cuda_moe_stream_mm_layout(void *, int, const void *, int64_t, int64_t, const void *, int64_t, float *,
+    cudaStream_t, bool output_inner);
 size_t ggml_cuda_moe_stream_mm_device_bytes(void *);
 // cudaMalloc for device memory outside ggml's buffers, admitted against the VRAM reserve and retried after the OOM
 // reclaimer gives memory back, as a backend buffer's allocation is. Freed with cudaFree.

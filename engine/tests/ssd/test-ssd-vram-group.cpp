@@ -35,14 +35,14 @@
 // GPU lane and its link. One expert's copy from page-locked host memory is timed too. With --drive-gbps R the busy
 // chain at 150 routes is compared with 0.8 x B_e / R, and where the GPU reads host memory in place, in place is chosen
 // when its busy chain is no longer than the longer of the copy and the chain from device memory. Needs an owned GPU and
-// the tier DSO preloaded; not registered with ctest.
+// access to the linked tier; not registered with ctest. The Windows fixture uses a static build.
 #define main original_sink_test_main
 #include "test-ssd-cpu-sink.cpp"
 #undef main
 #include "vram-compute-api.h"
 
 #include "gpu-runtime.h"
-#include <strings.h>
+#include <cctype>
 
 #include <atomic>
 
@@ -53,17 +53,17 @@ void cuda(cudaError_t rc, const char * what) {
 
 const vram_group_compute_api * engine_api() {
     const auto * api = ssd_vram_group_compute_get_api();
-    require(api && api->version == 4 && api->size == sizeof(vram_group_compute_api), "grouped engine API version");
+    require(api && api->version == 5 && api->size == sizeof(vram_group_compute_api), "grouped engine API version");
     return api;
 }
 
 struct engine_ptr {
     const vram_group_compute_api * api;
     void * p = nullptr;
-    engine_ptr(const vram_group_compute_api * a, int latent, int hidden, ggml_type up, ggml_type down) : api(a) {
+    engine_ptr(const vram_group_compute_api * a, int latent, int hidden, ggml_type up, ggml_type down, uint32_t raw_roles = 0) : api(a) {
         char error[512] = {};
         const int32_t up_type = up, gate_type = up, down_type = down;
-        p = api->create(0, latent, hidden, 1, &up_type, &gate_type, &down_type, error, sizeof(error));
+        p = api->create(0, latent, hidden, 1, &up_type, &gate_type, &down_type, &raw_roles, error, sizeof(error));
         require(p, std::string("grouped engine create: ") + error);
     }
     ~engine_ptr() { api->destroy(p); }
@@ -623,7 +623,10 @@ std::vector<int> parse_counts(const std::string & s) {
 ggml_type parse_type(const std::string & name) {
     for (int t = 0; t < GGML_TYPE_COUNT; ++t) {
         const char * n = ggml_type_name(ggml_type(t));
-        if (n && strcasecmp(n, name.c_str()) == 0) { return ggml_type(t); }
+        if (n && std::strlen(n) == name.size() && std::equal(name.begin(), name.end(), n,
+                [](unsigned char a, unsigned char b) { return std::tolower(a) == std::tolower(b); })) {
+            return ggml_type(t);
+        }
     }
     throw std::runtime_error("unknown type " + name);
 }
@@ -943,6 +946,124 @@ void run_reserve_reclaim(size_t & checks) {
     checks += 2;
 }
 
+// Exactly distinguish merged routes and an accumulator rounded back to BF16, using the production grouped CUDA lane.
+static void run_oai_bf16() {
+    constexpr int latent = 256, hidden = 1280, rows = 256;
+    auto bf16 = [](float v) { return ggml_bf16_to_fp32(ggml_fp32_to_bf16(v)); };
+    const auto * api = engine_api();
+    engine_ptr group(api, latent, hidden, GGML_TYPE_BF16, GGML_TYPE_BF16, (1u << SSD_EXPERT_ROLES) - 1);
+    std::vector<ggml_bf16_t> up(size_t(latent) * hidden), gate(up.size()), down(up.size());
+    // All matrices are output-inner, and the chosen output row is not the first.
+    up[size_t(9) * hidden + 5] = ggml_fp32_to_bf16(7.5f);
+    gate[size_t(17) * hidden + 5] = ggml_fp32_to_bf16(4.0f);
+    down[size_t(5) * latent + 11] = ggml_fp32_to_bf16(0.03125f);
+    void * staging = nullptr;
+    const size_t bytes = up.size() * sizeof(ggml_bf16_t);
+    cuda(cudaMalloc(&staging, 3 * bytes), "raw OAI expert allocation");
+    std::unique_ptr<void, decltype(&cudaFree)> memory(staging, cudaFree);
+    auto * device = static_cast<char *>(staging);
+    for (int role = 0; role < 3; ++role) {
+        const auto * host = role == SSD_EXPERT_UP ? up.data() : role == SSD_EXPERT_GATE ? gate.data() : down.data();
+        cuda(cudaMemcpy(device + size_t(role) * bytes, host, bytes, cudaMemcpyHostToDevice), "raw OAI role upload");
+    }
+    const vram_compute_expert expert = { device, device + bytes, device + 2 * bytes };
+    std::vector<vram_group_route> routes;
+    for (int row = 0; row < rows - 1; ++row) { routes.push_back({row, 1.0f}); }
+    routes.push_back({rows - 1, 0.1f});
+    routes.push_back({rows - 1, 0.2f}); // routes 255 and 256, straddles the grouped kernel chunk boundary.
+    routes.push_back({0, 1.0f / 256.0f});
+    routes.push_back({0, 1.0f / 256.0f});
+    const int32_t first[] = {0, rows + 1, rows + 2, rows + 3};
+    char error[512] = {};
+    group.check(api->reserve(group.p, rows, int(routes.size()), error, sizeof(error)), error);
+    float * input = api->input_rows(group.p);
+    std::fill_n(input, size_t(rows) * latent, 0.0f);
+    for (int row = 0; row < rows; ++row) {
+        input[size_t(row) * latent + 9] = row == 1 ? -2.0f : 1.0f; // both up clamps
+        input[size_t(row) * latent + 17] = 1.0f + 1.0f / 256.0f; // BF16 tie rounds to 1.
+    }
+    const vram_group_activation activation = {{ SSD_VRAM_ACTIVATION_SWIGLU_OAI_BF16, 0.0f, 0.0f, 7.0f }, nullptr, 0.0f};
+    group.check(api->begin_layer(group.p, 0, rows, routes.data(), first, 3, &activation, error, sizeof(error)), error);
+    for (int expert_id = 0; expert_id < 3; ++expert_id) {
+        group.check(api->compute(group.p, expert_id, &expert, nullptr, nullptr, error, sizeof(error)), error);
+    }
+    const float * result = nullptr;
+    group.check(api->finish_layer(group.p, &result, nullptr, nullptr, error, sizeof(error)), error);
+    const float duplicates = bf16(0.1f) + bf16(0.2f);
+    require(duplicates == 0.30029296875f && duplicates != bf16(0.1f + 0.2f), "independent BF16 duplicate oracle");
+    for (int row = 0; row < rows; ++row) {
+        for (int col = 0; col < latent; ++col) {
+            const float expected = col != 11 ? 0.0f : row == 0 ? 1.0078125f :
+                row == 1 ? -0.75f : row == rows - 1 ? duplicates : 1.0f;
+            require(result[size_t(row) * latent + col] == expected, "raw OAI per-route rounding/layout mismatch");
+        }
+    }
+    std::printf("SSD_VRAM_GROUP_OAI_BF16_PASS rows=%d routes=%zu duplicate=%.11g fp32_sum=%.11g\n",
+        rows, routes.size(), double(duplicates), double(result[11]));
+}
+
+// Exercise the shared file, layout, placer, CUDA provider and grouped scheduler, not a model-specific runner.
+static void run_raw_tier_prefill(fixture_inputs & inputs) {
+    fixture f;
+    f.latent = 256; f.hidden = 1280; f.experts = 4; f.layer_ids = {1};
+    f.type = f.down_type = GGML_TYPE_BF16;
+    f.output_inner_roles = (1u << SSD_EXPERT_ROLES) - 1;
+    make_synthetic(f, 20261127);
+    auto cpu = make_sink(inputs, f, 4, 2);
+    inputs.set("vram_budget", std::to_string(4 * triplet_bytes(f)).c_str());
+    inputs.set("tier.keep_across_requests", "1");
+    inputs.set("tier.global", "1");
+    inputs.set("tier.min_count", "0");
+    inputs.set("vram_prefill", "1");
+    inputs.set("place_costs", "gpu_fixed_us=1,gpu_route_us=0.01,gpu_host_fixed_us=1,gpu_host_route_us=0.01");
+    auto gpu = make_sink(inputs, f, 4, 2);
+    configure_cache(cpu.get(), 0, {1}, f.experts);
+    configure_cache(gpu.get(), 0, {1}, f.experts);
+    char error[512] = {};
+    require(ssd_cpu_sink_preload(gpu.get(), error, sizeof(error)), error);
+    using prefill = std::unique_ptr<ssd_cpu_prefill, decltype(&ssd_cpu_prefill_destroy)>;
+    prefill cf(ssd_cpu_prefill_create(cpu.get(), error, sizeof(error)), ssd_cpu_prefill_destroy);
+    prefill gf(ssd_cpu_prefill_create(gpu.get(), error, sizeof(error)), ssd_cpu_prefill_destroy);
+    require(cf && gf, error);
+    const ssd_cpu_sink_activation activation = { SSD_CPU_SINK_ACTIVATION_SWIGLU_OAI_BF16, 0, 0, 7.0f, nullptr, 0 };
+    double worst = 0.0;
+    int pass = 0;
+    for (const int rows : { 33, 1, 33 }) {
+        begin_cache(cpu.get(), 99, 1, false);
+        begin_cache(gpu.get(), 99, 1, false);
+        std::vector<float> input(size_t(rows) * f.latent), expected(input.size()), got(input.size());
+        std::vector<int32_t> ids(size_t(rows) * 3);
+        std::vector<float> weights(ids.size());
+        for (size_t i = 0; i < input.size(); ++i) { input[i] = float(int(i % 37) - 18) / 8.0f; }
+        for (int r = 0; r < rows; ++r) {
+            ids[3*r] = 0; ids[3*r+1] = 0; ids[3*r+2] = 2 + (r % 2);
+            weights[3*r] = .1f; weights[3*r+1] = .2f; weights[3*r+2] = .7f;
+        }
+        ssd_cpu_prefill_stats c = {}, g = {};
+        require(ssd_cpu_prefill_run_activation(cf.get(), 1, input.data(), ids.data(), weights.data(), 3, rows,
+            &activation, expected.data(), &c, error, sizeof(error)), error);
+        require(ssd_cpu_prefill_run_activation(gf.get(), 1, input.data(), ids.data(), weights.data(), 3, rows,
+            &activation, got.data(), &g, error, sizeof(error)), error);
+        double nmse = 0.0;
+        for (int r = 0; r < rows; ++r) {
+            nmse = std::max(nmse, token_nmse(got.data() + size_t(r)*f.latent,
+                expected.data() + size_t(r)*f.latent, f.latent));
+        }
+        require(std::all_of(got.begin(), got.end(), [](float v) { return std::isfinite(v); }), "non-finite OAI tier output");
+        require(nmse <= 2e-4 && g.stream.read_bytes > 0 && g.stream.pending_reads == 0,
+            "OAI native tier parity, actual source I/O, and drained reads");
+        // The uncalibrated multi-row probe must actually stream from disk to CUDA. Subsequent passes
+        // may prefer CPU after calibration, including the following single-token geometry.
+        if (pass == 0) { require(g.gpu_ssd_transient_routes > 0, "cold OAI probe did not use the CUDA SSD lane"); }
+        worst = std::max(worst, nmse);
+        std::printf("SSD_VRAM_GROUP_OAI_TIER_PASS pass=%d rows=%d CPU_IO=%llu tier_IO=%llu GPU_resident=%llu GPU_RAM=%llu GPU_SSD=%llu nmse=%.8g\n",
+            pass++, rows, (unsigned long long)c.stream.read_bytes, (unsigned long long)g.stream.read_bytes,
+            (unsigned long long)g.gpu_routes, (unsigned long long)g.gpu_transient_routes,
+            (unsigned long long)g.gpu_ssd_transient_routes, nmse);
+    }
+    std::printf("SSD_VRAM_GROUP_OAI_TIER_WORST_NMSE %.8g\n", worst);
+}
+
 int main(int argc, char ** argv) {
     fixture_inputs inputs; inputs.set_runtime_services(test_gpu_services());
     try {
@@ -950,12 +1071,14 @@ int main(int argc, char ** argv) {
         inputs.set("ready_first", "1");
         inputs.set("vram_budget", "0");
         cuda(cudaSetDevice(0), "cudaSetDevice");
-        bool timing = false;
+        bool timing = false, oai_bf16 = false, oai_tier = false;
         time_options o;
         for (int i = 1; i < argc; ++i) {
             const std::string a = argv[i];
             auto next = [&]() -> std::string { require(i + 1 < argc, "missing value for " + a); return argv[++i]; };
             if (a == "--time") { timing = true; }
+            else if (a == "--oai-bf16") { oai_bf16 = true; }
+            else if (a == "--oai-bf16-tier") { oai_tier = true; }
             else if (a == "--latent") { o.latent = std::stoi(next()); }
             else if (a == "--hidden") { o.hidden = std::stoi(next()); }
             else if (a == "--up") { o.up = parse_type(next()); }
@@ -967,6 +1090,8 @@ int main(int argc, char ** argv) {
             else if (a == "--no-cpu") { o.cpu = false; }
             else { throw std::runtime_error("unknown argument " + a); }
         }
+        if (oai_bf16) { run_oai_bf16(); return 0; }
+        if (oai_tier) { run_raw_tier_prefill(inputs); return 0; }
         if (timing) {
             run_timing(inputs, o);
             std::printf("SSD_VRAM_GROUP_TIME_DONE\n");

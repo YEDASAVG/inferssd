@@ -52,7 +52,8 @@ GGML_BACKEND_API bool ssd_cpu_prefill_reserve(
 
 // Token-major contiguous input/output [ntokens][latent] and routes
 // [ntokens][nslots] of routed layer `layer`. Token count follows the configured ubatch; 0..16 route slots. Layer
-// and activation requirements match ssd_cpu_sink_run_activation. Every distinct
+// and activation requirements match ssd_cpu_sink_run_activation with the
+// additional grouped-only OAI BF16 activation and output-inner BF16 storage. Every distinct
 // live expert is read once. Each token's routes are added in slot order from its
 // first live slot's product, as the graph does, for every batch size; the route
 // workspace (about ntokens * nslots * latent floats) is priced to the sink's

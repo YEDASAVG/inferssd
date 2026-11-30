@@ -10,8 +10,16 @@
 #include "ggml-ssd/host/arbiter.h"
 #include "ggml-ssd/stream/runtime.h"
 
+#include <atomic>
 #include <memory>
 #include <map>
+
+namespace ssd { namespace store { class source_index; } }
+
+inline uint64_t llama_ssd_next_context_epoch() {
+    static std::atomic<uint64_t> next{1};
+    return next.fetch_add(1, std::memory_order_relaxed);
+}
 
 struct llama_ssd_options {
     ssd::settings::snapshot settings;
@@ -35,7 +43,9 @@ struct llama_ssd_context {
     const ssd::telemetry::debug_channels debug;
     std::shared_ptr<ssd::host::process_arbiter> host_owner;
     std::unique_ptr<ssd::host::context_client> host;
-    std::unique_ptr<void, llama_ssd_source_delete> source_owner;
+    // A native model's verified source may also be owned by its weights. The
+    // context keeps it alive until its executors and graph consumers have drained.
+    std::shared_ptr<ssd::store::source_index> source_owner;
     ssd::store::source_view sources;
     std::unique_ptr<ssd::telemetry::writer> events;
     llama_ssd_telemetry diagnostics;
@@ -43,7 +53,9 @@ struct llama_ssd_context {
     std::unique_ptr<void, llama_ssd_source_delete> gpu_transport;
     ssd::stream::runtime stream;
 
-    explicit llama_ssd_context(const llama_ssd_options & options);
+    explicit llama_ssd_context(const llama_ssd_options & options,
+            std::shared_ptr<ssd::store::source_index> model_source = {},
+            const std::string & model_manifest = {});
     struct device_binding {
         std::unique_ptr<ssd::host::context_client> host;
         ssd::runtime_services services;

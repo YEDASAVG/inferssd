@@ -130,7 +130,8 @@ size_t llama_ssd_schema_json(char * output, size_t size) {
     return required;
 }
 
-llama_ssd_context::llama_ssd_context(const llama_ssd_options & options)
+llama_ssd_context::llama_ssd_context(const llama_ssd_options & options,
+        std::shared_ptr<ssd::store::source_index> model_source, const std::string & model_manifest)
     : settings(options.settings), debug(options.debug), stream(services) {
     // Every SSD context measures host memory, with routed experts or without: the context size
     // the engine fits (llama_context::fit_context) and the expert caches both take its reading.
@@ -138,13 +139,23 @@ llama_ssd_context::llama_ssd_context(const llama_ssd_options & options)
     auto registered = host_owner->make_client();
     if (!registered) { throw std::runtime_error(registered.error); }
     host = std::move(registered.value);
-    if (!settings.sources()->empty()) {
+    if (model_source || !settings.sources()->empty()) {
 #if defined(LLAMA_SSD_STORE)
-        auto opened = ssd::store::source_index::open(*settings.sources());
-        if (!opened) { throw std::runtime_error(opened.error); }
-        sources = opened.value->view();
-        source_owner = std::unique_ptr<void, llama_ssd_source_delete>(opened.value.release(),
-            llama_ssd_source_delete{[](void * value) noexcept { delete static_cast<ssd::store::source_index *>(value); }});
+        if (model_source) {
+            // The adapter has already validated the original manifest. Never
+            // silently substitute a second source specified in expert.source.
+            const auto & configured = *settings.sources();
+            if (model_manifest.empty() || (!configured.empty() &&
+                    (configured.size() != 1 || configured.front() != model_manifest))) {
+                throw std::runtime_error("native model source conflicts with expert.source");
+            }
+            source_owner = std::move(model_source);
+        } else {
+            auto opened = ssd::store::source_index::open(*settings.sources());
+            if (!opened) { throw std::runtime_error(opened.error); }
+            source_owner = std::move(opened.value);
+        }
+        sources = source_owner->view();
 #else
         throw std::runtime_error("SSD experts require LLAMA_SSD_STORE=ON");
 #endif

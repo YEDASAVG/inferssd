@@ -20,6 +20,7 @@
 #include "ggml-cuda.h"
 
 #include "gpu-runtime.h"
+#include "backend-functions.h"
 
 #include <algorithm>
 #include <cmath>
@@ -32,20 +33,7 @@
 #include <thread>
 #include <vector>
 
-extern "C" {
-bool   ggml_cuda_moe_stream_mmvq_supports(int type);
-bool   ggml_cuda_moe_stream_mm_supports(int type);
-void * ggml_cuda_moe_stream_mm_create(int device);
-void   ggml_cuda_moe_stream_mm_destroy(void * mm);
-int    ggml_cuda_moe_stream_mm_kernel(void * mm, int type, int64_t ncols, int64_t n);
-bool   ggml_cuda_moe_stream_mm_reserve(void * mm, int type, int64_t nrows, int64_t ncols, int64_t max_columns, cudaStream_t stream);
-size_t ggml_cuda_moe_stream_mm_operand_bytes(void * mm, int type, int64_t ncols, int64_t max_columns);
-bool   ggml_cuda_moe_stream_mm_quantize(void * mm, int type, const float * x, const int32_t * ids, int64_t x_stride,
-                                        int64_t ncols, int64_t n, void * operand, cudaStream_t stream);
-bool   ggml_cuda_moe_stream_mm(void * mm, int type, const void * w, int64_t nrows, int64_t ncols, const void * operand,
-                               int64_t n, float * dst, cudaStream_t stream);
-size_t ggml_cuda_moe_stream_mm_device_bytes(void * mm);
-}
+extern "C" int ggml_cuda_moe_stream_mm_kernel(void * mm, int type, int64_t ncols, int64_t n);
 
 namespace {
 void require(bool ok, const std::string & what) {
@@ -313,12 +301,72 @@ void run_type(void * mm, ggml_backend_t backend, ggml_type type, int64_t nrows, 
         std::to_string(after) + " bytes for " + ggml_type_name(type));
     ++t.checks;
 }
+// Pinned native orientation parity: two non-square BF16 shapes (up/gate and
+// down), scattered rows, and BF16 input rounding. The exact host oracle reads
+// the same original output-inner bytes as the device, without a transpose.
+double run_bf16_output_inner(void * mm, int64_t nrows, int64_t ncols, cudaStream_t stream) {
+    constexpr int64_t columns = 19, host_rows = 31;
+    const int64_t stride = ncols + 8;
+    std::mt19937 rng(uint32_t(261127u + nrows));
+    std::uniform_real_distribution<float> sample(-0.25f, 0.25f);
+    std::vector<ggml_bf16_t> w(size_t(nrows) * ncols);
+    std::vector<float> x(size_t(host_rows) * stride);
+    std::vector<int32_t> ids(size_t(columns), 0);
+    for (auto & v : w) { v = ggml_fp32_to_bf16(sample(rng)); }
+    for (auto & v : x) { v = sample(rng); }
+    for (int32_t j = 0; j < columns; ++j) { ids[size_t(j)] = (7*j + 3) % host_rows; }
+
+    require(!ggml_cuda_moe_stream_mm_reserve_layout(mm, GGML_TYPE_Q8_0, nrows, ncols, columns, stream, true),
+        "raw layout must not admit a quantized matrix");
+    require(ggml_cuda_moe_stream_mm_reserve_layout(mm, GGML_TYPE_BF16, nrows, ncols, columns, stream, true),
+        "reserve native BF16 output-inner CUDA GEMM (requires a BF16-capable GPU)");
+    const size_t operand = ggml_cuda_moe_stream_mm_operand_bytes_layout(mm, GGML_TYPE_BF16, ncols, columns, true);
+    require(operand >= size_t(ncols * columns) * sizeof(ggml_bf16_t), "reserved raw BF16 operand");
+    const size_t reserved = ggml_cuda_moe_stream_mm_device_bytes(mm);
+    device_buffer d_w(w.size()*sizeof(w[0]) + poison_bytes), d_x(x.size()*sizeof(x[0])),
+        d_ids(ids.size()*sizeof(ids[0])), d_operand(operand), d_dst(size_t(columns*nrows)*sizeof(float));
+    cuda(cudaMemcpy(d_w.p, w.data(), w.size()*sizeof(w[0]), cudaMemcpyHostToDevice), "raw weights H2D");
+    cuda(cudaMemset(d_w.as<char>() + w.size()*sizeof(w[0]), 0xff, poison_bytes), "raw weight poison");
+    cuda(cudaMemcpy(d_x.p, x.data(), x.size()*sizeof(x[0]), cudaMemcpyHostToDevice), "raw input H2D");
+    cuda(cudaMemcpy(d_ids.p, ids.data(), ids.size()*sizeof(ids[0]), cudaMemcpyHostToDevice), "raw ids H2D");
+    double worst = 0.0;
+    for (const int64_t n : { int64_t(1), int64_t(7), columns }) {
+        require(ggml_cuda_moe_stream_mm_quantize_layout(mm, GGML_TYPE_BF16, d_x.as<float>(), d_ids.as<int32_t>(),
+            stride, ncols, n, d_operand.p, stream, true), "gather and round raw inputs to BF16");
+        require(ggml_cuda_moe_stream_mm_layout(mm, GGML_TYPE_BF16, d_w.p, nrows, ncols, d_operand.p,
+            n, d_dst.as<float>(), stream, true), "native raw BF16 product");
+        cuda(cudaStreamSynchronize(stream), "raw product");
+        std::vector<float> got(size_t(n*nrows), 0.0f), expected(got.size(), 0.0f);
+        cuda(cudaMemcpy(got.data(), d_dst.p, got.size()*sizeof(got[0]), cudaMemcpyDeviceToHost), "raw products D2H");
+        for (int64_t j = 0; j < n; ++j) {
+            std::vector<float> input(size_t(ncols), 0.0f);
+            for (int64_t k = 0; k < ncols; ++k) {
+                input[size_t(k)] = ggml_bf16_to_fp32(ggml_fp32_to_bf16(x[size_t(ids[size_t(j)])*stride + k]));
+            }
+            for (int64_t i = 0; i < nrows; ++i) {
+                double sum = 0.0;
+                for (int64_t k = 0; k < ncols; ++k) {
+                    sum += double(ggml_bf16_to_fp32(w[size_t(k*nrows+i)])) * input[size_t(k)];
+                }
+                expected[size_t(j*nrows+i)] = float(sum);
+                require(std::isfinite(got[size_t(j*nrows+i)]), "finite raw BF16 product");
+            }
+        }
+        const double err = nmse(got, expected);
+        require(err <= 5e-9, "raw CUDA BF16 orientation/rounding differs from scalar oracle");
+        worst = std::max(worst, err);
+    }
+    require(ggml_cuda_moe_stream_mm_device_bytes(mm) == reserved, "raw operand grew reservation after reserve");
+    return worst;
+}
 } // namespace
 
 int main(int argc, char ** argv) {
     try {
         const bool dsv41_iq = argc == 2 && std::string(argv[1]) == "--dsv41-iq";
-        require(argc == 1 || dsv41_iq, "usage: test-ssd-vram-mm [--dsv41-iq]");
+        const bool bf16_output_inner = argc == 2 && std::string(argv[1]) == "--bf16-output-inner";
+        require(argc == 1 || dsv41_iq || bf16_output_inner,
+            "usage: test-ssd-vram-mm [--dsv41-iq|--bf16-output-inner]");
         ggml_cpu_init();
         int device = 0;
         cuda(cudaSetDevice(device), "cudaSetDevice");
@@ -327,6 +375,16 @@ int main(int argc, char ** argv) {
         free_is_the_devices = prop.integrated == 0;
         cudaStream_t stream = nullptr;
         cuda(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "stream");
+        if (bf16_output_inner) {
+            void * mm = ggml_cuda_moe_stream_mm_create(device);
+            require(mm, "create raw BF16 context");
+            double worst = run_bf16_output_inner(mm, 1280, 256, stream);
+            worst = std::max(worst, run_bf16_output_inner(mm, 256, 1280, stream));
+            ggml_cuda_moe_stream_mm_destroy(mm);
+            cuda(cudaStreamDestroy(stream), "stream destroy");
+            std::printf("BF16_OUTPUT_INNER_CUDA_PASS device=%s cases=6 worst_nmse=%.3g\n", prop.name, worst);
+            return 0;
+        }
         // the grouped products serve exactly the types the decode engine serves
         std::vector<ggml_type> types;
         for (int type = 0; type < GGML_TYPE_COUNT; ++type) {

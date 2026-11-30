@@ -6,6 +6,10 @@
 #include "ggml-cpu.h"
 #include "ssd/cpu-sink.h"
 #include "ssd/cpu-prefill.h"
+#include "ssd/runtime.h"
+#include "../../ggml/src/ggml-ssd/gpu/provider.h"
+#include "../../ggml/src/ggml-ssd/settings/settings.h"
+#include "../../ggml/src/ggml-ssd/store/index.h"
 #include <set>
 #include <limits>
 #include <algorithm>
@@ -43,6 +47,7 @@ struct entry {
 using key = std::pair<std::string, int32_t>;
 struct fixture {
     int latent = 256, hidden = 256, experts = 20, fd = -1;
+    ggml_type format = GGML_TYPE_Q3_K;
     std::string path;
     bool remove_on_destroy = false;
     std::map<key, entry> entries;
@@ -104,13 +109,13 @@ static void make_synthetic(fixture & f) {
         for (int role = 0; role < 3; ++role) {
             const int cols = role == 2 ? f.hidden : f.latent;
             const int rows = role == 2 ? f.latent : f.hidden;
-            const size_t bytes = ggml_row_size(GGML_TYPE_Q3_K, cols) * rows;
+            const size_t bytes = ggml_row_size(f.format, cols) * rows;
             for (int e = 0; e < f.experts; ++e) {
                 std::vector<float> values(size_t(cols) * rows);
                 for (auto & v : values) { v = sample(rng); }
                 entry item; item.raw_bytes = bytes; item.read_bytes = aligned(bytes); item.data.resize(bytes);
-                require(ggml_quantize_chunk(GGML_TYPE_Q3_K, values.data(), item.data.data(), 0, rows, cols, nullptr) == bytes,
-                        "Q3_K quantization bytes mismatch");
+                require(ggml_quantize_chunk(f.format, values.data(), item.data.data(), 0, rows, cols, nullptr) == bytes,
+                        "fixture quantization bytes mismatch");
                 f.entries[{ tensor_name(layer, role), e }] = std::move(item);
             }
         }
@@ -146,7 +151,7 @@ struct tensors {
     tensors(const fixture & f, int layer_id) : layer(layer_id) {
         ctx = ggml_init({ ggml_tensor_overhead() * 4, nullptr, true }); require(ctx, "metadata context failed");
         for (int r = 0; r < 3; ++r) {
-            role[r] = ggml_new_tensor_3d(ctx, GGML_TYPE_Q3_K, r == 2 ? f.hidden : f.latent,
+            role[r] = ggml_new_tensor_3d(ctx, f.format, r == 2 ? f.hidden : f.latent,
                                        r == 2 ? f.latent : f.hidden, f.experts);
             ggml_set_name(role[r], tensor_name(layer, r).c_str());
             require(role[r]->data == nullptr, "sink metadata unexpectedly has payload");
@@ -173,7 +178,7 @@ static std::vector<float> reference(const fixture & f, int layer, const std::vec
         if (ids[slot] < 0) { continue; }
         ggml_tensor * matrices[3];
         for (int role = 0; role < 3; ++role) {
-            matrices[role] = ggml_new_tensor_2d(ctx, GGML_TYPE_Q3_K, role == 2 ? f.hidden : f.latent, role == 2 ? f.latent : f.hidden);
+            matrices[role] = ggml_new_tensor_2d(ctx, f.format, role == 2 ? f.hidden : f.latent, role == 2 ? f.latent : f.hidden);
             parameters.push_back({ matrices[role], &f.entries.at({ tensor_name(layer, role), ids[slot] }) });
         }
         ggml_tensor * u = ggml_mul_mat(ctx, matrices[0], x);
@@ -518,6 +523,23 @@ static void synthetic_tests(fixture_inputs & inputs, int threads, int depth) {
         fixture large; large.latent = 512; large.hidden = 256; make_synthetic(large);
         executor wide(inputs, large, threads, depth);
         compare_case(inputs, "non_square_shape", large, wide, 2, synthetic_batch(large, 25));
+    }
+    {
+        // This fixture is deliberately wider than the llama text-router cap,
+        // but uses small weights so it exercises the production grouped sink
+        // (including native reads), not a larger staging allocation.
+        fixture many;
+        many.latent = many.hidden = 32;
+        many.experts = 1025;
+        many.format = GGML_TYPE_Q8_0;
+        make_synthetic(many);
+        executor wide_union(inputs, many, threads, depth);
+        auto b = synthetic_batch(many, (many.experts + 3) / 4, 4);
+        for (size_t i = 0; i < b.ids.size(); ++i) {
+            b.ids[i] = int(i) < many.experts ? many.experts - 1 - int(i) : -1;
+            if (b.ids[i] < 0) { b.weights[i] = 0.0f; }
+        }
+        compare_case(inputs, "grouped_union_1025", many, wide_union, 1, b);
     }
     // Exercise decode/grouped reuse of the borrowed ring and pool in both directions.
     auto one = synthetic_batch(small, 1);
@@ -991,6 +1013,143 @@ static void real_test(fixture_inputs & inputs, const options & o) {
     std::printf("REAL_CPU_PREFILL_OK single_layer_only=1 gpu_validation=not_run\n");
 }
 
+// Opt-in real-shard acceptance on the supported engine's actual native components, not a media-model benchmark.
+// The normal source index, typed configuration, shared CPU sink/scheduler and optional GPU provider are unchanged.
+static void checkpoint_bf16_experts(const std::string & alias, const std::string & manifest, const std::string & prefix, int layer,
+        int threads, int warmup, int repeats, const std::string & trace_path, bool all_preview_layers) {
+    constexpr int width = 256, expansion = 1280, heads = 12, per_head = 256, tokens = 8, slots = 3;
+    constexpr int nrows = tokens * heads, n_experts = heads * per_head;
+    std::map<int32_t, std::string> layer_names;
+    if (all_preview_layers) {
+        // Pinned Preview fixture geometry, not an architecture inferred from filename or used for other models.
+        for (int32_t id = 2; id < 38; ++id) { layer_names[id] = "block.layers." + std::to_string(id) + ".mlp.moe_mlp"; }
+        require(layer_names.count(layer) && layer_names.at(layer) == prefix, "fixture does not name a routed Preview layer");
+    } else { layer_names.emplace(layer, prefix); }
+    const char * tails[] = {".W_up", ".W_gate", ".W_down"};
+    std::vector<ssd::store::safetensor_expert_tensor> specs;
+    for (const auto & [_, stem] : layer_names) {
+        for (int r = 0; r < SSD_EXPERT_ROLES; ++r) {
+            specs.push_back({stem + tails[r], n_experts, uint32_t(r == SSD_EXPERT_DOWN ? expansion : width),
+                uint32_t(r == SSD_EXPERT_DOWN ? width : expansion)});
+        }
+    }
+    const auto source = manifest.empty() ? ssd::store::source_index::open({alias}) :
+        ssd::store::source_index::open_safetensors(manifest, specs);
+    require(bool(source), source.error);
+    const auto view = source.value->view();
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx(
+        ggml_init({ggml_tensor_overhead() * (specs.size() + 1), nullptr, true}), ggml_free);
+    require(bool(ctx), "checkpoint metadata context");
+    std::vector<ssd::store::expert_layout::routed_layer> routed;
+    for (const auto & [id, stem] : layer_names) {
+        ssd::store::expert_layout::routed_layer record{id, {}, (1u << SSD_EXPERT_ROLES) - 1u};
+        for (int r = 0; r < SSD_EXPERT_ROLES; ++r) {
+            auto * t = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_BF16, r == SSD_EXPERT_DOWN ? expansion : width,
+                r == SSD_EXPERT_DOWN ? width : expansion, n_experts);
+            const auto name = stem + tails[r];
+            require(name.size() < GGML_MAX_NAME, "checkpoint tensor name too long");
+            record.role[r] = ggml_set_name(t, name.c_str());
+        }
+        routed.push_back(record);
+    }
+    const auto layout = ssd::store::expert_layout::build(routed, view);
+    std::printf("BF16_CHECKPOINT_LAYOUT declared_layers=%zu experts_per_layer=%d total_extents=%zu\n",
+        routed.size(), n_experts, size_t(n_experts) * specs.size());
+    std::fflush(stdout);
+    std::vector<float> x(size_t(nrows) * width), weight(size_t(nrows) * slots);
+    std::vector<int32_t> ids(weight.size());
+    for (int r = 0; r < nrows; ++r) {
+        for (int i = 0; i < width; ++i) { x[size_t(r) * width + i] = std::sin(float(r * width + i + 7) * .011f) * .3f; }
+        const int head = r % heads;
+        ids[r * slots] = head * per_head + 3;
+        ids[r * slots + 1] = head * per_head + 147;
+        ids[r * slots + 2] = ids[r * slots];
+        weight[r * slots] = .17f; weight[r * slots + 1] = .52f; weight[r * slots + 2] = .31f;
+    }
+    std::unique_ptr<ssd::telemetry::writer> events;
+    if (!trace_path.empty()) {
+        auto opened = ssd::telemetry::writer::open(trace_path);
+        require(bool(opened), opened.error);
+        events = std::move(opened.value);
+    }
+    const ssd_cpu_sink_activation activation = {SSD_CPU_SINK_ACTIVATION_SWIGLU_OAI_BF16, 0, 0, 7, nullptr, 0};
+    const auto run = [&](const ssd::gpu::provider_v1 * gpu, int ordinal, const char * backend) {
+#if defined(__APPLE__)
+        constexpr const char * platform = "darwin";
+#elif defined(_WIN32)
+        constexpr const char * platform = "windows";
+#else
+        constexpr const char * platform = "linux";
+#endif
+        const auto config = ssd::settings::parse("", "",
+            {{"vram.budget", gpu ? "auto" : "0"}, {"prefetch.depth", "0"},
+             {"place.costs", "cpu_route_us=10000,cpu_fixed_us=1000,gpu_host_route_us=0.25,gpu_host_fixed_us=20,"
+                             "gpu_token_us=0.1,drive_gbps=3"}}, platform);
+        require(bool(config), config.error);
+        auto arbiter = std::make_shared<ssd::host::process_arbiter>();
+        auto client = arbiter->make_client();
+        require(bool(client), client.error);
+        const ssd::runtime_services services{events.get(), nullptr, client.value.get(), gpu, ordinal, &view};
+        char error[512] = {};
+        auto * raw = ssd::cpu::create_configured(&config.value, &services, layout.abi(), error, sizeof(error));
+        require(raw != nullptr, std::string("native checkpoint sink: ") + error);
+        sink_ptr sink(raw, threads);
+        prefill_ptr prefill(ssd_cpu_prefill_create(sink.get(), error, sizeof(error)), ssd_cpu_prefill_destroy);
+        require(bool(prefill), std::string("native checkpoint prefill: ") + error);
+        std::vector<float> output(size_t(nrows) * width), first_output;
+        for (int i = 0; i < 1 + warmup + repeats; ++i) {
+            // Keep the native backend and compiled pipelines warm while starting every sample with no host expert-cache hit.
+            ssd_cpu_sink_cache_reset(sink.get());
+            ssd_cpu_prefill_stats stats = {};
+            const bool ok = ssd_cpu_prefill_run_activation(prefill.get(), layer, x.data(), ids.data(), weight.data(),
+                slots, nrows, &activation, output.data(), &stats, error, sizeof(error));
+            require(ok, std::string("native checkpoint grouped run: ") + error);
+            require(!stats.stream.read_errors && !stats.stream.fallback_count && stats.ssd_experts == 2u * heads &&
+                stats.stream.read_requests == 6u * heads, "real shard weights did not flow through the native direct reader");
+            require(!gpu || stats.gpu_ssd_transient_experts == 2u * heads, "the fixture did not keep all SSD experts on the graph lane");
+            const char * phase = i == 0 ? "first" : i <= warmup ? "warmup" : "steady";
+            std::printf("BF16_CHECKPOINT_LAYER backend=%s phase=%s iter=%d layer=%d active_experts=%llu routed_rows=%d read_requests=%llu "
+                        "runtime_read_bytes=%llu gpu_ssd_experts=%llu gpu_worker_us=%.3f total_us=%.3f\n", backend, phase, i, layer,
+                (unsigned long long)stats.ssd_experts, nrows, (unsigned long long)stats.stream.read_requests,
+                (unsigned long long)stats.stream.read_bytes, (unsigned long long)stats.gpu_ssd_transient_experts,
+                stats.gpu_worker_us, stats.stream.total_us);
+            for (float v : output) { require(std::isfinite(v), "nonfinite native checkpoint output"); }
+            if (i == 0) { first_output = output; }
+            else {
+                double diff = 0, total = 0;
+                for (size_t j = 0; j < output.size(); ++j) {
+                    const double d = double(output[j]) - first_output[j];
+                    diff += d * d;
+                    total += double(first_output[j]) * first_output[j];
+                }
+                require(std::sqrt(diff / total) < 2e-3, "repeat checkpoint routes returned a different result");
+            }
+        }
+        return output;
+    };
+    const auto expected = run(nullptr, 0, "CPU");
+    const auto reg = ggml_backend_reg_by_name("MTL");
+    require(reg && ggml_backend_reg_dev_count(reg), "checkpoint acceptance requires the native Metal backend");
+    const auto get = reinterpret_cast<ssd::gpu::get_provider_v1>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_ssd_provider_v1"));
+    require(get && get(), "native Metal SSD provider is missing");
+    const std::unique_ptr<ggml_backend, decltype(&ggml_backend_free)> backend(
+        ggml_backend_dev_init(ggml_backend_reg_dev_get(reg, 0), nullptr), ggml_backend_free);
+    require(bool(backend), "Metal backend did not start");
+    const int ordinal = get()->device_ordinal(backend.get());
+    require(ordinal >= 0, "Metal provider did not accept the device");
+    const auto actual = run(get(), ordinal, ggml_backend_name(backend.get()));
+    double diff = 0, total = 0;
+    for (size_t i = 0; i < actual.size(); ++i) {
+        const double delta = double(actual[i]) - expected[i];
+        diff += delta * delta; total += double(expected[i]) * expected[i];
+    }
+    const double relative = std::sqrt(diff / total);
+    require(relative < 2e-3, "real shard CPU and Metal disagree: " + std::to_string(relative));
+    std::printf("BF16_CHECKPOINT_EXPERT_PASS relative_l2=%.7g single_layer_only=1 source=%s\n", relative,
+        manifest.empty() ? "external_alias" : "native_safetensors_manifest");
+    std::fflush(stdout);
+}
+
 int main(int argc, char ** argv) {
     // As llama_backend_init does: on Windows ggml_time_us divides by the timer frequency this records.
     ggml_time_init();
@@ -998,6 +1157,9 @@ int main(int argc, char ** argv) {
     try {
         options o; bool ring_set = false, cache_lifecycle = false, cache_retention = false,
             cache_prefill_read = false;
+        std::string shard_alias, shard_manifest, shard_prefix, shard_telemetry;
+        bool all_preview_layers = false;
+        int shard_layer = 10;
         for (int i = 1; i < argc; ++i) {
             const std::string arg = argv[i];
             auto next = [&]() { require(i + 1 < argc, "missing option argument"); return std::string(argv[++i]); };
@@ -1013,16 +1175,30 @@ int main(int argc, char ** argv) {
             else if (arg == "--warmup") { o.warmup = number(); }
             else if (arg == "--mode") { o.mode = next(); }
             else if (arg == "--jsonl") { o.jsonl = next(); }
+            else if (arg == "--checkpoint-expert-alias") { shard_alias = next(); }
+            else if (arg == "--checkpoint-expert-manifest") { shard_manifest = next(); }
+            else if (arg == "--checkpoint-expert-full-preview-layout") { all_preview_layers = true; }
+            else if (arg == "--checkpoint-expert-prefix") { shard_prefix = next(); }
+            else if (arg == "--checkpoint-expert-layer") { shard_layer = number(); }
+            else if (arg == "--checkpoint-expert-telemetry") { shard_telemetry = next(); }
             else if (arg == "--cache-lifecycle") { cache_lifecycle = true; }
             else if (arg == "--cache-retention") { cache_retention = true; }
             else if (arg == "--cache-prefill-read") { cache_prefill_read = true; }
-            else { throw std::runtime_error("usage: test-ssd-cpu-prefill [--cache-lifecycle] [--threads N --ring-experts N] [--fixture KEY=VALUE] [--real-pack FILE --fixture-prefix PREFIX --start-token N --tokens 1..64 --mode grouped|per-token|both --warmup N --repeats N --jsonl FILE]"); }
+            else { throw std::runtime_error("usage: test-ssd-cpu-prefill [--cache-lifecycle] [--threads N --ring-experts N] [--fixture KEY=VALUE] [--real-pack FILE --fixture-prefix PREFIX --start-token N --tokens 1..64 --mode grouped|per-token|both --warmup N --repeats N --jsonl FILE] or --checkpoint-expert-manifest FILE --checkpoint-expert-prefix PREFIX [--checkpoint-expert-layer ID] [--checkpoint-expert-full-preview-layout] [--checkpoint-expert-telemetry FILE]"); }
         }
         require(o.threads >= 2 && o.threads <= 128 && o.ring >= 1 && o.ring <= 32 &&
                 o.repeats >= 1 && o.repeats <= 1000 && o.warmup >= 0 && o.warmup <= 1000, "invalid thread/ring/repeat count");
         require(o.mode == "both" || o.mode == "grouped" || o.mode == "per-token", "invalid benchmark mode");
         test_resources::cpu_participants(o.threads - 1, 1);
         test_resources::io_ring();
+        if (!shard_alias.empty() || !shard_manifest.empty()) {
+            require(shard_alias.empty() || shard_manifest.empty(), "pick either an alias or a Safetensors manifest");
+            require(!shard_prefix.empty() && shard_layer >= 0, "checkpoint expert data needs a tensor prefix and layer");
+            ggml_backend_load_all();
+            checkpoint_bf16_experts(shard_alias, shard_manifest, shard_prefix, shard_layer, o.threads, o.warmup, o.repeats,
+                shard_telemetry, all_preview_layers);
+            return 0;
+        }
         if (cache_lifecycle || cache_retention || cache_prefill_read) { test_resources::finite_envelope(); }
         if (cache_prefill_read) {
             cache_prefill_read_tests(inputs, o.threads, ring_set ? o.ring : 2);

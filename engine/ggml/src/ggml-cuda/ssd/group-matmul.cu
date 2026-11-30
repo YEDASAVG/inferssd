@@ -64,7 +64,7 @@ struct moe_stream_mm {
     size_t fixup_bytes = 0;     // MMQ's stream-k fixup, reserved in the pool
     // The types and shapes whose kernels are loaded, up to `columns` columns, on a stream. A loaded kernel stays loaded
     // (and under HIP its scratch stays with the stream's queue), so this outlives release.
-    struct warm_shape { ggml_type type; int64_t nrows, ncols, columns; cudaStream_t stream; };
+    struct warm_shape { ggml_type type; int64_t nrows, ncols, columns; cudaStream_t stream; bool output_inner; };
     std::vector<warm_shape> warm;
 
     explicit moe_stream_mm(int device_) :
@@ -99,7 +99,17 @@ bool mmq_rows_whole(const moe_stream_mm & mm, ggml_type type, int64_t ncols) {
     return ncols % iter_k == 0;
 }
 
-moe_stream_mm_kernel kernel_for(const moe_stream_mm & mm, ggml_type type, int64_t ncols, int64_t n) {
+bool supported_layout(const moe_stream_mm & mm, int type, bool output_inner) {
+    return supported(type) && (!output_inner || (type == GGML_TYPE_BF16 && bf16_mma_hardware_available(mm.cc)));
+}
+
+moe_stream_mm_kernel kernel_for(const moe_stream_mm & mm, ggml_type type, int64_t ncols, int64_t n,
+        bool output_inner = false) {
+    // Vector and MMQ kernels expect input-inner rows. Use BF16 GEMM for raw
+    // BF16 weights at every column count; there is no device transpose or repack.
+    if (output_inner) {
+        return MOE_STREAM_MM_GEMM;
+    }
     if (!is_float(type) && mmq_rows_whole(mm, type, ncols) && ggml_cuda_should_use_mmq(type, mm.cc, n, /*n_experts=*/0)) {
         return blackwell_mma_available(mm.cc) && type == GGML_TYPE_MXFP4 ? MOE_STREAM_MM_MMQ_FP4 : MOE_STREAM_MM_MMQ;
     }
@@ -152,16 +162,17 @@ void gather(const float * x, const int32_t * ids, int64_t stride, int64_t ncols,
 // a scratch freed afterwards, on the stream the products will run on (its queue keeps their scratch under HIP). Once per
 // type and shape: a kernel stays loaded for the process.
 bool warm_kernels(moe_stream_mm & mm, ggml_type type, int64_t nrows, int64_t ncols, int64_t max_columns,
-        cudaStream_t stream) {
+        cudaStream_t stream, bool output_inner) {
     for (const auto & w : mm.warm) {
-        if (w.type == type && w.nrows == nrows && w.ncols == ncols && w.columns >= max_columns && w.stream == stream) {
+        if (w.type == type && w.nrows == nrows && w.ncols == ncols && w.columns >= max_columns && w.stream == stream &&
+                w.output_inner == output_inner) {
             return true;
         }
     }
     const size_t weight_bytes  = aligned_bytes(ggml_row_size(type, ncols) * nrows);
     const size_t input_bytes   = aligned_bytes(size_t(ncols) * sizeof(float));
     const size_t ids_bytes     = aligned_bytes(size_t(max_columns) * sizeof(int32_t));
-    const size_t operand_bytes = aligned_bytes(ggml_cuda_moe_stream_mm_operand_bytes(&mm, type, ncols, max_columns));
+    const size_t operand_bytes = aligned_bytes(ggml_cuda_moe_stream_mm_operand_bytes_layout(&mm, type, ncols, max_columns, output_inner));
     const size_t dst_bytes     = aligned_bytes(size_t(max_columns) * nrows * sizeof(float));
     char * scratch = nullptr;
     if (ggml_cuda_malloc_reclaiming(reinterpret_cast<void **>(&scratch),
@@ -176,8 +187,8 @@ bool warm_kernels(moe_stream_mm & mm, ggml_type type, int64_t nrows, int64_t nco
     bool ok = cudaMemsetAsync(scratch, 0, weight_bytes + input_bytes + ids_bytes, stream) == cudaSuccess;
     // every column gathers the one zeroed input row, so the gathering kernels load too
     for (int64_t n = 1; ok && n <= max_columns; ++n) {
-        ok = ggml_cuda_moe_stream_mm_quantize(&mm, type, input, ids, ncols, ncols, n, operand, stream) &&
-            ggml_cuda_moe_stream_mm(&mm, type, scratch, nrows, ncols, operand, n, dst, stream);
+        ok = ggml_cuda_moe_stream_mm_quantize_layout(&mm, type, input, ids, ncols, ncols, n, operand, stream, output_inner) &&
+            ggml_cuda_moe_stream_mm_layout(&mm, type, scratch, nrows, ncols, operand, n, dst, stream, output_inner);
     }
     ok = cudaStreamSynchronize(stream) == cudaSuccess && ok;
     (void) cudaFree(scratch);
@@ -185,7 +196,7 @@ bool warm_kernels(moe_stream_mm & mm, ggml_type type, int64_t nrows, int64_t nco
         (void) cudaGetLastError();
         return false;
     }
-    mm.warm.push_back({ type, nrows, ncols, max_columns, stream });
+    mm.warm.push_back({ type, nrows, ncols, max_columns, stream, output_inner });
     return true;
 }
 } // namespace
@@ -217,17 +228,17 @@ extern "C" int ggml_cuda_moe_stream_mm_kernel(void * context, int type, int64_t 
 // stream-k fixup in the pool, for the GEMM a dequantize scratch of one matrix and the cuBLAS handle and workspace, and
 // the kernels loaded on that stream (warm_kernels; the first time for a type and shape, a scratch of one matrix and its
 // operands is taken and given back). Calls add up (a layer's up/gate and down types and shapes each call once).
-extern "C" bool ggml_cuda_moe_stream_mm_reserve(void * context, int type, int64_t nrows, int64_t ncols, int64_t max_columns,
-        cudaStream_t stream) {
+extern "C" bool ggml_cuda_moe_stream_mm_reserve_layout(void * context, int type, int64_t nrows, int64_t ncols,
+        int64_t max_columns, cudaStream_t stream, bool output_inner) {
     auto * mm = static_cast<moe_stream_mm *>(context);
-    if (!mm || !stream || !supported(type) || nrows < 1 || ncols < 1 || max_columns < 1 ||
+    if (!mm || !stream || !supported_layout(*mm, type, output_inner) || nrows < 1 || ncols < 1 || max_columns < 1 ||
             ncols % ggml_blck_size((ggml_type) type)) {
         return false;
     }
     ggml_cuda_set_device(mm->device);
     bool mmq = false, gemm = false;
     for (int64_t n = 1; n <= max_columns; ++n) {
-        const auto kernel = kernel_for(*mm, (ggml_type) type, ncols, n);
+        const auto kernel = kernel_for(*mm, (ggml_type) type, ncols, n, output_inner);
         mmq  = mmq  || kernel == MOE_STREAM_MM_MMQ || kernel == MOE_STREAM_MM_MMQ_FP4;
         gemm = gemm || kernel == MOE_STREAM_MM_GEMM;
     }
@@ -270,7 +281,12 @@ extern "C" bool ggml_cuda_moe_stream_mm_reserve(void * context, int type, int64_
             return false;
         }
     }
-    return warm_kernels(*mm, (ggml_type) type, nrows, ncols, max_columns, stream);
+    return warm_kernels(*mm, (ggml_type) type, nrows, ncols, max_columns, stream, output_inner);
+}
+
+extern "C" bool ggml_cuda_moe_stream_mm_reserve(void * context, int type, int64_t nrows, int64_t ncols,
+        int64_t max_columns, cudaStream_t stream) {
+    return ggml_cuda_moe_stream_mm_reserve_layout(context, type, nrows, ncols, max_columns, stream, false);
 }
 
 // Gives back the device memory the reservations hold (the pool, the cuBLAS handle and workspace, the dequantize
@@ -283,24 +299,30 @@ extern "C" void ggml_cuda_moe_stream_mm_release(void * context) {
 
 // The bytes of an operand that holds up to max_columns columns of ncols values for this weight type (enough for any
 // column count up to it, whichever kernel that count takes).
-extern "C" size_t ggml_cuda_moe_stream_mm_operand_bytes(void * context, int type, int64_t ncols, int64_t max_columns) {
+extern "C" size_t ggml_cuda_moe_stream_mm_operand_bytes_layout(void * context, int type, int64_t ncols,
+        int64_t max_columns, bool output_inner) {
     const auto * mm = static_cast<const moe_stream_mm *>(context);
-    if (!mm || !supported(type) || ncols < 1 || max_columns < 1) {
+    if (!mm || !supported_layout(*mm, type, output_inner) || ncols < 1 || max_columns < 1) {
         return 0;
     }
     size_t bytes = 0;
     for (int64_t n = 1; n <= max_columns; ++n) {
-        bytes = std::max(bytes, operand_bytes_for(*mm, (ggml_type) type, kernel_for(*mm, (ggml_type) type, ncols, n), ncols, n));
+        bytes = std::max(bytes, operand_bytes_for(*mm, (ggml_type) type,
+            kernel_for(*mm, (ggml_type) type, ncols, n, output_inner), ncols, n));
     }
     return bytes;
 }
 
+extern "C" size_t ggml_cuda_moe_stream_mm_operand_bytes(void * context, int type, int64_t ncols, int64_t max_columns) {
+    return ggml_cuda_moe_stream_mm_operand_bytes_layout(context, type, ncols, max_columns, false);
+}
+
 // The operand of n columns for products with weights of `type`: column i is row ids[i] of x (ids in device memory), or
 // row i without ids; rows are x_stride floats apart and hold ncols values.
-extern "C" bool ggml_cuda_moe_stream_mm_quantize(void * context, int type, const float * x, const int32_t * ids,
-        int64_t x_stride, int64_t ncols, int64_t n, void * operand, cudaStream_t stream) {
+extern "C" bool ggml_cuda_moe_stream_mm_quantize_layout(void * context, int type, const float * x, const int32_t * ids,
+        int64_t x_stride, int64_t ncols, int64_t n, void * operand, cudaStream_t stream, bool output_inner) {
     auto * mm = static_cast<moe_stream_mm *>(context);
-    if (!mm || !supported(type) || !x || !operand || ncols < 1 || x_stride < ncols || n < 0) {
+    if (!mm || !supported_layout(*mm, type, output_inner) || !x || !operand || ncols < 1 || x_stride < ncols || n < 0) {
         return false;
     }
     if (n == 0) {
@@ -309,7 +331,7 @@ extern "C" bool ggml_cuda_moe_stream_mm_quantize(void * context, int type, const
     ggml_cuda_set_device(mm->device);
     const ggml_type t = (ggml_type) type;
     const int64_t padded = GGML_PAD(ncols, MATRIX_ROW_PADDING);
-    switch (kernel_for(*mm, t, ncols, n)) {
+    switch (kernel_for(*mm, t, ncols, n, output_inner)) {
         case MOE_STREAM_MM_MMVF:
             gather(x, ids, x_stride, ncols, n, static_cast<float *>(operand), stream);
             break;
@@ -344,13 +366,19 @@ extern "C" bool ggml_cuda_moe_stream_mm_quantize(void * context, int type, const
     return cudaGetLastError() == cudaSuccess;
 }
 
-// dst (n columns of nrows floats) = w (nrows contiguous rows of ncols values of `type`) times the operand of n columns
-// that quantize made for this type.
-extern "C" bool ggml_cuda_moe_stream_mm(void * context, int type, const void * w, int64_t nrows, int64_t ncols,
-        const void * operand, int64_t n, float * dst, cudaStream_t stream) {
+extern "C" bool ggml_cuda_moe_stream_mm_quantize(void * context, int type, const float * x, const int32_t * ids,
+        int64_t x_stride, int64_t ncols, int64_t n, void * operand, cudaStream_t stream) {
+    return ggml_cuda_moe_stream_mm_quantize_layout(context, type, x, ids, x_stride, ncols, n, operand, stream, false);
+}
+
+// dst (n columns of nrows floats) = w times the gathered n-column operand.
+// In the raw BF16 layout w is already column-major [nrows,ncols].
+extern "C" bool ggml_cuda_moe_stream_mm_layout(void * context, int type, const void * w, int64_t nrows, int64_t ncols,
+        const void * operand, int64_t n, float * dst, cudaStream_t stream, bool output_inner) {
     auto * mm = static_cast<moe_stream_mm *>(context);
     const ggml_type t = (ggml_type) type;
-    if (!mm || !supported(type) || !w || !operand || !dst || nrows < 1 || ncols < 1 || n < 0 || ncols % ggml_blck_size(t)) {
+    if (!mm || !supported_layout(*mm, type, output_inner) || !w || !operand || !dst ||
+            nrows < 1 || ncols < 1 || n < 0 || ncols % ggml_blck_size(t)) {
         return false;
     }
     if (n == 0) {
@@ -358,7 +386,7 @@ extern "C" bool ggml_cuda_moe_stream_mm(void * context, int type, const void * w
     }
     ggml_cuda_set_device(mm->device);
     const size_t row_bytes = ggml_row_size(t, ncols);
-    switch (kernel_for(*mm, t, ncols, n)) {
+    switch (kernel_for(*mm, t, ncols, n, output_inner)) {
         case MOE_STREAM_MM_MMVF:
             return ggml_cuda_moe_stream_mmvf_dev(type, w, nrows, ncols, row_bytes, static_cast<const float *>(operand), dst, n, stream);
         case MOE_STREAM_MM_MMVQ:
@@ -390,8 +418,9 @@ extern "C" bool ggml_cuda_moe_stream_mm(void * context, int type, const void * w
             const float alpha = 1.0f, beta = 0.0f;
             if (cublasSetStream(handle, stream) != CUBLAS_STATUS_SUCCESS ||
                     cublasSetWorkspace(handle, mm->workspace, moe_stream_mm_workspace_bytes) != CUBLAS_STATUS_SUCCESS ||
-                    cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, int(nrows), int(n), int(ncols),
-                        &alpha, a, ab_type, int(ncols), operand, ab_type, int(ncols),
+                    cublasGemmEx(handle, output_inner ? CUBLAS_OP_N : CUBLAS_OP_T, CUBLAS_OP_N,
+                        int(nrows), int(n), int(ncols), &alpha, a, ab_type, int(output_inner ? nrows : ncols),
+                        operand, ab_type, int(ncols),
                         &beta, dst, CUDA_R_32F, int(nrows), CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
                 return false;
             }
@@ -399,6 +428,11 @@ extern "C" bool ggml_cuda_moe_stream_mm(void * context, int type, const void * w
         }
     }
     return cudaGetLastError() == cudaSuccess;
+}
+
+extern "C" bool ggml_cuda_moe_stream_mm(void * context, int type, const void * w, int64_t nrows, int64_t ncols,
+        const void * operand, int64_t n, float * dst, cudaStream_t stream) {
+    return ggml_cuda_moe_stream_mm_layout(context, type, w, nrows, ncols, operand, n, dst, stream, false);
 }
 
 // The device memory the context holds: the pool (the fixup), the dequantize scratch and the cuBLAS workspace.

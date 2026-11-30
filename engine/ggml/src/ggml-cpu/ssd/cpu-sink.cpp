@@ -190,6 +190,8 @@ static ssd_cpu_expert_kernels sink_expert_kernels(const ssd_expert_format & f, s
     k.input_row_bytes = ggml_row_size(k.input_type, f.role[SSD_EXPERT_UP].columns);
     k.hidden_row_bytes = ggml_row_size(k.hidden_type, f.role[SSD_EXPERT_DOWN].columns);
     k.mxfp4 = f.role[0].type == GGML_TYPE_MXFP4 && f.role[1].type == GGML_TYPE_MXFP4 && f.role[2].type == GGML_TYPE_MXFP4;
+    k.bf16 = f.role[0].type == GGML_TYPE_BF16 && f.role[1].type == GGML_TYPE_BF16 && f.role[2].type == GGML_TYPE_BF16;
+    k.output_inner_roles = f.output_inner_roles;
     return k;
 }
 
@@ -4112,7 +4114,10 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
         sink->refresh_floor("prefill");
         sink->vram.begin(0, 0, false, sink->cache);
         sink->cache.begin(0, 0, false);
-        if (!ids || !consumer || nexperts < 0 || nexperts > 1024 || !batch ||
+        // A grouped pass carries a distinct-expert union, which can be wider
+        // than one text router. The context's validated layout bounds the
+        // union, and the shared reader still limits concurrent staging slots.
+        if (!ids || !consumer || nexperts < 0 || nexperts > sink->layout.experts || !batch ||
                 !batch->f32_input || !batch->output ||
                 (batch->nslots && (!batch->route_request_index || !batch->weights)) || batch->nslots < 0 || batch->nslots > 16 ||
                 batch->ntokens < 1 || (batch->nslots &&
@@ -4185,7 +4190,7 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
             }
             sink->vram.prefill_seed_routes.swap(routes);
         }
-        batch->gpu_experts = sink->vram.prepare_prefill(sink->requests, layer, batch->activation.post_exp_norm != nullptr);
+        batch->gpu_experts = sink->vram.prepare_prefill(sink->requests, layer, batch->activation);
         // the batched lane streams its SSD transients through the ring
         streaming_ssd = sink->vram.prefill_batched;
         route_bytes = double(sink->vram.prefill_lane.route_bytes);
@@ -4742,10 +4747,15 @@ extern "C" bool ssd_cpu_sink_vram_phase_complete(
 
 extern "C" bool ssd_cpu_sink_vram_reserve_accumulator(
         struct ssd_cpu_sink * sink, int tokens, char * error, size_t error_size) {
+    return ssd_cpu_sink_reserve_routed_accumulator(sink, tokens, tokens, error, error_size);
+}
+
+bool ssd_cpu_sink_reserve_routed_accumulator(struct ssd_cpu_sink * sink, int tokens, int max_graph_rows,
+        char * error, size_t error_size) {
     sink_error(error, error_size, "");
     if (!sink) { sink_error(error, error_size, "null CPU sink"); return false; }
     std::lock_guard<sink_run_mutex> serial(sink->run_mutex); sink->prefetch_drain();
-    try { sink->vram.reserve_accumulate(tokens); return true; }
+    try { sink->vram.reserve_accumulate(tokens, max_graph_rows); return true; }
     catch (const std::exception & e) { sink_error(error, error_size, e.what()); return false; }
 }
 
@@ -4898,6 +4908,9 @@ static bool sink_run_decode(
     try {
         sink->begin_participants(true);
         if (index < 0) { throw std::runtime_error("CPU sink run of a layer that is not a routed layer"); }
+        if (sink->kernels[size_t(sink->layout.layers[index].format)].output_inner_roles) {
+            throw std::runtime_error("output-inner storage requires grouped prefill");
+        }
         // a run of several rows takes at most 256 routes, as the GPU tier's union of its experts does (prepare_rows)
         if (!input || !ids || !weights || !output || nslots < 0 || nslots > 1024 || ntokens < 1 ||
             (ntokens > 1 && size_t(nslots) * size_t(ntokens) > 256) || !sink_activation_valid(activation)) {

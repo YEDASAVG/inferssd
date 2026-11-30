@@ -3,16 +3,45 @@
 #include "legacy-index.h"
 #include "../platform/file.h"
 
+#include <unordered_set>
+
 namespace ssd { namespace store {
 namespace {
 struct close_probe { void operator()(FILE * file) const noexcept { std::fclose(file); } };
 }
 struct source_index::implementation {
     std::unique_ptr<c0::expert_index> index;
+    std::unordered_set<std::string> resident_names;
 };
 
 source_index::source_index(std::unique_ptr<implementation> state) : state_(std::move(state)) {}
 source_index::~source_index() = default;
+
+result<std::unique_ptr<source_index>> source_index::from_parsed(std::unique_ptr<implementation> state) {
+    if (!state->index) { return {nullptr, status::invalid, "expert source index validation failed"}; }
+    // Buffered metadata and direct payload handles must identify the same
+    // file even if a path was replaced between the two opens.
+    const auto & index = *state->index;
+    std::vector<c0::source_identity> identities;
+    for (size_t i = 0; i < index.source_count(); ++i) {
+        const auto identity = index.source_identity_for_test(i);
+        platform::file_identity direct;
+        const int fd = index.borrowed_direct_fd(int(i));
+        if (fd < 0 || !platform::identity(fd, direct) || identity.device != direct.device ||
+            identity.inode != direct.id_lo || identity.inode_hi != direct.id_hi || identity.size != direct.size) {
+            return {nullptr, status::io, "direct expert source identity differs from metadata handle"};
+        }
+        identities.push_back(identity);
+    }
+    for (const auto & entry : index.entries_for_test()) {
+        if (entry.source_idx < 0 || size_t(entry.source_idx) >= identities.size() ||
+            entry.offset > identities[size_t(entry.source_idx)].size ||
+            entry.nbytes > identities[size_t(entry.source_idx)].size - entry.offset) {
+            return {nullptr, status::invalid, "expert index range exceeds its source file"};
+        }
+    }
+    return {std::unique_ptr<source_index>(new source_index(std::move(state))), status::ok, {}};
+}
 
 result<std::unique_ptr<source_index>> source_index::open(const std::vector<std::string> & paths) noexcept {
     try {
@@ -36,31 +65,9 @@ result<std::unique_ptr<source_index>> source_index::open(const std::vector<std::
                 description.aliases.push_back(path);
             }
         }
-        auto index = c0::expert_index::open(description);
-        if (!index) { return {nullptr, status::invalid, "expert source index validation failed"}; }
-        // Buffered metadata and direct payload handles must identify the same
-        // file even if a path was replaced between the two opens.
-        std::vector<c0::source_identity> identities;
-        for (size_t i = 0; i < index->source_count(); ++i) {
-            const auto identity = index->source_identity_for_test(i);
-            platform::file_identity direct;
-            const int fd = index->borrowed_direct_fd(int(i));
-            if (fd < 0 || !platform::identity(fd, direct) || identity.device != direct.device ||
-                identity.inode != direct.id_lo || identity.inode_hi != direct.id_hi || identity.size != direct.size) {
-                return {nullptr, status::io, "direct expert source identity differs from metadata handle"};
-            }
-            identities.push_back(identity);
-        }
-        for (const auto & entry : index->entries_for_test()) {
-            if (entry.source_idx < 0 || size_t(entry.source_idx) >= identities.size() ||
-                entry.offset > identities[size_t(entry.source_idx)].size ||
-                entry.nbytes > identities[size_t(entry.source_idx)].size - entry.offset) {
-                return {nullptr, status::invalid, "expert index range exceeds its source file"};
-            }
-        }
         auto state = std::make_unique<implementation>();
-        state->index = std::move(index);
-        return {std::unique_ptr<source_index>(new source_index(std::move(state))), status::ok, {}};
+        state->index = c0::expert_index::open(description);
+        return from_parsed(std::move(state));
     } catch (const std::bad_alloc &) {
         return {nullptr, status::resource, "oom"};
     } catch (const std::exception & error) {
@@ -69,6 +76,44 @@ result<std::unique_ptr<source_index>> source_index::open(const std::vector<std::
     } catch (...) {
         return {nullptr, status::invalid, "source invalid"};
     }
+}
+
+result<std::unique_ptr<source_index>> source_index::open_safetensors(const std::string & manifest,
+        const std::vector<safetensor_expert_tensor> & tensors,
+        const std::vector<safetensor_resident_tensor> & resident) noexcept {
+    try {
+        c0::description description;
+        description.io_backend = 1;
+        description.require_direct = true;
+        description.safetensors = c0::safetensor_shards(manifest, tensors, resident);
+        description.read_safetensors = c0::append_safetensor_shard;
+        auto state = std::make_unique<implementation>();
+        for (const auto & tensor : resident) { state->resident_names.insert(tensor.name); }
+        state->index = c0::expert_index::open(description);
+        return from_parsed(std::move(state));
+    } catch (const std::bad_alloc &) {
+        return {nullptr, status::resource, "oom"};
+    } catch (const std::exception & error) {
+        try { return {nullptr, status::invalid, error.what()}; }
+        catch (...) { return {nullptr, status::resource, "oom"}; }
+    } catch (...) {
+        return {nullptr, status::invalid, "Safetensors expert source invalid"};
+    }
+}
+
+bool source_index::read_resident(const std::string & name, size_t tensor_bytes,
+        size_t offset, void * destination, size_t bytes) const noexcept {
+    if (!destination || !bytes || offset > tensor_bytes || bytes > tensor_bytes - offset ||
+            !state_->resident_names.count(name)) { return false; }
+    const auto & index = *state_->index;
+    c0::extent extent;
+    if (!index.locate(name.c_str(), 0, tensor_bytes, extent, false)) { return false; }
+    const int direct = index.borrowed_direct_fd(extent.source_id);
+    // Darwin's F_NOCACHE has no offset/length alignment constraint. On platforms
+    // that impose one, exact unpadded model intake uses the already verified
+    // buffered descriptor (even at EOF). Routed experts always use the direct ring.
+    const int fd = platform::direct_alignment(direct) == 1 ? direct : index.borrowed_fd(extent.source_id);
+    return fd >= 0 && platform::pread_exact(fd, destination, bytes, extent.offset + offset);
 }
 
 source_view source_index::view() noexcept {

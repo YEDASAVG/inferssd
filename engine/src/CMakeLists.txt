@@ -11,6 +11,7 @@ file(GLOB LLAMA_MODELS_SOURCES "models/*.cpp")
 add_library(llama
             ../include/llama.h
             ../include/llama-ssd.h
+            ../include/llama-magi2.h
             ssd/options.cpp
             ssd/model-adapter.cpp
             ssd/model-source.cpp
@@ -48,6 +49,8 @@ add_library(llama
             llama-model.cpp
             llama-quant.cpp
             llama-sampler.cpp
+            llama-diffusion-sampling.cpp
+            llama-magi2.cpp
             llama-vocab.cpp
             unicode-data.cpp
             unicode.cpp

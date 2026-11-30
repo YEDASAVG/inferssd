@@ -8,7 +8,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define SSD_EXPERT_LAYOUT_VERSION 1
+#define SSD_EXPERT_LAYOUT_VERSION 2
 enum { SSD_EXPERT_UP = 0, SSD_EXPERT_GATE = 1, SSD_EXPERT_DOWN = 2, SSD_EXPERT_ROLES = 3 };
 // A direct read starts and ends on this unit (platform::open_direct).
 #define SSD_EXPERT_READ_UNIT 4096u
@@ -20,8 +20,12 @@ struct ssd_expert_role {
     uint64_t row_bytes; // ggml_row_size(type, columns)
     uint64_t bytes;     // one expert: row_bytes * rows
 };
-// The roles of one expert. Layers may differ in it (a quantization's mix), and so may gate from up within one.
-struct ssd_expert_format { struct ssd_expert_role role[SSD_EXPERT_ROLES]; };
+// The roles of one expert. Shape and row_bytes describe how to multiply the matrix, independently of storage.
+// A set bit records that the role stores those same unblocked values with output (rows) as the inner dimension.
+struct ssd_expert_format {
+    struct ssd_expert_role role[SSD_EXPERT_ROLES];
+    uint32_t output_inner_roles;
+};
 struct ssd_expert_extent {
     int32_t fd;      // the direct-read descriptor of the role's file, borrowed from the source index
     uint64_t offset; // the role's first byte in that file
@@ -72,9 +76,18 @@ inline int expert_layer_index(const ssd_expert_layout & layout, int32_t id) noex
     return -1;
 }
 inline bool same_format(const ssd_expert_format & a, const ssd_expert_format & b) noexcept {
+    if (a.output_inner_roles != b.output_inner_roles) { return false; }
     for (int r = 0; r < SSD_EXPERT_ROLES; ++r) {
         const ssd_expert_role & x = a.role[r], & y = b.role[r];
         if (x.type != y.type || x.columns != y.columns || x.rows != y.rows) { return false; }
+    }
+    return true;
+}
+inline bool output_inner(uint32_t roles, int role) noexcept { return (roles & (uint32_t(1) << role)) != 0; }
+inline bool valid_storage(const ssd_expert_format & format) noexcept {
+    if (format.output_inner_roles >= (uint32_t(1) << SSD_EXPERT_ROLES)) { return false; }
+    for (int r = 0; r < SSD_EXPERT_ROLES; ++r) {
+        if (output_inner(format.output_inner_roles, r) && format.role[r].type != GGML_TYPE_BF16) { return false; }
     }
     return true;
 }
@@ -84,13 +97,18 @@ inline std::string format_name(const ssd_expert_format & f) {
     if (f.role[SSD_EXPERT_GATE].type != f.role[SSD_EXPERT_UP].type) {
         s += std::string("/") + ggml_type_name(ggml_type(f.role[SSD_EXPERT_GATE].type));
     }
-    return s + "/" + ggml_type_name(ggml_type(f.role[SSD_EXPERT_DOWN].type));
+    s += std::string("/") + ggml_type_name(ggml_type(f.role[SSD_EXPERT_DOWN].type));
+    if (f.output_inner_roles) { s += ":output-inner:" + std::to_string(f.output_inner_roles); }
+    return s;
 }
 // Checks a borrowed layout's version and size before a reader takes it.
 inline const ssd_expert_layout & checked_layout(const ssd_expert_layout * layout) {
     if (!layout || layout->version != SSD_EXPERT_LAYOUT_VERSION || layout->size != sizeof(ssd_expert_layout) ||
             layout->n_layers <= 0 || !layout->layers || layout->n_formats <= 0 || !layout->formats) {
         throw std::runtime_error("expert layout ABI mismatch");
+    }
+    for (int i = 0; i < layout->n_formats; ++i) {
+        if (!valid_storage(layout->formats[i])) { throw std::runtime_error("unsupported expert storage orientation"); }
     }
     return *layout;
 }
@@ -99,7 +117,12 @@ inline const ssd_expert_layout & checked_layout(const ssd_expert_layout * layout
 // expert's every role is resolved in once.
 class expert_layout {
 public:
-    struct routed_layer { int32_t id; const ggml_tensor * role[SSD_EXPERT_ROLES]; };
+    // Shapes are the logical input-inner ggml shapes. The adapter declares original checkpoint storage separately.
+    struct routed_layer {
+        int32_t id;
+        const ggml_tensor * role[SSD_EXPERT_ROLES];
+        uint32_t output_inner_roles = 0;
+    };
 
     // layers in model order. Throws, naming the layer, when one cannot be streamed: a role that is not contiguous or
     // whose rows are not whole blocks of its type, another geometry than the first layer's, or an expert the index
@@ -116,6 +139,7 @@ public:
                 throw std::runtime_error(where + ": routed layers must be listed once, in model order");
             }
             ssd_expert_format f = {};
+            f.output_inner_roles = in.output_inner_roles;
             for (int r = 0; r < SSD_EXPERT_ROLES; ++r) {
                 const ggml_tensor * t = in.role[r];
                 if (!t || !ggml_is_contiguous(t) || t->ne[0] <= 0 || t->ne[1] <= 0 || t->ne[2] <= 0 || t->ne[3] != 1 ||
@@ -132,6 +156,7 @@ public:
                 role.bytes = role.row_bytes * uint64_t(t->ne[1]);
                 if (role.bytes != t->nb[2]) { throw std::runtime_error(where + ": an expert's bytes are not its rows"); }
             }
+            if (!valid_storage(f)) { throw std::runtime_error(where + ": unsupported expert storage orientation"); }
             const ggml_tensor * up = in.role[SSD_EXPERT_UP], * gate = in.role[SSD_EXPERT_GATE], * down = in.role[SSD_EXPERT_DOWN];
             if (gate->ne[0] != up->ne[0] || gate->ne[1] != up->ne[1] || gate->ne[2] != up->ne[2] ||
                     down->ne[0] != up->ne[1] || down->ne[1] != up->ne[0] || down->ne[2] != up->ne[2]) {

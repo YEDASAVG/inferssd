@@ -212,3 +212,22 @@ correctness gate.
 The CUDA workflow also builds `windows-cuda` (LLVM clang for the C++, `nvcc` with
 the Visual Studio host compiler) from NVIDIA's redistributable toolkit archives.
 It compiles and links only; no GPU runs it.
+
+### Explicit CUDA expert tests on Windows
+
+Use an x64 developer shell with the dependencies for `windows-cuda` and an
+owned GPU. The test build links internal CUDA expert functions statically;
+Windows release packages remain unchanged. On one Ampere RTX 3090:
+
+```powershell
+cmake --preset windows-cuda -B build-windows-cuda-parity -DBUILD_SHARED_LIBS=OFF -DGGML_BACKEND_DL=OFF -DCMAKE_CUDA_ARCHITECTURES=86-real
+cmake --build build-windows-cuda-parity --target test-ssd-vram-mm test-ssd-vram-group
+$env:CUDA_VISIBLE_DEVICES = "0"
+.\build-windows-cuda-parity\bin\test-ssd-vram-mm.exe
+.\build-windows-cuda-parity\bin\test-ssd-vram-group.exe
+```
+
+The first checks the native grouped expert matrix products against a CPU
+reference. The second checks grouped prefill math, cache-placement paths and
+the GPU timing and memory contracts. Run each explicitly; neither a hosted
+CI build nor these fixtures validate a full model or its packaged Windows run.
