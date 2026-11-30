@@ -1293,7 +1293,13 @@ static bool server_bundled_mcp(const std::string & app, const std::string & serv
 // not invalidate the checkpoint after the tools shipped by the app.
 static std::vector<size_t> server_order_tools(json & tools, const std::vector<std::string> & custom_tools,
                                               const std::string & app, bool canonical) {
-    enum group { own, versioned_app, mcp, custom, optional_app, optional_mcp };
+    enum group { own, versioned_app, mcp, custom, optional_app, optional_root, optional_mcp };
+    // Reviewed Windows Codex CLI root functions (tests/ssd/fixtures/codex-0.172-functions-windows.json).
+    // Future built-ins and extension functions still run with their full declarations, after this group.
+    static const std::set<std::string> codex_roots = {
+        "create_goal", "exec_command", "get_goal", "list_mcp_resource_templates", "list_mcp_resources",
+        "read_mcp_resource", "request_user_input", "update_goal", "view_image", "write_stdin"
+    };
     struct ordered_tool {
         group       kind;
         std::string server;
@@ -1326,6 +1332,9 @@ static std::vector<size_t> server_order_tools(json & tools, const std::vector<st
                           (app == "claude-desktop" && server == "mcp__scheduled-tasks") ||
                           (app == "chatgpt-desktop" && server_tool_mcp_server(name) == "mcp__cua_repl"))) {
             kind = optional_app;
+        } else if (canonical && app == "codex" && kind == own && name.find("::") == std::string::npos &&
+                   !codex_roots.count(name)) {
+            kind = optional_root;
         }
         entries.push_back({kind, std::move(server), name, std::move(tool)});
     }

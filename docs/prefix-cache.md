@@ -205,6 +205,8 @@ public tokens before each such change. The probes run only during production.
 For recognized Windows Responses clients with a canonical companion, both layouts offer only the tools
 declared by the request, including `additional_tools` and the actual exported functions of a code-mode exec.
 These clients keep the same tool set when a new or customized instruction version uses the ordinary layout.
+The Codex CLI layout also places new, unqualified function names after the known built-ins.
+Their client-supplied names and parameter schemas remain available for calls.
 Use the same `--prefix-cache GLOSSARY_DIR` when building their ordinary-layout packs.
 
 For these companions the Qwen3.6 template renders the public glossary and its tool calling instructions

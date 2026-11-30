@@ -562,12 +562,12 @@ static void test_chat_request_reports_branch_points() {
     json canonical = body;
     canonical[SERVER_AGENT_PREFIX_APP] = "codex";
     canonical[SERVER_CANONICAL_TOOL_ORDER] = true;
-    canonical["tools"] = json::array({tool("write"), tool("view_image"), tool("read")});
+    canonical["tools"] = json::array({tool("write_stdin"), tool("view_image"), tool("get_goal")});
     const auto canonical_stock = parse(canonical);
     std::reverse(canonical["tools"].begin(), canonical["tools"].end());
     require(parse(canonical).at("prompt") == canonical_stock.at("prompt"),
             "reordering alone preserves the whole canonical tool render");
-    const auto required = system + "<tool>read</tool><tool>write</tool><";
+    const auto required = system + "<tool>get_goal</tool><tool>write_stdin</tool><";
     const auto check_boundary = [&](const json & candidate) {
         const auto found = points(candidate);
         require(std::find(found.begin(), found.end(), required) != found.end(),
@@ -590,6 +590,14 @@ static void test_chat_request_reports_branch_points() {
     require(std::find(shell_points.begin(), shell_points.end(), shell) != shell_points.end() &&
             with_shell.at("prompt").get_ref<const std::string &>().rfind(shell + "tool>view_image</tool><tool>mcp__user", 0) == 0,
             "the version-dependent Codex shell has its own checkpoint before optional built-ins and user MCP servers");
+    canonical["tools"].insert(canonical["tools"].begin(), tool("aaa_external_lookup"));
+    const auto extended_root = parse(canonical);
+    const auto public_end = shell + "tool>view_image</tool><";
+    const auto observed = points(extended_root);
+    require(std::find(observed.begin(), observed.end(), public_end) != observed.end() &&
+            extended_root.at("prompt").get_ref<const std::string &>().rfind(
+                public_end + "tool>aaa_external_lookup</tool><tool>mcp__user", 0) == 0,
+            "an unqualified extension keeps every stock declaration and its checkpoint ahead of the extension");
 
     desktop.erase(SERVER_DESKTOP_PROFILE);
     require(parse(desktop).at("prompt").get<std::string>().rfind(system + "<tool>read</tool><tool>mcp__aaa::lookup</tool>", 0) == 0,
@@ -991,6 +999,12 @@ static void test_profile_tool_layout(const std::filesystem::path & directory, co
             require(reply.tool_calls.size() == 1 && reply.tool_calls[0].name == "mcp__records__read_15_batch" &&
                     json::parse(reply.tool_calls[0].arguments).at("records").at(0).at("type") == "delta",
                     std::string(name) + " dispatches the native call with its nested argument");
+            const auto bare_call = parser.format == COMMON_CHAT_FORMAT_PEG_GEMMA4 ?
+                "<|tool_call>call:ReadRecords{}<tool_call|>" :
+                "<tool_call>\n<function=ReadRecords>\n</function>\n</tool_call>";
+            const auto bare_reply = common_chat_parse(bare_call, false, parser);
+            require(bare_reply.tool_calls.size() == 1 && bare_reply.tool_calls[0].name == "ReadRecords",
+                    "a root extension keeps its original callable name");
             auto compact_req = server_agent_request(req, anthropic, directory.u8string());
             compact_req[SERVER_COMPACT_TOOL_SCHEMAS] = true;
             std::vector<raw_buffer> files;
