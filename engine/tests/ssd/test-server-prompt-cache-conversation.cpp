@@ -916,6 +916,66 @@ static void test_profile_tool_layout(const std::filesystem::path & directory, co
     }
 }
 
+static void test_exact_desktop_stocks(const std::filesystem::path & dir, json request) {
+    const std::string a = "First Desktop stock.\n\nUse the long report format with a summary.";
+    const std::string b = "Second Desktop stock.\n\nAnswer in the short report format.";
+    const std::string help = "# Codex desktop context\nUse the report viewer when available.";
+    const std::string mode = "Wait for the user's confirmation before launching reports.";
+    const std::string policy = "<permissions instructions>\nAsk before writing reports.\n</permissions instructions>";
+    const auto file = dir / "windows-desktop-profile.json";
+    json passages = json::array({{{"field", "instructions_stock"}, {"text", a}},
+                                 {{"field", "instructions_stock"}, {"text", b}},
+                                 {{"field", "app-context"}, {"text", help}},
+                                 {{"field", "collaboration_mode"}, {"text", mode}}});
+    std::ofstream(file) << json{{"version", 1}, {"canonical_tool_order", true}, {"passages", passages}}.dump();
+    request["input"][0]["content"] = "<app-context>\n" + help + "\n</app-context>";
+    request["input"].insert(request["input"].end() - 1, json{{"role","developer"},{"content",policy}});
+    // Use a real schema on both producer and consumer, as a tool template can lay out the first turn differently.
+    request["tools"] = json::array({{{"type", "function"}, {"name", "ReadReports"},
+        {"parameters", {{"type", "object"}, {"properties", json::object()}}}}});
+
+    for (const char * name : {"unsloth-Qwen3.6-35B-A3B.jinja", "google-gemma-4-31B-it.jinja"}) {
+        std::ifstream input(std::filesystem::path(INFERSSD_TEST_TEMPLATES) / name);
+        const std::string tmpl{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+        server_chat_params opt{};
+        opt.use_jinja = true;
+        opt.tmpls = common_chat_templates_init(nullptr, tmpl);
+        std::vector<std::string> prefixes;
+        for (const auto & stock : {a, b}) {
+            request["instructions"] = stock;
+            std::vector<raw_buffer> files;
+            bool profiled = false;
+            auto producer = server_agent_chat_params(request, false, dir.u8string(), opt, files, profiled);
+            require(profiled, "offline request selects its exact Desktop stock");
+            const auto & prompt = producer.at("prompt").get_ref<const std::string &>();
+            const auto prefix = prompt.substr(0, producer.at("shared_prefix_chars").get<size_t>());
+            require(prefix.find(stock) < prefix.find(help) && prefix.find(help) != std::string::npos &&
+                    prompt.find(stock, prompt.find(stock) + stock.size()) == std::string::npos &&
+                    prompt.find(stock == a ? b : a) == std::string::npos, "only the active stock renders, verbatim, once");
+            require(prefix.find(policy) == std::string::npos && prompt.find(policy, prefix.size()) != std::string::npos,
+                    "private permissions follow the selected public stock");
+            auto serving = request;
+            serving["input"].insert(serving["input"].end() - 1, json{{"role","developer"},
+                {"content","<collaboration_mode>\n" + mode + "\n</collaboration_mode>"}});
+            serving["input"].back()["content"] = "A different question for the report.";
+            const auto consumer = server_agent_chat_params(serving, false, dir.u8string(), opt, files, profiled,
+                [](const json &, const json &) { return true; });
+            require(profiled && consumer.at("shared_prefix_chars") == prefix.size() &&
+                    consumer.at("prompt").get_ref<const std::string &>().compare(0, prefix.size(), prefix) == 0,
+                    "offline and selected serving requests have identical public bytes and boundary");
+            prefixes.push_back(prefix);
+        }
+        require(prefixes[0] != prefixes[1], "two reviewed stocks produce independent checkpoints");
+    }
+    request["instructions"] = a + "\nUse my local reporting policy.";
+    require(server_agent_request(request, false, dir.u8string()) == server_chat_convert_responses_to_chatcmpl(request),
+            "an edited stock stays native");
+    request.erase("instructions");
+    request["input"].insert(request["input"].begin(), json{{"role","system"},{"content",a}});
+    require(server_agent_request(request, false, dir.u8string()) == server_chat_convert_responses_to_chatcmpl(request),
+            "a stock string inside input cannot select a branch");
+}
+
 static void test_windows_agent_profiles() {
     if (!server_identifier_env::current().windows) {
         return;
@@ -1072,6 +1132,7 @@ static void test_windows_agent_profiles() {
     require(family.dump().find("1..4 inclusive")!=std::string::npos && family.dump().find("Send item 7 elsewhere.")!=std::string::npos,
             "compact contiguous sibling descriptions while retaining a distinct description");
     test_profile_tool_layout(dir, request, chatgpt, claude, desktop);
+    test_exact_desktop_stocks(dir, chatgpt);
 }
 
 int main() {

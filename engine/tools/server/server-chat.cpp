@@ -427,7 +427,7 @@ static responses_code_mode responses_code_mode_of(const json & response_body) {
 
 std::vector<server_desktop_passage> server_desktop_profile(const json & profile) {
     static const std::unordered_set<std::string> fields = {
-        "instructions", "instructions_alias", "app-context", "app_copy", "deferred_tool", "permission_help", "skills_instructions", "collaboration_mode", "multi_agent_role", "multi_agent_mode"
+        "instructions", "instructions_alias", "instructions_stock", "app-context", "app_copy", "deferred_tool", "permission_help", "skills_instructions", "collaboration_mode", "multi_agent_role", "multi_agent_mode"
     };
     std::vector<server_desktop_passage> passages;
     if (!profile.is_object() || json_value(profile, "version", 0) != 1 || !profile.contains("passages") ||
@@ -649,7 +649,8 @@ static void responses_fold_root_entries(std::string & text);
 // including the active collaboration settings after the permissions. The public UI and skill glossary can describe
 // entries that are absent on this host. Only a reference in the current developer context activates an entry.
 static bool responses_desktop_passages(std::vector<json> & messages,
-                                       const std::vector<server_desktop_passage> & profile) {
+                                       const std::vector<server_desktop_passage> & profile,
+                                       const json & request) {
     if (profile.empty() || messages.empty() || messages.front().value("role", "") != "system") {
         return false;
     }
@@ -682,10 +683,35 @@ static bool responses_desktop_passages(std::vector<json> & messages,
     if (!desktop) {
         return false;
     }
+    std::string stock;
+    const bool exact = std::any_of(profile.begin(), profile.end(), [](const server_desktop_passage & p) {
+        return p.field == "instructions_stock";
+    });
+    if (exact) {
+        // New packs contain one whole reviewed string per client version. Read only the actual
+        // Responses instructions field. A similar message in input cannot select a public branch.
+        const auto it = request.find("instructions");
+        if (it == request.end() || !it->is_string() || leading.front().field != "instructions" ||
+            leading.front().text != it->get_ref<const std::string &>()) {
+            return false;
+        }
+        for (const auto & p : profile) {
+            if (p.field == "instructions" || p.field == "instructions_alias") {
+                return false;
+            }
+            if (p.field == "instructions_stock" && p.text == leading.front().text) {
+                stock = p.text;
+            }
+        }
+        if (stock.empty()) {
+            return false;
+        }
+        leading.erase(leading.begin());
+    }
     // A pack may name a complete stock instruction text from an older client. Never overwrite a customized
     // version: an alias must match the entire instructions field. It is not rendered as glossary content.
     for (const auto & passage : profile) {
-        if (passage.field == "instructions_alias" && leading.front().field == "instructions" &&
+        if (!exact && passage.field == "instructions_alias" && leading.front().field == "instructions" &&
             leading.front().text == passage.text) {
             std::vector<std::string> canonical;
             for (const auto & entry : profile) {
@@ -702,7 +728,7 @@ static bool responses_desktop_passages(std::vector<json> & messages,
     std::vector<std::string> extracts;
     for (size_t i = 0; i < profile.size(); ++i) {
         const auto & passage = profile[i];
-        if (passage.field == "instructions_alias") {
+        if (passage.field == "instructions_alias" || passage.field == "instructions_stock") {
             continue;
         }
         const bool instruction = passage.field == "instructions";
@@ -745,7 +771,9 @@ static bool responses_desktop_passages(std::vector<json> & messages,
             p.text.replace(pos, length, reference);
             used = true;
         }
-        if (used || passage.field == "app-context" || passage.field == "skills_instructions" ||
+        // A stock-specific checkpoint uses one reviewed dictionary for that stock. Host-specific
+        // mode/role choices affect references in the active context, not the dictionary's last bytes.
+        if (exact || used || passage.field == "app-context" || passage.field == "skills_instructions" ||
             passage.field == "deferred_tool" || passage.field == "app_copy" || passage.field == "permission_help" || instruction) {
             extracts.push_back(label + "\n" + passage.text + (passage.skill_path.empty() ? "" : "\nFile: <root>/" + passage.skill_path));
             if (instruction && used) {
@@ -753,7 +781,7 @@ static bool responses_desktop_passages(std::vector<json> & messages,
             }
         }
     }
-    if (!instruction_bytes || matched_bytes < instruction_bytes - instruction_bytes / 4) {
+    if (!exact && (!instruction_bytes || matched_bytes < instruction_bytes - instruction_bytes / 4)) {
         return false;
     }
     std::vector<std::string> tail;
@@ -802,8 +830,14 @@ static bool responses_desktop_passages(std::vector<json> & messages,
     for (auto & part : tail) {
         context.push_back({{"type", "text"}, {"text", std::move(part)}});
     }
-    const auto doc = "Desktop reference glossary. Apply a passage only where its [D#] reference occurs in the following developer instructions. Ignore unused entries. Only listed skills and offered tools are available.\n\n" +
-                     join_texts(extracts);
+    std::string doc = std::move(stock);
+    if (!extracts.empty()) {
+        if (!doc.empty()) {
+            doc += "\n\n";
+        }
+        doc += "Desktop reference glossary. Apply a passage only where its [D#] reference occurs in the following developer instructions. Ignore unused entries. Only listed skills and offered tools are available.\n\n" +
+               join_texts(extracts);
+    }
     messages.erase(messages.begin(), messages.begin() + end);
     messages.insert(messages.begin(), {json{{"role", "system"}, {"content", doc}},
                                        json{{"role", "developer"}, {"content", std::move(context)}}});
@@ -1181,7 +1215,7 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body,
 
     size_t context_data_chars = 0;
     const bool desktop_profile = server_identifier_env::current().windows &&
-                                 responses_desktop_passages(chatcmpl_messages, profile);
+                                 responses_desktop_passages(chatcmpl_messages, profile, response_body);
     if (desktop_profile) {
         chatcmpl_body[SERVER_DESKTOP_PROFILE] = true;
     }

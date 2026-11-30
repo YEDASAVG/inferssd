@@ -305,6 +305,37 @@ def test_public_desktop_glossary(tmp_path):
         api["desktop_profile"](path, item)
 
 
+def test_complete_desktop_stock_variants(publisher, tmp_path):
+    path = tmp_path / "windows-desktop-profile.json"
+    item = {"app": "chatgpt-desktop", "os": "windows"}
+    profile = {
+        "version": 1,
+        "passages": [
+            {
+                "field": "instructions_stock",
+                "text": "First stock version.\n\nUse the short report format.",
+            },
+            {
+                "field": "instructions_stock",
+                "text": "Second stock version.\r\n\r\nUse the long report format.",
+            },
+        ],
+    }
+    path.write_text(json.dumps(profile))
+    assert publisher.desktop_profile(path, item) == profile
+    for legacy in ("instructions", "instructions_alias"):
+        mixed = {
+            **profile,
+            "passages": [
+                *profile["passages"],
+                {"field": legacy, "text": "A legacy Desktop instruction passage."},
+            ],
+        }
+        path.write_text(json.dumps(mixed))
+        with pytest.raises(SystemExit, match="cannot mix"):
+            publisher.desktop_profile(path, item)
+
+
 def test_coinstalled_desktop_profiles(publisher):
     first = dict(
         os="windows",

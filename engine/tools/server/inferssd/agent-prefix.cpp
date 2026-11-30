@@ -375,7 +375,10 @@ void move_scheduled_task_directory(json & req, std::string & tail) {
 
 }  // namespace
 
-json server_agent_request(json req, bool anthropic, const std::string & directory) {
+json server_agent_request(json req, bool anthropic, const std::string & directory, bool * verify_desktop_stock) {
+    if (verify_desktop_stock) {
+        *verify_desktop_stock = false;
+    }
     const auto convert = [&](const json & body) {
         return anthropic ? server_chat_convert_anthropic_to_oai(body) : server_chat_convert_responses_to_chatcmpl(body);
     };
@@ -398,6 +401,11 @@ json server_agent_request(json req, bool anthropic, const std::string & director
                 }
             }
             auto converted = server_chat_convert_responses_to_chatcmpl(req, desktop);
+            if (verify_desktop_stock && converted.contains(SERVER_DESKTOP_PROFILE)) {
+                *verify_desktop_stock = std::any_of(desktop.begin(), desktop.end(), [](const server_desktop_passage & p) {
+                    return p.field == "instructions_stock";
+                });
+            }
             if (converted.contains(SERVER_DESKTOP_PROFILE) && doc.contains("canonical_tool_order") &&
                 doc["canonical_tool_order"] == true) {
                 converted[SERVER_CANONICAL_TOOL_ORDER] = true;
@@ -478,7 +486,8 @@ json server_agent_request(json req, bool anthropic, const std::string & director
 json server_agent_chat_params(const json & request, bool anthropic, const std::string & directory,
                               const server_chat_params & opt, std::vector<raw_buffer> & files, bool & profiled,
                               const std::function<bool(const json &, const json &)> & choose) {
-    auto body = server_agent_request(request, anthropic, directory);
+    bool exact_desktop = false;
+    auto body = server_agent_request(request, anthropic, directory, &exact_desktop);
     const bool agent = body.contains(SERVER_AGENT_PREFIX_APP);
     profiled = agent || json_value(body, SERVER_DESKTOP_PROFILE, false);
     if (!profiled) {
@@ -491,7 +500,7 @@ json server_agent_chat_params(const json & request, bool anthropic, const std::s
     };
     try {
         auto parsed = oaicompat_chat_params_parse(body, opt, files, true, select);
-        if (accepted && !agent) {
+        if (accepted && !agent && !exact_desktop) {
             return parsed;
         }
         if (accepted) {
@@ -509,7 +518,14 @@ json server_agent_chat_params(const json & request, bool anthropic, const std::s
                 const auto glossary_length = glossary.find_last_not_of(" \r\n\t") + 1;
                 const auto glossary_pos = prompt.find(glossary.data(), 0, glossary_length);
                 if (pos < end && length <= end - pos && glossary_pos < start && glossary_length <= pos - glossary_pos) {
-                    return parsed;
+                    if (exact_desktop) {
+                        const auto & stock = request.at("instructions").get_ref<const std::string &>();
+                        if (stock.size() <= start - glossary_pos && prompt.compare(glossary_pos, stock.size(), stock) == 0) {
+                            return parsed;
+                        }
+                    } else {
+                        return parsed;
+                    }
                 }
             }
         }
