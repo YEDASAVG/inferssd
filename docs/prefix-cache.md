@@ -143,6 +143,12 @@ before the declarations. The Gemma 4 template already puts the glossary there. B
 parameter schemas as compact JSON and retain their native tool call format. The active context follows
 the declarations. Rebuild packs with the serving engine so the saved states match these rendered tokens.
 
+A Gemma 4 companion with canonical tool order may also set `"compact_tool_schemas": true`.
+The tool declarations then share a short JSON Schema legend for types, descriptions, object fields,
+required names, and the 2020-12 dialect. Unrecognized schemas and constraints keep their original
+JSON representation. The tool-call parser and grammar receive the original parameter schemas.
+This display option helps keep a public layout within the ordinary prompt's token budget.
+
 The fixture may be a Codex or Desktop Responses request or a Claude Messages request.
 
 For the ordinary layout selected under a tight output budget, use the production template and a pair of

@@ -381,6 +381,7 @@ json server_agent_request(json req, bool anthropic, const std::string & director
     };
     req.erase(SERVER_AGENT_PREFIX_APP);
     req.erase(SERVER_CANONICAL_TOOL_ORDER);
+    req.erase(SERVER_COMPACT_TOOL_SCHEMAS);
     if (directory.empty() || !server_identifier_env::current().windows) {
         return convert(req);
     }
@@ -400,6 +401,7 @@ json server_agent_request(json req, bool anthropic, const std::string & director
             if (converted.contains(SERVER_DESKTOP_PROFILE) && doc.contains("canonical_tool_order") &&
                 doc["canonical_tool_order"] == true) {
                 converted[SERVER_CANONICAL_TOOL_ORDER] = true;
+                converted[SERVER_COMPACT_TOOL_SCHEMAS] = doc.contains("compact_tool_schemas") && doc["compact_tool_schemas"] == true;
             }
             return converted;
         }
@@ -465,6 +467,7 @@ json server_agent_request(json req, bool anthropic, const std::string & director
     result[SERVER_AGENT_PREFIX_APP]            = app;
     if (profile.contains("canonical_tool_order") && profile["canonical_tool_order"] == true) {
         result[SERVER_CANONICAL_TOOL_ORDER] = true;
+        result[SERVER_COMPACT_TOOL_SCHEMAS] = profile.contains("compact_tool_schemas") && profile["compact_tool_schemas"] == true;
     }
     result[SERVER_USER_CONTEXT_SYSTEM_MESSAGE] = true;
     return result;
