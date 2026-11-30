@@ -1,0 +1,8 @@
+add_executable(inferssd-magi2-preview magi2-preview.cpp)
+target_include_directories(inferssd-magi2-preview PRIVATE ../../src)
+target_link_libraries(inferssd-magi2-preview PRIVATE llama ggml Threads::Threads)
+target_compile_features(inferssd-magi2-preview PRIVATE cxx_std_17)
+if(WIN32)
+    target_link_libraries(inferssd-magi2-preview PRIVATE shell32)
+endif()
+install(TARGETS inferssd-magi2-preview RUNTIME)

@@ -153,9 +153,10 @@ void ggml_cuda_op_concat(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
     GGML_ASSERT(src0->type == src1->type);
     GGML_ASSERT(src0->type == dst->type);
-    GGML_ASSERT(src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16);
+    GGML_ASSERT(src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16);
 
-    const size_t elem_size = src0->type == GGML_TYPE_F32 ? sizeof(float) : sizeof(half);
+    // CONCAT only copies bits; F16 and BF16 both use the same raw 16-bit kernels.
+    const size_t elem_size = ggml_type_size(src0->type);
 
     if (ggml_is_contiguous(src0) && ggml_is_contiguous(src1)) {
         auto launch_contiguous = [&](auto scalar_tag) {
@@ -184,7 +185,7 @@ void ggml_cuda_op_concat(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         if (src0->type == GGML_TYPE_F32) {
             launch_contiguous(float{});
         } else {
-            launch_contiguous(half{});
+            launch_contiguous(uint16_t{});
         }
     } else {
         dim3 grid_dim(dst->ne[1], dst->ne[2], dst->ne[3]);
@@ -203,7 +204,7 @@ void ggml_cuda_op_concat(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
             if (src0->type == GGML_TYPE_F32) {
                 launch_kernel(float{}, dim);
             } else {
-                launch_kernel(half{}, dim);
+                launch_kernel(uint16_t{}, dim);
             }
         };
         switch (dim) {

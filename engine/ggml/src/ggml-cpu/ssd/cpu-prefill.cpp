@@ -547,6 +547,9 @@ extern "C" bool ssd_cpu_prefill_reserve(struct ssd_cpu_prefill * prefill, int nt
             *held_bytes = (prefill->activation.capacity() + prefill->activation_up.capacity() +
                 prefill->post_exp_output.capacity() + prefill->routed_output.capacity()) * sizeof(float) +
                 prefill->quant_hidden.capacity() + prefill->quant_input.capacity();
+            for (const auto & role : prefill->canonical_weights) {
+                *held_bytes += role.capacity() * sizeof(ggml_bf16_t);
+            }
         }
         return true;
     } catch (const std::exception & e) {

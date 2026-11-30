@@ -14,7 +14,8 @@ namespace llama_magi2 {
 preview_t2v_layout::preview_t2v_layout(int32_t width, int32_t height,
         int32_t cond_text_rows, int32_t uncond_text_rows)
     : grid_w_(width / 16), grid_h_(height / 16) {
-    if (grid_w() <= 0 || grid_h() <= 0 || cond_text_rows <= 0 || uncond_text_rows < 0 ||
+    if (grid_w() <= 0 || grid_h() <= 0 || width % 16 != 0 || height % 16 != 0 ||
+            cond_text_rows <= 0 || uncond_text_rows < 0 ||
             cond_text_rows > preview_text_max_rows || uncond_text_rows > preview_text_max_rows) {
         throw std::invalid_argument("invalid MAGI-2 Preview text-to-video layout");
     }

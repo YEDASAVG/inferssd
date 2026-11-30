@@ -28,3 +28,6 @@ LLAMA_API int32_t llama_magi2_preview_text_tokenize(const llama_model * model,
 LLAMA_API bool llama_magi2_preview_text_encode(llama_context * ctx,
         const llama_token * tokens, size_t token_count, float * output, size_t output_count,
         char * error, size_t error_size);
+
+// Default negative conditioning from the SandAI MAGI-2 Preview profile.
+LLAMA_API const char * llama_magi2_preview_default_negative_prompt();
