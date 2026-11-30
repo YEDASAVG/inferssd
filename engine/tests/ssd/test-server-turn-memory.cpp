@@ -23,7 +23,8 @@ static const std::string turns_template =
     "{%- for m in messages -%}<|{{ m.role }}|>"
     "{%- if m.reasoning_content -%}<think>{{ m.reasoning_content }}</think>{%- endif -%}"
     "{{ m.content }}"
-    "{%- if m.tool_calls -%}{%- for c in m.tool_calls -%}<call>{{ c.function.name }}</call>{%- endfor -%}{%- endif -%}"
+    "{%- for c in m.tool_calls | default([]) -%}<call>{{ c.function.name }}</call>"
+    "{%- if c.function.arguments is string -%}{{ c.function.arguments }}{%- endif -%}{%- endfor -%}"
     "<|end|>{%- endfor -%}"
     "{%- if add_generation_prompt -%}<|assistant|>{%- endif -%}";
 
@@ -86,6 +87,52 @@ static size_t count(const std::string & text, const std::string & part) {
 
 static std::string think(const std::string & reasoning) { return "<think>" + reasoning + "</think>"; }
 
+static void test_billing_replay(const fixture & f, bool desktop) {
+    const std::string instructions = "Read the public notes in the indicated workspace.";
+    const std::string header_a = "x-anthropic-billing-header: cc_version=2.1.328.ce7; cc_entrypoint=sdk-cli; cch=a5145;";
+    const std::string header_b = "x-anthropic-billing-header: cc_version=2.1.329.bf0; cc_entrypoint=sdk-cli; cch=b6216;";
+    const std::vector<server_desktop_passage> profile = {{"instructions", instructions, ""}};
+    json request = {{"instructions", header_a + "\n" + instructions}, {"input", json::array()}};
+    if (desktop) {
+        request["input"].push_back({{"role", "developer"}, {"content", "<app-context>\n# Codex desktop context\n</app-context>"}});
+    }
+    request["input"].push_back({{"role", "user"}, {"content", R"(Read the notes in C:\Users\Alice\project.)"}});
+    const auto parse = [&](const json & req, bool profiled) {
+        auto body = server_chat_convert_responses_to_chatcmpl(req, profiled ? profile : std::vector<server_desktop_passage>{});
+        std::vector<raw_buffer> files;
+        return oaicompat_chat_params_parse(body, f.opt, files);
+    };
+    const auto initial = parse(request, desktop);
+    if (desktop) {
+        require(initial.at("prompt") != parse(request, false).at("prompt"), "the Desktop fixture must exercise the glossary");
+    }
+    const std::string original = R"({ "path" : "notes.txt" })";
+    const std::string replayed = R"({"path":"notes.txt"})";
+    common_chat_msg generated;
+    generated.role = "assistant";
+    generated.reasoning_content = "I will open the public notes.";
+    generated.tool_calls.push_back({"read_file", original, "call_billing"});
+    server_turn_memory_record(generated, initial.at("turn_context").get<std::string>());
+    request["input"].push_back({{"type", "function_call"}, {"name", "read_file"}, {"arguments", replayed}, {"call_id", "call_billing"}});
+    request["input"].push_back({{"type", "function_call_output"}, {"call_id", "call_billing"}, {"output", "Done"}});
+    json changed = request;
+    changed["instructions"] = header_b + "\n" + instructions;
+    for (const bool profiled : {false, true}) {
+        if (profiled && !desktop) { continue; }
+        const auto stable = parse(request, profiled).at("prompt").get<std::string>();
+        const auto updated = parse(changed, profiled).at("prompt").get<std::string>();
+        require(stable.find(think(generated.reasoning_content)) != std::string::npos &&
+                stable.find(original) != std::string::npos, "control must render the generated reasoning and original arguments");
+        require(updated == stable && updated.find("x-anthropic-billing-header") == std::string::npos,
+                "changing only the billing line must preserve the rendered tool continuation");
+        json peer = changed;
+        peer["input"][desktop ? 1 : 0]["content"] = R"(Read the notes in C:\Users\Bob\project.)";
+        const auto other = parse(peer, profiled).at("prompt").get<std::string>();
+        require(other.find(generated.reasoning_content) == std::string::npos && other.find(replayed) != std::string::npos,
+                "another workspace must retain its own replayed arguments and reasoning");
+    }
+}
+
 int main() {
     try {
         // The identifier environment can be selected on other test hosts too.
@@ -95,6 +142,8 @@ int main() {
         setenv("INFERSSD_IDENTIFIERS_OS", "windows", 1);
 #endif
         const fixture f;
+        test_billing_replay(f, false);
+        test_billing_replay(f, true);
         const std::string a1 = "The user wants the notes.";
         const std::string a2 = "I should check the notes again.";
         const std::string b1 = "The other user wants the notes too.";

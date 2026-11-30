@@ -648,9 +648,9 @@ static void responses_fold_root_entries(std::string & text);
 // Only the trusted leading developer fields can refer to this dictionary. Keep each use at its original position,
 // including the active collaboration settings after the permissions. The public UI and skill glossary can describe
 // entries that are absent on this host. Only a reference in the current developer context activates an entry.
-static bool responses_desktop_passages(std::vector<json> & messages,
+static bool responses_desktop_passages(json & body, std::vector<json> & messages,
                                        const std::vector<server_desktop_passage> & profile) {
-    if (profile.empty() || messages.empty() || messages.front().value("role", "") != "system") {
+    if (messages.empty() || messages.front().value("role", "") != "system") {
         return false;
     }
     struct part { std::string field; std::string text; };
@@ -680,6 +680,13 @@ static bool responses_desktop_passages(std::vector<json> & messages,
         }
     }
     if (!desktop) {
+        return false;
+    }
+    // Both layouts of a Desktop conversation share the client-visible turn identity,
+    // including a request processed while the pack is absent. Other clients use
+    // the ordinary parser's history after message and identifier normalization.
+    server_restore_source_turns(body, messages);
+    if (profile.empty()) {
         return false;
     }
     // A pack may name a complete stock instruction text from an older client. Never overwrite a customized
@@ -1181,11 +1188,7 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body,
 
     size_t context_data_chars = 0;
     const bool windows = server_identifier_env::current().windows;
-    if (windows) {
-        server_restore_source_turns(chatcmpl_body, chatcmpl_messages);
-    }
-    const bool desktop_profile = windows &&
-                                 responses_desktop_passages(chatcmpl_messages, profile);
+    const bool desktop_profile = windows && responses_desktop_passages(chatcmpl_body, chatcmpl_messages, profile);
     if (desktop_profile) {
         chatcmpl_body[SERVER_DESKTOP_PROFILE] = true;
     }
