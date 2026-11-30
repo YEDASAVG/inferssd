@@ -397,6 +397,84 @@ static void test_live_slot_text_reuse(common_params params) {
     }
 }
 
+static void test_full_shared_cache_retry(common_params params, const fs::path & work) {
+    constexpr int capacity = 256, hot = 16, shared = 8, imported = 32;
+    params.n_ctx = params.n_batch = params.n_ubatch = capacity;
+    params.n_parallel = 3;
+    params.kv_unified = true;
+    auto runtime = common_init_from_params(params);
+    auto * ctx = runtime->context();
+    require(ctx && llama_n_ctx(ctx) == capacity, "expected a bounded, shared KV cache");
+    auto memory = llama_get_memory(ctx);
+    const auto decode = [&](llama_seq_id seq, int pos, int count, llama_token id) {
+        auto batch = llama_batch_init(count, 0, 1);
+        for (int i = 0; i < count; ++i) {
+            common_batch_add(batch, id, pos + i, {seq}, i + 1 == count);
+        }
+        const int result = llama_decode(ctx, batch);
+        llama_batch_free(batch);
+        require(result == 0, "could not decode the KV capacity fixture");
+    };
+    const auto state = [&](llama_seq_id seq) {
+        std::vector<uint8_t> bytes(llama_state_seq_get_size(ctx, seq));
+        require(!bytes.empty() && llama_state_seq_get_data(ctx, bytes.data(), bytes.size(), seq) == bytes.size(),
+                "could not read the native hot state");
+        return bytes;
+    };
+
+    // Write a normal writable .prompt from a live sequence.
+    server_prompt_cache cache(4, 0);
+    const auto dir = work / "full-shared-kv";
+    require(fs::create_directory(dir), "could not create the writable cache");
+    cache.use_dir(dir.string(), "bounded-shared-KV");
+    server_prompt disk;
+    disk.tokens = server_tokens(llama_tokens(imported, base_token), false);
+    decode(0, 0, imported, base_token);
+    cache.save(disk, true, ctx, 0, COMMON_CONTEXT_SEQ_RM_TYPE_PART);
+    require(cache.states.size() == 1, "expected one saved disk candidate");
+    const fs::path path = cache.states.front().file;
+    const auto read_file = [&] {
+        std::ifstream file(path, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+    };
+    const auto file_bytes = read_file();
+    require(!file_bytes.empty(), "expected a nonempty writable state file");
+    auto query = disk.tokens.clone();
+    query.push_back(base_token);
+
+    llama_memory_clear(memory, true);
+    decode(0, 0, hot, adapted_token);
+    llama_memory_seq_cp(memory, 0, 2, 0, shared);
+    decode(1, 0, capacity - hot, base_token);
+    const auto hot_state = state(0), sibling_state = state(2);
+    server_prompt slot;
+    slot.tokens = server_tokens(llama_tokens(hot, adapted_token), false);
+    const auto hot_tokens = slot.tokens.clone();
+    require(cache.load(slot, query, 0, ctx, 0, COMMON_CONTEXT_SEQ_RM_TYPE_PART), "cache selection failed");
+    require(slot.tokens.get_tokens() == hot_tokens.get_tokens() && state(0) == hot_state,
+            "capacity refusal discarded the hot slot or its native KV state");
+    require(state(2) == sibling_state, "capacity refusal changed the shared prefix of another sequence");
+    require(cache.states.size() == 1 && read_file() == file_bytes,
+            "capacity refusal discarded the writable file or its index entry");
+
+    // Give the hot sequence one row and continue it. The sibling still owns its eight shared rows.
+    const int blocker = capacity - hot;
+    require(llama_memory_seq_rm(memory, 1, blocker - 1, -1), "could not release one blocker row");
+    decode(0, hot, 1, adapted_token);
+    slot.tokens.push_back(adapted_token);
+    require(llama_memory_seq_pos_min(memory, 0) == 0 && llama_memory_seq_pos_max(memory, 0) == hot,
+            "could not continue the original hot prefix after refusal");
+
+    // Free exactly enough rows when combined with this slot's exclusive rows. Reuse the same
+    // in-process cache and path, without resaving or rescanning.
+    const int need = imported - (hot + 1 - shared);
+    require(llama_memory_seq_rm(memory, 1, blocker - 1 - need, -1), "could not release the retry rows");
+    require(cache.load(slot, query, 0, ctx, 0, COMMON_CONTEXT_SEQ_RM_TYPE_PART) &&
+            slot.tokens.get_tokens() == disk.tokens.get_tokens() && llama_memory_seq_pos_max(memory, 0) == imported - 1,
+            "same writable file did not restore after releasing KV capacity");
+    require(state(2) == sibling_state && read_file() == file_bytes, "retry replaced the shared sibling or file");
+}
+
 static void test_restart(const fs::path & work) {
     const fs::path model = work / "model.gguf";
     const fs::path cache = work / "cache";
@@ -415,6 +493,7 @@ static void test_restart(const fs::path & work) {
     params.warmup = false;
     params.fit_params = false;
 
+    test_full_shared_cache_retry(params, work);
     save_completed_prefix(params);
     require_completion(first_token(params), prefix_tokens, base_token,
             "restart did not restore the exact shared prefix for a different suffix");
