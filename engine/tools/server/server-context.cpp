@@ -4371,23 +4371,32 @@ std::optional<json> server_routes::native_profile_alternative(const server_http_
     }
     const auto raw = json::parse(req.body);
     auto original = anthropic ? server_chat_convert_anthropic_to_oai(raw) : server_chat_convert_responses_to_chatcmpl(raw);
-    auto native = oaicompat_chat_params_parse(original, meta->chat_params, native_files);
-    if (!native_files.empty() || !meta->prompt_cache || data.contains("lora") ||
-            !json_value(data, "cache_prompt", params.cache_prompt)) {
-        return native;
+    const auto native = [&]() {
+        native_files.clear();
+        return oaicompat_chat_params_parse(original, meta->chat_params, native_files);
+    };
+    if (!meta->prompt_cache || data.contains("lora") || !json_value(data, "cache_prompt", params.cache_prompt)) {
+        return native();
     }
     const size_t hit = generating ? 0 : meta->prompt_cache->reusable_tokens(tokens, meta->cache_seq_rm_type);
     if (!generating && !hit) {
-        return native;
+        return native();
     }
-    const server_tokens plain(tokenize_chat_prompt(ctx_server.vocab, native), false);
+    // The comparison needs only the native token IDs. Compute native tool-group and conversation
+    // checkpoints only if the native layout is actually submitted to the queue.
+    auto preview = original;
+    auto comparison = oaicompat_chat_params_parse(preview, meta->chat_params, native_files, false);
+    if (!native_files.empty()) {
+        return native();
+    }
+    const server_tokens plain(tokenize_chat_prompt(ctx_server.vocab, comparison), false);
     if (short_on_space && plain.size() < tokens.size()) {
-        return native;
+        return native();
     }
     if (!generating) {
         const size_t plain_hit = meta->prompt_cache->reusable_tokens(plain, meta->cache_seq_rm_type);
         if (tokens.size() - hit >= plain.size() - plain_hit) {
-            return native;
+            return native();
         }
     }
     return std::nullopt;
@@ -4440,11 +4449,6 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             inputs.push_back(process_mtmd_prompt(ctx_server.mctx, prompt.get<std::string>(), files, spans));
         } else if (res_type != TASK_RESPONSE_TYPE_NONE && data.contains("chat_input_spans")) {
             inputs.emplace_back(tokenize_chat_prompt(ctx_server.vocab, data), false);
-            points = server_prompt_points_of(ctx_server.vocab, data, inputs.back().get_tokens());
-            if (points.n_shared > 0) {
-                n_conversation_prefix = server_prompt_prefix_tokens(ctx_server.vocab, data, inputs.back().get_tokens(),
-                        "conversation_prefix_chars");
-            }
         } else {
             // Everything else, including multimodal completions.
             inputs = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, prompt, true, true);
@@ -4454,6 +4458,14 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             std::vector<raw_buffer> original_files;
             if (auto native = native_profile_alternative(req, data, inputs.front(), res_type == TASK_RESPONSE_TYPE_ANTHROPIC, original_files)) {
                 return handle_completions_impl(req, type, *native, original_files, res_type, usage);
+            }
+        }
+
+        if (res_type != TASK_RESPONSE_TYPE_NONE && ctx_server.mctx == nullptr && data.contains("chat_input_spans")) {
+            points = server_prompt_points_of(ctx_server.vocab, data, inputs.front().get_tokens());
+            if (points.n_shared > 0) {
+                n_conversation_prefix = server_prompt_prefix_tokens(ctx_server.vocab, data, inputs.front().get_tokens(),
+                        "conversation_prefix_chars");
             }
         }
 

@@ -1330,7 +1330,7 @@ static std::vector<size_t> server_order_tools(json & tools, const std::vector<st
 json oaicompat_chat_params_parse(
     json & body, /* openai api json semantics */
     const server_chat_params & opt,
-    std::vector<raw_buffer> & out_files)
+    std::vector<raw_buffer> & out_files, bool cache_points)
 {
     json llama_params;
 
@@ -1630,7 +1630,7 @@ json oaicompat_chat_params_parse(
     // the context ends: where the user's words start, or the date that ends Claude's environment.
     // The user messages that follow them, up to the first reply, open the conversation: every later state of it
     // starts with them, which tells the prompt cache which of its states a new one replaces.
-    {
+    if (cache_points) {
         // the length of the first n messages rendered on their own, if that is a prefix of the prompt; 0 otherwise
         const auto prefix_chars = [&](size_t n) -> size_t {
             common_chat_templates_inputs prefix_inputs = inputs;
