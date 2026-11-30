@@ -1150,7 +1150,8 @@ std::list<server_prompt>::iterator server_prompt_cache::best_to_load(
         int64_t                            n_reuse_slot,
         common_context_seq_rm_type         seq_rm_type,
         const server_prompt_checkpoint  ** checkpoint,
-        int64_t                          * n_tokens) {
+        int64_t                          * n_tokens,
+        const std::vector<const server_prompt *> & refused) {
     auto it_best = states.end();
     const server_prompt_checkpoint * checkpoint_best = nullptr;
     int64_t n_tokens_best = -1;
@@ -1162,7 +1163,7 @@ std::list<server_prompt>::iterator server_prompt_cache::best_to_load(
 
         n_tokens_best = n_reuse_slot;
         for (auto it = states.begin(); it != states.end(); ++it) {
-            if (it->adapter_key != prompt.adapter_key) {
+            if (it->adapter_key != prompt.adapter_key || std::find(refused.begin(), refused.end(), &*it) != refused.end()) {
                 continue;
             }
             const server_prompt_checkpoint * checkpoint_cur = nullptr;
@@ -1183,7 +1184,7 @@ std::list<server_prompt>::iterator server_prompt_cache::best_to_load(
 
         // find the most similar cached prompt, that would also preserve the most context
         for (auto it = states.begin(); it != states.end(); ++it) {
-            if (it->adapter_key != prompt.adapter_key) {
+            if (it->adapter_key != prompt.adapter_key || std::find(refused.begin(), refused.end(), &*it) != refused.end()) {
                 continue;
             }
             const int lcp_cur = it->tokens.get_common_prefix(tokens_new);
@@ -1237,12 +1238,13 @@ bool server_prompt_cache::load(
     server_ssd_memory_change budget_changes(ctx);
     scan_prefix_dir();
 
+    std::vector<const server_prompt *> refused;
     // Discard stale candidates before touching the slot. If a native restore fails after starting to replace
     // the sequence, clear the slot before trying the next candidate.
     for (;;) {
         const server_prompt_checkpoint * checkpoint_best = nullptr;
         int64_t n_tokens_best = -1;
-        const auto it_best = best_to_load(prompt, tokens_new, n_reuse_slot, seq_rm_type, &checkpoint_best, &n_tokens_best);
+        const auto it_best = best_to_load(prompt, tokens_new, n_reuse_slot, seq_rm_type, &checkpoint_best, &n_tokens_best, refused);
         if (it_best == states.end()) {
             return true;
         }
@@ -1252,6 +1254,9 @@ bool server_prompt_cache::load(
         }
         if (result == take_result::stale_index) {
             continue;
+        }
+        if (result == take_result::resource_refused) {
+            refused.push_back(&*it_best);
         }
         llama_memory_seq_rm(llama_get_memory(ctx), id_slot, -1, -1);
         prompt.tokens.clear();
@@ -1298,7 +1303,12 @@ server_prompt_cache::take_result server_prompt_cache::take(
     SRV_WRN(" - found a better prompt%s%s: reuses %" PRId64 " tokens\n", checkpoint_best ? " checkpoint" : "",
             it_best->read_only ? " (prefix cache)" : "", n_tokens_best);
 
+    const auto refusals = llama_ssd_state_resource_refusals(ctx);
     if (!server_prompt_restore(entry, checkpoint_best, file.get(), ctx, id_slot)) {
+        if (llama_ssd_state_resource_refusals(ctx) != refusals) {
+            SRV_WRN("%s", "state memory refused; keeping the cached prompt for a later request\n");
+            return take_result::resource_refused;
+        }
         SRV_WRN("%s", "failed to restore the cached prompt\n");
         if (it_best->read_only) {
             ssd::platform::file_identity identity;

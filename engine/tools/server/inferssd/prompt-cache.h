@@ -492,8 +492,9 @@ private:
     // with the checkpoint it starts from (nullptr for its whole state) and the tokens it lets the slot skip
     std::list<server_prompt>::iterator best_to_load(const server_prompt & prompt, const server_tokens & tokens_new,
                                                     int64_t n_reuse_slot, common_context_seq_rm_type seq_rm_type,
-                                                    const server_prompt_checkpoint ** checkpoint, int64_t * n_tokens);
-    enum class take_result { restored, stale_index, restore_failed };
+                                                    const server_prompt_checkpoint ** checkpoint, int64_t * n_tokens,
+                                                    const std::vector<const server_prompt *> & refused = {});
+    enum class take_result { restored, stale_index, restore_failed, resource_refused };
     // A stale index has not changed the sequence. A failed restore may have overwritten it.
     take_result take(std::list<server_prompt>::iterator it_best, const server_prompt_checkpoint * checkpoint_best,
               int64_t n_tokens_best, server_prompt & prompt, llama_context * ctx, int32_t id_slot);

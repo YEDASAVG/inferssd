@@ -141,6 +141,22 @@ static void test_full_removal_keeps_exact_shorter_without_checkpoint() {
             "cache should retain both long and short prompts without a restorable prefix checkpoint");
 }
 
+static void test_memory_refusal_is_local_to_the_request() {
+    server_prompt_cache cache(0, 0);
+    auto a = make_prompt({ 1, 2, 3 });
+    auto b = make_prompt({ 1, 2, 3, 4, 5 });
+    auto request = make_prompt({ 1, 2, 3, 4, 5, 6 });
+    auto * shorter = server_prompt_cache_testing::alloc_metadata(cache, a, 8, COMMON_CONTEXT_SEQ_RM_TYPE_FULL);
+    auto * longer  = server_prompt_cache_testing::alloc_metadata(cache, b, 8, COMMON_CONTEXT_SEQ_RM_TYPE_FULL);
+    require(shorter && longer, "both recurrent checkpoints fit the cache index");
+    require(server_prompt_cache_testing::best_available(cache, request.tokens, {longer}) == 3,
+            "a shorter checkpoint can be tried after a resource refusal");
+    require(server_prompt_cache_testing::best_available(cache, request.tokens, {longer, shorter}) == 0,
+            "the request stops trying after exhausting its candidates");
+    require(server_prompt_cache_testing::best_available(cache, request.tokens, {}) == 5,
+            "a later request can restore the same longer checkpoint");
+}
+
 static void test_full_removal_reuses_longer_checkpoint_for_shorter_prompt() {
     server_prompt_cache cache(0, 0);
 
@@ -1068,6 +1084,7 @@ int main() {
     test_oaicompat_chat_streams_reasoning_delta();
     test_oaicompat_chat_final_contains_reasoning();
     test_full_removal_keeps_exact_shorter_without_checkpoint();
+    test_memory_refusal_is_local_to_the_request();
     test_full_removal_reuses_longer_checkpoint_for_shorter_prompt();
     test_full_removal_only_removes_obsolete_shorter_with_checkpoint();
 

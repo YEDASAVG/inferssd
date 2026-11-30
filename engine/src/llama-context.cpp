@@ -491,16 +491,20 @@ llama_context::llama_context(
         // needed them.
         if (memory) {
             memory->set_commit([this](size_t host_bytes, size_t device_bytes, bool restoring, const std::function<bool()> & allocate) {
+                const auto admit = [&](bool ok) {
+                    if (restoring && !ok) { ++n_state_resource_refusals; }
+                    return ok;
+                };
                 const auto grow = [&] {
                     return allocate() || (device_bytes && give_dense_layers(device_bytes) && allocate());
                 };
                 if (!cpu_sink_runtime) {
-                    return grow();
+                    return admit(grow());
                 }
                 auto granted = cpu_sink_runtime->primary().take_room(host_bytes, device_bytes);
                 if (!granted) {
                     LLAMA_LOG_ERROR("%s: no room for more KV cache: %s\n", __func__, granted.error.c_str());
-                    return false;
+                    return admit(false);
                 }
                 // A saved sequence is read before the request reserves its prefill workspace. Give its KV rows
                 // the same access to reclaimable VRAM that a cold prefill gets. Leave a pending graph's phase open.
@@ -518,7 +522,7 @@ llama_context::llama_context(
                 }
                 if ((reserve_restore && !cpu_sink_runtime->phase_complete(false)) || !allocated) {
                     granted.value.cancel();
-                    return false;
+                    return admit(false);
                 }
                 granted.value.commit();
                 return true;
@@ -4786,6 +4790,10 @@ double llama_ssd_sink_time_us(const llama_context * ctx) {
     catch (const std::exception & failure) { LLAMA_LOG_ERROR("SSD sink time failed: %s\n", failure.what()); }
     catch (...) { LLAMA_LOG_ERROR("SSD sink time failed\n"); }
     return 0.0;
+}
+
+uint64_t llama_ssd_state_resource_refusals(const llama_context * ctx) {
+    return ctx->state_resource_refusals();
 }
 
 uint32_t llama_n_rs_seq(const llama_context * ctx) {
