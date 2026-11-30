@@ -375,7 +375,12 @@ def test_tool_layout_options_in_multivariant_catalog(publisher, tmp_path, monkey
     entries_path.write_text(json.dumps([item, dict(item, file="other.prompt")]))
     monkeypatch.setattr(publisher, "call", lambda *_args: (404, b""))
     profile_path = tmp_path / "profile.json"
-    for options in ({}, {"canonical_tool_order": False}, {"canonical_tool_order": True}):
+    for options in (
+        {},
+        {"canonical_tool_order": False},
+        {"canonical_tool_order": True, "compact_tool_schemas": False},
+        {"canonical_tool_order": True, "compact_tool_schemas": True},
+    ):
         if app == "claude-desktop" and options:
             options["portable_tool_paths"] = options["canonical_tool_order"]
         profile_path.write_text(json.dumps({**profile, **options, "unreviewed": "drop"}))
@@ -387,6 +392,7 @@ def test_tool_layout_options_in_multivariant_catalog(publisher, tmp_path, monkey
         assert [row[field] for row in catalog["files"]] == [{**profile, **options}] * 2
     monkeypatch.setattr(publisher, "call", lambda *_args: pytest.fail("unexpected request"))
     invalid = [("canonical_tool_order", value) for value in (1, "false", None)]
+    invalid.extend(("compact_tool_schemas", value) for value in (1, "true", None))
     invalid.append(("portable_tool_paths", 1 if app == "claude-desktop" else False))
     for field, value in invalid:
         profile_path.write_text(json.dumps({**profile, field: value}))

@@ -102,7 +102,7 @@ def legacy_prefixes(engine: str) -> frozenset[tuple[int, str]]:
 
 def tool_layout_options(path: Path, profile: dict, app: str) -> dict:
     options = {}
-    for field in ("canonical_tool_order", "portable_tool_paths"):
+    for field in ("canonical_tool_order", "portable_tool_paths", "compact_tool_schemas"):
         if field in profile:
             if type(profile[field]) is not bool or (field == "portable_tool_paths" and app != "claude-desktop"):
                 fail(f"{path}: invalid {field} for {app}")
