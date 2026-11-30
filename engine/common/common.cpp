@@ -1152,7 +1152,8 @@ common_init_result::common_init_result(common_params & params) :
             params.tensor_split,
             params.tensor_buft_overrides.data(),
             params.fit_params_target.data(),
-            params.fit_params_min_ctx,
+            // An owned SSD context fits KV residency after placement and keeps its logical size.
+            cparams.ssd_options && cparams.n_seq_max == 1 ? UINT32_MAX : params.fit_params_min_ctx,
             params.verbosity >= 4 ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
     }
 

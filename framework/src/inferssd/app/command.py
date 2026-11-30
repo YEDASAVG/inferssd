@@ -14,7 +14,7 @@ from inferssd.app.hub import download, selection
 from inferssd.configuration.settings import host_platform, schema
 from inferssd.launch import typed_command
 from inferssd.launch.resources import data_directory, installed_resources, read_resources
-from inferssd.launch.typed import LOOPBACK, connect_host, listen_host
+from inferssd.launch.typed import CONTEXT_HELP, LOOPBACK, connect_host, listen_host
 from inferssd.platform.captured_command import run_captured
 from inferssd.platform.windows import win32
 
@@ -59,12 +59,7 @@ def add_commands(commands: argparse._SubParsersAction[argparse.ArgumentParser]) 
             )
         typed_command.gpu_options(parser)
         parser.add_argument("--port", type=int, default=8080)
-        parser.add_argument(
-            "--context",
-            type=int,
-            help="context in tokens (default: the largest multiple of 8192, up to the model's "
-            "trained context, that memory holds when full)",
-        )
+        parser.add_argument("--context", type=int, help=CONTEXT_HELP)
         parser.add_argument(
             "--settings", type=Path, help="typed settings file (see docs/configuration.md)"
         )

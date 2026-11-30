@@ -476,7 +476,6 @@ static ggml_backend_buffer_type_t ggml_backend_cpu_device_get_buffer_type(ggml_b
     GGML_UNUSED(dev);
 }
 
-#if !defined(_WIN32)
 // A growable host buffer (ggml_backend_dev_buffer_type_growable): its whole address range is reserved at once and
 // holds memory for the pages written; ggml_backend_buffer_set_committed gives back the pages past a prefix, which read
 // zero again. Nothing in it moves.
@@ -487,9 +486,16 @@ struct ggml_backend_cpu_growable {
 };
 
 static size_t ggml_backend_cpu_growable_page() {
+#if defined(_WIN32)
+    SYSTEM_INFO info;
+    GetSystemInfo(&info);
+    return info.dwPageSize;
+#else
     return (size_t) sysconf(_SC_PAGESIZE);
+#endif
 }
 
+#if !defined(_WIN32)
 static void * ggml_backend_cpu_growable_map(void * at, size_t size) {
     int flags = MAP_PRIVATE | MAP_ANONYMOUS | (at ? MAP_FIXED : 0);
 #ifdef MAP_NORESERVE
@@ -498,10 +504,15 @@ static void * ggml_backend_cpu_growable_map(void * at, size_t size) {
     void * data = mmap(at, size, PROT_READ | PROT_WRITE, flags, -1, 0);
     return data == MAP_FAILED ? nullptr : data;
 }
+#endif
 
 static void ggml_backend_cpu_growable_free_buffer(ggml_backend_buffer_t buffer) {
     auto * ctx = (ggml_backend_cpu_growable *) buffer->context;
+#if defined(_WIN32)
+    VirtualFree(ctx->data, 0, MEM_RELEASE);
+#else
     munmap(ctx->data, ctx->reserved);
+#endif
     delete ctx;
 }
 
@@ -561,7 +572,11 @@ static ggml_backend_buffer_t ggml_backend_cpu_growable_type_alloc_buffer(ggml_ba
     const size_t page = ggml_backend_cpu_growable_page();
     auto * ctx = new ggml_backend_cpu_growable;
     ctx->reserved = std::max(page, (size + page - 1)/page*page);
+#if defined(_WIN32)
+    ctx->data = VirtualAlloc(nullptr, ctx->reserved, MEM_RESERVE, PAGE_READWRITE);
+#else
     ctx->data = ggml_backend_cpu_growable_map(nullptr, ctx->reserved);
+#endif
     if (!ctx->data) {
         GGML_LOG_ERROR("%s: reserving %.2f MiB of addresses failed\n", __func__, size/1024.0/1024.0);
         delete ctx;
@@ -607,11 +622,22 @@ static bool ggml_backend_cpu_buffer_set_committed(ggml_backend_buffer_t buffer, 
     auto * ctx = (ggml_backend_cpu_growable *) buffer->context;
     const size_t page = ggml_backend_cpu_growable_page();
     const size_t target = std::min(ctx->reserved, (bytes + page - 1)/page*page);
+#if defined(_WIN32)
+    auto * data = static_cast<char *>(ctx->data);
+    if (target > ctx->committed &&
+            !VirtualAlloc(data + ctx->committed, target - ctx->committed, MEM_COMMIT, PAGE_READWRITE)) {
+        return false;
+    }
+    if (target < ctx->committed && !VirtualFree(data + target, ctx->committed - target, MEM_DECOMMIT)) {
+        return false;
+    }
+#else
     if (target < ctx->committed &&
             !ggml_backend_cpu_growable_map((char *) ctx->data + target, ctx->committed - target)) {
         return false;
     }
-    ctx->committed = target; // a larger prefix takes its pages as they are written
+#endif
+    ctx->committed = target;
     return true;
 }
 
@@ -620,7 +646,6 @@ static size_t ggml_backend_cpu_buffer_get_committed(ggml_backend_buffer_t buffer
     return buffer->iface.free_buffer == ggml_backend_cpu_growable_free_buffer ?
         ((ggml_backend_cpu_growable *) buffer->context)->committed : ggml_backend_buffer_get_size(buffer);
 }
-#endif
 
 static ggml_backend_buffer_t ggml_backend_cpu_device_buffer_from_host_ptr(ggml_backend_dev_t dev, void * ptr, size_t size, size_t max_tensor_size) {
     return ggml_backend_cpu_buffer_from_ptr(ptr, size);
@@ -948,7 +973,6 @@ static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const ch
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_cpu_get_features;
     }
-#if !defined(_WIN32)
     if (strcmp(name, "ggml_backend_dev_buffer_type_growable") == 0) {
         return (void *)ggml_backend_cpu_device_buffer_type_growable;
     }
@@ -958,7 +982,6 @@ static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const ch
     if (strcmp(name, "ggml_backend_buffer_get_committed") == 0) {
         return (void *)ggml_backend_cpu_buffer_get_committed;
     }
-#endif
     if (strcmp(name, "ggml_backend_set_abort_callback") == 0) {
         return (void *)ggml_backend_cpu_set_abort_callback;
     }

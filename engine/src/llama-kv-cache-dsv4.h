@@ -166,6 +166,10 @@ public:
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
 
     void set_commit(const commit_cb & commit) override;
+    bool set_kv_spill(const std::string & directory, uint32_t resident,
+                      const std::function<void(bool)> & synchronize) override;
+    std::map<ggml_backend_dev_t, size_t> kv_stage_bytes() const override;
+    bool can_spill() const override;
     bool cells_short(uint32_t n_tokens) const override;
     bool reserve_cells(uint32_t n_tokens) override;
     bool fit_cells(uint32_t n_tokens) override;

@@ -10,6 +10,7 @@
 
 // TODO: replace with #include "llama-ext.h" in the future
 #include "../src/llama-arch.h"
+#include "../src/llama-memory.h"
 #include "../src/llama-model.h"
 #include "../src/llama-model-loader.h"
 #include "../src/ssd/dense-homes.h"
@@ -1969,6 +1970,61 @@ static int test_engram_layouts(const size_t seed, const ggml_log_level log_level
     return ok && readers == 0 ? 0 : 1;
 }
 
+static void test_default_ssd_context(size_t seed) {
+    namespace fs = std::filesystem;
+    struct run_directory {
+        fs::path path;
+        ~run_directory() {
+            std::error_code ignored;
+            fs::remove_all(path, ignored);
+        }
+    } run;
+    std::random_device entropy;
+    do {
+        run.path = fs::temp_directory_path() / ("test-default-ssd-context-" + std::to_string(entropy()));
+    } while (!fs::create_directory(run.path));
+
+    struct fixture_case { llm_arch arch; uint32_t trained; uint32_t reserve; };
+    for (const auto & [arch, trained, reserve] : {fixture_case{LLM_ARCH_LLAMA, 131072, 8193},
+            fixture_case{LLM_ARCH_LLAMA, 524288, 8193}, fixture_case{LLM_ARCH_QWEN35MOE, 262144, 8193},
+            fixture_case{LLM_ARCH_DEEPSEEK41, 524288, 65536}}) {
+        auto fixture = get_gguf_ctx(arch, moe_mandatory(arch), trained);
+        auto model_params = llama_model_default_params();
+        model_params.n_gpu_layers = 0;
+        model_params.progress_callback = silent_model_load_progress;
+        llama_model_ptr model(llama_model_init_from_user(fixture.get(), set_tensor_data, &seed, model_params));
+        if (!model) { throw std::runtime_error("failed to create context test model"); }
+
+        char error[512] = {};
+        const auto telemetry = (run.path / (std::string(llm_arch_name(arch)) + "-" + std::to_string(trained) + ".jsonl")).u8string();
+        std::unique_ptr<llama_ssd_options, decltype(&llama_ssd_options_free)> options(
+            llama_ssd_options_create(nullptr, nullptr, 0, telemetry.c_str(), error, sizeof(error)),
+            llama_ssd_options_free);
+        if (!options) { throw std::runtime_error(error); }
+        auto params = llama_context_default_params();
+        params.n_ctx = 0;
+        params.n_batch = 256;
+        params.n_ubatch = 256;
+        params.n_threads = 1;
+        params.n_threads_batch = 1;
+        params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        params.ssd_options = options.get();
+        llama_context_ptr context(llama_init_from_model(model.get(), params));
+        const uint32_t expected = std::min(trained, 262144u);
+        if (!context || llama_n_ctx_seq(context.get()) != expected) {
+            throw std::runtime_error("automatic SSD context differs from the model's capped window");
+        }
+
+        auto * cache = llama_get_memory(context.get());
+        cache->set_commit([](size_t host, size_t device, const std::function<bool()> & allocate) {
+            return host == 0 && device == 0 && allocate();
+        });
+        if (!cache->reserve_cells(reserve) || llama_n_ctx_seq(context.get()) != expected) {
+            throw std::runtime_error("the automatic context did not spill when resident KV growth was refused");
+        }
+    }
+}
+
 int main(int argc, char ** argv) {
     // FIXME these tests are disabled in the CI for macOS-latest-cmake-arm64 because they are segfaulting
     common_init();
@@ -1982,6 +2038,7 @@ int main(int argc, char ** argv) {
     bool nextn = false;
     bool engram_layouts = false;
     bool dense_ssd = false;
+    bool default_ssd_context = false;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--kv-grow") == 0) {
@@ -1998,6 +2055,10 @@ int main(int argc, char ** argv) {
         }
         if (strcmp(argv[i], "--dense-ssd") == 0) {
             dense_ssd = true;
+            continue;
+        }
+        if (strcmp(argv[i], "--default-ssd-context") == 0) {
+            default_ssd_context = true;
             continue;
         }
         if (strcmp(argv[i], "-a") == 0 || strcmp(argv[i], "--arch") == 0) {
@@ -2051,6 +2112,10 @@ int main(int argc, char ** argv) {
         }
         if (dense_ssd) {
             return test_dense_ssd(seed, log_level);
+        }
+        if (default_ssd_context) {
+            test_default_ssd_context(seed);
+            return 0;
         }
         return test_backends(arch, seed, log_level);
     } catch (const std::exception & err) {

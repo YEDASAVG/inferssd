@@ -64,7 +64,8 @@ def test_version_names_the_build_the_installer_recorded(capsys, monkeypatch, tmp
         "branch": "main",
         "label": "261106.202.03af979",
         "capabilities": {
-            "model_profiles": ["dsv", "muse", "kimi-k3", "qwen4exp", "qwen35moe", "gemma4"]
+            "model_profiles": ["dsv", "muse", "kimi-k3", "qwen4exp", "qwen35moe", "gemma4"],
+            "fixed_context_default": True,
         },
     }
 

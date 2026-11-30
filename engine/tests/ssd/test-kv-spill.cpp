@@ -91,9 +91,8 @@ int main() {
     llama_kv_cache kv(model, GGML_TYPE_F32, GGML_TYPE_F32, /*v_trans*/ false, /*offload*/ false, /*unified*/ true, size,
         /*n_seq_max*/ 1, /*n_pad*/ 1, /*n_swa*/ 0, LLAMA_SWA_TYPE_NONE, {}, {}, "", grow);
     if (!kv.can_spill()) {
-        // the CPU on Windows has no growable buffers: the cache holds every cell from the start and never spills
-        std::printf("kv_spill: skipped, the CPU's cache does not grow here\n");
-        return 0;
+        std::fprintf(stderr, "FAIL: the CPU's KV cache cannot spill\n");
+        return 1;
     }
 
     std::error_code error;

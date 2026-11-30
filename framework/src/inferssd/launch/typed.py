@@ -197,10 +197,9 @@ def connect_host(host: str) -> str:
     return LOOPBACK if host == "0.0.0.0" else host
 
 
-# A context left unset: 0, which the engine resolves to the largest multiple of 8192 up to the
-# model's trained context whose KV cache fits memory when full (it holds memory only for the
-# cells in use).
+# A context left unset: 0, resolved by the engine within the model's trained window.
 AUTO_CONTEXT = 0
+CONTEXT_HELP = "context in tokens (default: up to 262144, within the model's trained context)"
 # One pass a prompt with the context unset: a batch the engine bounds by the context it chose.
 ONE_PASS_BATCH = 1 << 20
 BATCH = 512

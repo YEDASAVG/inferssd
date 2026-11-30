@@ -469,7 +469,7 @@ void llama_kv_cache::set_commit(const commit_cb & cb) {
 
 bool llama_kv_cache::set_kv_spill(const std::string & directory, uint32_t resident,
                                   const std::function<void(bool)> & synchronize) {
-    if (resident >= size_max || layers.empty()) {
+    if (layers.empty() || (n_grow == 0 && resident >= size_max)) {
         return true;
     }
     if (n_grow == 0 || resident < get_size()) {
@@ -649,9 +649,15 @@ bool llama_kv_cache::grow_cells(uint32_t n) {
     };
 
     if (!(commit && !spill ? commit(host, device, allocate) : allocate())) {
-        LLAMA_LOG_ERROR("%s: no memory for %u cells of %u (%.1f MiB host, %.1f MiB device more)\n", __func__,
-                n, size_max, host/1024.0/1024.0, device/1024.0/1024.0);
-        return false;
+        if (spill || spill_directory.empty() || !spill_cells(n_old)) {
+            LLAMA_LOG_ERROR("%s: no memory for %u cells of %u (%.1f MiB host, %.1f MiB device more)\n", __func__,
+                    n, size_max, host/1024.0/1024.0, device/1024.0/1024.0);
+            return false;
+        }
+        // Growth after a spill needs only cell metadata. Keep this smaller resident limit for
+        // future requests so a trim cannot immediately restore beyond the available memory.
+        resident_cells = n_old;
+        host = device = 0;
     }
 
     if (!layers.empty()) {

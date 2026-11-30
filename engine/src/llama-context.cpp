@@ -12,6 +12,7 @@
 #include "ggml-ssd/gpu/shared-memory.h"
 #include "ggml-ssd/platform/file.h"
 #include "llama-io.h"
+#include "llama-kv-cache.h"
 #include "llama-memory.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
@@ -40,6 +41,7 @@
 namespace {
 
 static std::atomic<uint64_t> ssd_cpu_sink_context_epoch { 1 };
+constexpr uint32_t ssd_default_context_limit = 262144;
 
 }
 
@@ -96,7 +98,36 @@ llama_context::llama_context(
     embd_layer_inp.resize(hparams.n_layer + 1);
     cparams.ctx_other = nullptr;
 
-    cparams.n_ctx            = params.n_ctx           == 0    ? hparams.n_ctx_train           : params.n_ctx;
+    const bool automatic_ssd_context = params.n_ctx == 0 && ssd_runtime && cparams.n_seq_max == 1;
+    cparams.n_ctx = params.n_ctx ? params.n_ctx : hparams.n_ctx_train;
+    if (automatic_ssd_context) {
+        cparams.n_ctx = std::min(cparams.n_ctx, ssd_default_context_limit);
+    }
+    std::string spill_directory;
+    if (ssd_runtime) {
+        const auto * paths = ssd_runtime->settings.paths("kv.spill_directory");
+        if (paths && !paths->empty()) {
+            if (paths->size() != 1 || cparams.n_seq_max != 1) {
+                throw std::invalid_argument("kv.spill_directory requires one directory and one sequence");
+            }
+            spill_directory = paths->front();
+        } else if (automatic_ssd_context && !params.ssd_options->telemetry_file.empty() &&
+                ssd_runtime->settings.find("kv.spill_directory")->origin == "default") {
+            // Owned launches put telemetry in the run directory. A probe and its live server can
+            // use the same settings, because neither needs to embed this per-run path in them.
+            spill_directory = std::filesystem::u8path(params.ssd_options->telemetry_file).parent_path().u8string();
+        }
+    }
+    if (automatic_ssd_context && !hparams.vocab_only && cparams.n_ctx > llama_kv_cache::n_grow_default &&
+            !spill_directory.empty() && cparams.offload_kqv) {
+        for (uint32_t il = 0; il < hparams.n_layer_all(); ++il) {
+            if (hparams.has_kv(il) && !llama_kv_growable_buft(model.dev_layer(il))) {
+                LLAMA_LOG_INFO("%s: using host KV buffers for SSD spill on a device without growable buffers\n", __func__);
+                cparams.offload_kqv = false;
+                break;
+            }
+        }
+    }
     // A sequence's context past the trained one holds positions the model has not seen, and its cache memory is
     // wasted, unless the RoPE is scaled to stretch the trained context. Sequences with caches of their own hold one
     // each; sequences that share a cache (kv_unified) may hold it between them, and theirs is left as asked.
@@ -425,16 +456,7 @@ llama_context::llama_context(
         }
     }
 
-    std::string spill_directory;
     uint32_t resident_cells = 0;
-    if (ssd_runtime) {
-        if (const auto * paths = ssd_runtime->settings.paths("kv.spill_directory"); paths && !paths->empty()) {
-            if (paths->size() != 1 || cparams.n_seq_max != 1) {
-                throw std::invalid_argument("kv.spill_directory requires one directory and one sequence");
-            }
-            spill_directory = paths->front();
-        }
-    }
 
     // init the memory module
     if (!hparams.vocab_only) {
@@ -444,22 +466,15 @@ llama_context::llama_context(
             /*.swa_full =*/ params.swa_full,
         };
 
-        // n_ctx 0 in an SSD context: the largest context whose KV cache fits memory when full, with routed experts or
-        // without (the expert caches and the layers a GPU holds give it room as it grows)
-        // With kv.spill_directory the context is fitted too, and a context the SSD lets the cache grow to is taken in
-        // place of an explicit one; without a spill (a cache that cannot spill, or no room on the SSD) an explicit
-        // context stays as given.
-        const bool fit_requested = params.n_ctx == 0 && ssd_runtime && cparams.n_seq_max == 1;
-        if (fit_requested || !spill_directory.empty()) {
-            const uint32_t fitted = fit_context(params_mem, spill_directory, resident_cells);
-            if (fitted && fitted < cparams.n_ctx && (fit_requested || resident_cells)) {
-                cparams.n_ctx = cparams.n_ctx_seq = fitted;
-                cparams.n_batch = cparams.causal_attn ? std::min(cparams.n_ctx, params.n_batch) : params.n_batch;
-                cparams.n_ubatch = std::min(cparams.n_batch, params.n_ubatch == 0 ? params.n_batch : params.n_ubatch);
-                if (cpu_prefill_actual_shape_enabled) { cpu_prefill_configured_ubatch = cparams.n_ubatch; }
+        // The fit decides where the KV lives. The logical context is set before sizing any buffers.
+        if (!hparams.no_alloc && !spill_directory.empty()) {
+            bool staging_needs_host = false;
+            resident_cells = fit_context_residency(params_mem, staging_needs_host);
+            if (automatic_ssd_context && cparams.offload_kqv && staging_needs_host) {
+                LLAMA_LOG_INFO("%s: using host KV buffers because the device cannot stage the full SSD window\n", __func__);
+                cparams.offload_kqv = false;
+                resident_cells = fit_context_residency(params_mem, staging_needs_host);
             }
-            LLAMA_LOG_INFO("%s: n_ctx = %u, what memory holds of the trained %u (n_batch = %u, n_ubatch = %u)\n",
-                    __func__, cparams.n_ctx, hparams.n_ctx_train, cparams.n_batch, cparams.n_ubatch);
         }
 
         memory.reset(model.create_memory(params_mem, cparams));
@@ -739,8 +754,8 @@ llama_memory_context_ptr llama_context::memory_init_reserve() {
 // The KV cache memory of a context of n cells, by buffer type: the memory module built as a model loaded with no_alloc
 // builds it, its tensors sized and no memory taken.
 static std::map<ggml_backend_buffer_type_t, size_t> llama_memory_size(const llama_model & model,
-        const llama_memory_params & params_mem, llama_cparams cparams, uint32_t n, bool * can_grow = nullptr,
-        std::map<ggml_backend_dev_t, size_t> * staging = nullptr, bool * can_spill = nullptr) {
+        const llama_memory_params & params_mem, llama_cparams cparams, uint32_t n, bool * can_spill = nullptr,
+        std::map<ggml_backend_dev_t, size_t> * staging = nullptr) {
     cparams.n_ctx = cparams.n_ctx_seq = n;
     cparams.n_batch = std::min(cparams.n_batch, n);
     cparams.n_ubatch = std::min(cparams.n_ubatch, n);
@@ -754,14 +769,11 @@ static std::map<ggml_backend_buffer_type_t, size_t> llama_memory_size(const llam
         if (memory) {
             sizes = memory->memory_breakdown();
         }
-        if (can_grow) {
-            *can_grow = memory && memory->get_can_grow();
+        if (can_spill) {
+            *can_spill = memory && memory->can_spill();
         }
         if (staging && memory) {
             *staging = memory->kv_stage_bytes();
-        }
-        if (can_spill) {
-            *can_spill = memory && memory->can_spill();
         }
     } catch (...) {
         hparams.no_alloc = no_alloc;
@@ -771,23 +783,26 @@ static std::map<ggml_backend_buffer_type_t, size_t> llama_memory_size(const llam
     return sizes;
 }
 
-uint32_t llama_context::fit_context(const llama_memory_params & params_mem, const std::string & spill_directory,
-                                    uint32_t & resident_cells) const {
-    constexpr uint32_t step = 8192;
-    const uint32_t n_train = model.hparams.n_ctx_train;
-    if (n_train <= step || !ssd_runtime || !ssd_runtime->host) {
+uint32_t llama_context::fit_context_residency(const llama_memory_params & params_mem, bool & staging_needs_host) const {
+    constexpr uint32_t step = llama_kv_cache::n_grow_default;
+    const uint32_t target = cparams.n_ctx_seq;
+    staging_needs_host = false;
+    if (target <= step) {
         return 0;
     }
     std::map<ggml_backend_buffer_type_t, size_t> small, large;
     std::map<ggml_backend_dev_t, size_t> staging;
-    bool can_grow = false, can_spill = false;
+    bool can_spill = false;
     try {
+        large = llama_memory_size(model, params_mem, cparams, target, &can_spill, &staging);
+        if (!can_spill) {
+            LLAMA_LOG_INFO("%s: this KV cache uses resident memory\n", __func__);
+            return 0;
+        }
         small = llama_memory_size(model, params_mem, cparams, step);
-        large = llama_memory_size(model, params_mem, cparams, n_train, &can_grow,
-                spill_directory.empty() ? nullptr : &staging, &can_spill);
     } catch (const std::exception & error) {
-        LLAMA_LOG_WARN("%s: cannot size the KV cache: %s\n", __func__, error.what());
-        return 0;
+        LLAMA_LOG_WARN("%s: cannot estimate KV residency: %s\n", __func__, error.what());
+        return can_spill ? step : 0;
     }
     // The room the expert caches would otherwise take: host memory (with a device's that is the host's) as the host
     // arbiter measures it, and each device's free memory less vram.reserve_mib. A device that shares the host's memory
@@ -795,7 +810,7 @@ uint32_t llama_context::fit_context(const llama_memory_params & params_mem, cons
     const auto measured = ssd_runtime->host->measure(0);
     if (!measured) {
         LLAMA_LOG_WARN("%s: cannot measure host memory: %s\n", __func__, measured.error.c_str());
-        return 0;
+        return step;
     }
     const auto * reserve_mib = ssd_runtime->settings.integer("vram.reserve_mib");
     const uint64_t reserve = reserve_mib ? uint64_t(*reserve_mib) << 20 : 0;
@@ -812,7 +827,7 @@ uint32_t llama_context::fit_context(const llama_memory_params & params_mem, cons
     std::map<ggml_backend_dev_t, term> devices;
     for (const auto & [buft, bytes] : large) {
         const double at_small = small.count(buft) ? double(small.at(buft)) : 0.0;
-        const double cell = (double(bytes) - at_small) / double(n_train - step);
+        const double cell = (double(bytes) - at_small) / double(target - step);
         ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
         const bool device = dev && !ggml_backend_buft_is_host(buft);
         const bool shared = device && ssd::gpu::shares_host_memory(dev);
@@ -844,66 +859,25 @@ uint32_t llama_context::fit_context(const llama_memory_params & params_mem, cons
         }
         return true;
     };
-    // A cache that cannot allocate its cells as they are used (a device without growable buffers; a transposed V)
-    // holds all of them from the start, taking memory the expert caches would use before any conversation needs it:
-    // it holds no more than most conversations reach.
-    constexpr uint32_t n_allocated_at_once = 32768;
-    uint32_t n = can_grow ? n_train - n_train % step : std::min(n_train - n_train % step, n_allocated_at_once);
+    // Arm spill even if the full cache fits at load. An allocation can be refused later as other
+    // processes consume memory or an expert tier refills.
+    uint32_t n = fits(target) ? target : target / step * step;
     while (n > step && !fits(n)) {
         n -= step;
     }
-    if (!can_grow) {
-        LLAMA_LOG_INFO("%s: the KV cache allocates every cell at once: at most %u cells\n", __func__, n_allocated_at_once);
-    }
-    LLAMA_LOG_INFO("%s: %u cells of the trained %u fit: host %.0f + %.4f MiB a cell in %.0f MiB",
-            __func__, n, n_train, host.fixed/1048576.0, host.cell/1048576.0, host.room/1048576.0);
-    for (const auto & device : devices) {
-        LLAMA_LOG_CONT(", %s %.0f + %.4f MiB a cell in %.0f MiB", ggml_backend_dev_name(device.first),
-                device.second.fixed/1048576.0, device.second.cell/1048576.0, device.second.room/1048576.0);
-    }
-    LLAMA_LOG_CONT("\n");
-    if (!spill_directory.empty() && !can_spill) {
-        // a memory whose cells cannot move to the SSD (DeepSeek-V4.1's compressed caches) keeps the context that fits
-        LLAMA_LOG_INFO("%s: this model's KV cache cannot spill to kv.spill_directory; the context fits memory\n", __func__);
-    }
-    if (!spill_directory.empty() && can_grow && can_spill && fits(n)) {
-        const auto path = std::filesystem::u8path(spill_directory);
-        std::error_code error;
-        const auto disk = std::filesystem::space(path, error);
-        if (error || !std::filesystem::is_directory(path, error)) {
-            throw std::invalid_argument("kv.spill_directory must be an existing local SSD directory");
+    if (n < target && !staging.empty()) {
+        // A device needs a layer of spilled KV and a row of the decode mask. Use the host for
+        // KV/attention if staging that window would exceed the device or shared-memory budget.
+        const double mask = double(target)*sizeof(float);
+        double shared_scratch = mask;
+        for (const auto & [dev, bytes] : staging) {
+            const double scratch = double(bytes) + mask;
+            staging_needs_host |= scratch > device_room(dev);
+            if (ssd::gpu::shares_host_memory(dev)) { shared_scratch += scratch; }
         }
-        double small_bytes = 0;
-        double large_bytes = 0;
-        for (const auto & [buft, bytes] : large) {
-            large_bytes += bytes;
-            if (small.count(buft)) { small_bytes += small.at(buft); }
-        }
-        // The layer staging only exists after the resident buffers are released: leave its room before admitting a
-        // context, with a token's row of the mask over every cell (decode's). A prompt's ubatch, and with it the rows of
-        // its mask, is sized to the room its graph finds (prefill_refit), as without a spill; budgeting the configured
-        // ubatch here (a whole context in one pass) would admit no spill at all.
-        const auto spill_fits = [&](uint32_t logical) {
-            const double mask = double(logical)*sizeof(float);
-            double host_scratch = mask;
-            for (const auto & [dev, bytes] : staging) {
-                const double layer = double(bytes)*logical/n_train;
-                if (layer + mask > device_room(dev)) { return false; }
-                if (ssd::gpu::shares_host_memory(dev)) { host_scratch += layer + mask; }
-            }
-            const double backing = small_bytes + (large_bytes - small_bytes)*(logical - step)/(n_train - step);
-            return host_scratch <= host.room && backing <= double(disk.available);
-        };
-        uint32_t logical = std::min(cparams.n_ctx, n_train);
-        while (logical > n && !spill_fits(logical)) {
-            logical = logical > step ? logical - step : 0;
-        }
-        if (logical > n) {
-            resident_cells = n;
-            LLAMA_LOG_INFO("%s: %u logical cells, %u resident cells before SSD KV spill\n", __func__, logical, n);
-            return logical;
-        }
+        staging_needs_host |= shared_scratch > host.room;
     }
+    LLAMA_LOG_INFO("%s: %u logical cells, up to %u resident cells before SSD KV spill\n", __func__, target, n);
     return n;
 }
 
@@ -1080,12 +1054,12 @@ void llama_context::sched_reserve() {
             // TODO: instead of the tensor names, use a map to keep track of which (FA) tensors belong to which layer
             GGML_ASSERT(strncmp(n->name, LLAMA_TENSOR_NAME_FATTN "-", prefix_len) == 0);
             const int il = std::stoi(n->name + prefix_len);
-            ggml_backend_dev_t device_kv = model.dev_layer(il);
+            ggml_backend_dev_t device_kv = cparams.offload_kqv ? model.dev_layer(il) :
+                ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
             if (device_fa != device_kv) {
                 LLAMA_LOG_WARN("%s: layer %d is assigned to device %s but the Flash Attention tensor "
                         "is assigned to device %s (usually due to missing support)\n",
                         __func__, il, ggml_backend_dev_name(device_kv), ggml_backend_dev_name(device_fa));
-                // FIXME: fa_device_mismatch logic is wrong for --no-kv-offload, but this is broken anyways
                 fa_device_mismatch = true;
                 break;
             }

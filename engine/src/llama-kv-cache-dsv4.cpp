@@ -1402,6 +1402,31 @@ void llama_kv_cache_dsv4::set_commit(const commit_cb & commit) {
     kv_lid->set_commit(commit);
 }
 
+bool llama_kv_cache_dsv4::set_kv_spill(const std::string & directory, uint32_t resident,
+        const std::function<void(bool)> & synchronize) {
+    const auto compressed_resident = [&](uint32_t ratio) {
+        return std::max(llama_kv_cache::n_grow_default, dsv4_comp_size(resident, ratio) + 1);
+    };
+    const uint32_t csa = compressed_resident(ratio_kv);
+    const uint32_t hca = compressed_resident(hca_state->get_ratio());
+    return kv_raw->set_kv_spill(directory, resident, synchronize) &&
+        kv_csa->set_kv_spill(directory, csa, synchronize) &&
+        kv_lid->set_kv_spill(directory, csa, synchronize) &&
+        kv_hca->set_kv_spill(directory, hca, synchronize);
+}
+
+bool llama_kv_cache_dsv4::can_spill() const {
+    return kv_raw->can_spill() && kv_csa->can_spill() && kv_lid->can_spill() && kv_hca->can_spill();
+}
+
+std::map<ggml_backend_dev_t, size_t> llama_kv_cache_dsv4::kv_stage_bytes() const {
+    auto result = kv_raw->kv_stage_bytes();
+    for (const auto * cache : {kv_csa.get(), kv_lid.get(), kv_hca.get()}) {
+        for (const auto & [device, bytes] : cache->kv_stage_bytes()) { result[device] += bytes; }
+    }
+    return result;
+}
+
 // The rows for the positions the sequences reach with n_tokens more tokens, rounded as the raw cache rounds its cells,
 // and one past them: a plan parks the rows of padding blocks in a stream's last cell (dsv4_build_comp_plan).
 uint32_t llama_kv_cache_dsv4::comp_cells(uint32_t n_tokens, uint32_t ratio) const {

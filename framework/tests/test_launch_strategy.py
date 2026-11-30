@@ -144,7 +144,7 @@ def test_recorded_strategy_fills_what_the_user_left_unset(tmp_path):
     assert receipt["chosen"]["threads"] == {"decode": 61, "batch": 60}
     assert receipt["chosen"]["server_args"] == ["--ctx-checkpoints", "1"]
     assert any(note.startswith("prefill: one pass a prompt") for note in receipt["notes"])
-    # The context is the engine's: the largest that fits memory (0); one pass, as large as it.
+    # Auto context (0) leaves the capped window to the engine; one pass can cover that window.
     assert (line["launch"]["context"], line["launch"]["batch"], line["launch"]["ubatch"]) == (
         0,
         1048576,

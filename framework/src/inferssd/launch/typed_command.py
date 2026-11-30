@@ -24,6 +24,7 @@ from inferssd.launch.recorded import RecordedArtifacts
 from inferssd.launch.resources import cache_directory, read_resources
 from inferssd.launch.typed import (
     BATCH,
+    CONTEXT_HELP,
     LOOPBACK,
     PROFILES,
     PROMPT_CACHE_MIB,
@@ -93,12 +94,7 @@ def add_arguments(launch: argparse.ArgumentParser) -> None:
     )
     gpu_options(launch)
     launch.add_argument("--port", type=int, default=8080)
-    launch.add_argument(
-        "--context",
-        type=int,
-        help="-c (default: the largest multiple of 8192, up to the model's trained context, "
-        "that memory holds when full)",
-    )
+    launch.add_argument("--context", type=int, help=CONTEXT_HELP)
     launch.add_argument(
         "--batch",
         type=int,

@@ -312,10 +312,8 @@ private:
     // positions currently held by the memory module (max over sequences of pos_max + 1)
     uint32_t memory_n_pos() const;
 
-    // The context, a multiple of 8192 up to the trained one, whose KV cache memory still fits when full (n_ctx 0 with
-    // SSD experts, whose KV cache allocates its cells as they are used).
-    uint32_t fit_context(const llama_memory_params & params_mem, const std::string & spill_directory,
-                         uint32_t & resident_cells) const;
+    // A resident cell limit if the KV cache needs SSD backing. The logical context stays fixed.
+    uint32_t fit_context_residency(const llama_memory_params & params_mem, bool & staging_needs_host) const;
     uint32_t kv_spilled_caches = 0;
     bool kv_default_pipeline = false;
 
