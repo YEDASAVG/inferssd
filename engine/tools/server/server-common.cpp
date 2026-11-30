@@ -1268,7 +1268,7 @@ static std::string server_tool_mcp_server(const std::string & name) {
 // Keep the app tools, MCP namespaces, and custom tools in stable groups. In Code Mode the Desktop app's
 // exec expands into a large tool block. Optional MCP servers go after that block, so installing one does
 // not invalidate the checkpoint after the tools shipped by the app.
-static std::vector<size_t> server_order_tools(json & tools, const std::vector<std::string> & custom_tools, bool code_mode) {
+static std::vector<size_t> server_order_tools(json & tools, const std::vector<std::string> & custom_tools, bool desktop_tools) {
     enum group { own, mcp, custom, optional_mcp };
     struct ordered_tool {
         group       kind;
@@ -1283,7 +1283,7 @@ static std::vector<size_t> server_order_tools(json & tools, const std::vector<st
         group kind = own;
         // These are Desktop's own namespaces. A third-party namespace sorts after the exec block even
         // when it is declared inside exec or its name sorts before the bundled namespaces.
-        if (code_mode && !server.empty() && server != "mcp__codex_app" && server != "mcp__codex_tui" &&
+        if (desktop_tools && !server.empty() && server != "mcp__codex_app" && server != "mcp__codex_tui" &&
                 server != "mcp__cua_repl" && server != "mcp__node_repl") {
             kind = optional_mcp;
         } else if (std::find(custom_tools.begin(), custom_tools.end(), name) != custom_tools.end()) {
@@ -1391,7 +1391,9 @@ json oaicompat_chat_params_parse(
     for (const auto & [name, string_input] : code_mode_tools.items()) {
         custom_tools.push_back(name);
     }
-    const std::vector<size_t> tool_groups = has_tools ? server_order_tools(tools, custom_tools, !code_mode_tools.empty()) : std::vector<size_t>();
+    const bool desktop_tools = !code_mode_tools.empty() || json_value(body, SERVER_DESKTOP_PROFILE, false);
+    body.erase(SERVER_DESKTOP_PROFILE);
+    const auto tool_groups = has_tools ? server_order_tools(tools, custom_tools, desktop_tools) : std::vector<size_t>{};
     auto stream = json_value(body, "stream", false);
     auto tool_choice = json_value(body, "tool_choice", std::string("auto"));
 

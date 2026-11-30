@@ -545,6 +545,18 @@ static void test_desktop_profile() {
     require(msgs.at(2).dump().find("each_workspace_root") != std::string::npos &&
             msgs.at(2).dump().find("A/private") != std::string::npos && msgs.at(3).at("content")[0].at("text") == env,
             "fold complete runs only in the initial environment: " + msgs.dump());
+    auto flat = req;
+    flat["tools"] = json::array({{{"type", "function"}, {"name", "local_lookup"}, {"parameters", {{"type", "object"}}}}});
+    flat["input"].erase(flat["input"].begin());
+    const auto flat_chat = server_chat_convert_responses_to_chatcmpl(flat, glossary);
+    require(flat_chat.value(SERVER_DESKTOP_PROFILE, false) && !flat_chat.contains(SERVER_CODE_MODE),
+            "flat native tools keep their original call protocol");
+    auto portable = glossary;
+    portable[1].skill_path = "shared/SKILL.md";
+    const auto portable_messages = server_chat_convert_responses_to_chatcmpl(req, portable).at("messages");
+    require(portable_messages[0]["content"].get<std::string>().find("File: <root>/shared/SKILL.md") != std::string::npos &&
+            portable_messages[1]["content"].get<std::string>().find("[D#2] root=r0") != std::string::npos,
+            "public relative path and active private root");
     auto aliased = glossary;
     aliased.push_back({"instructions_alias", "An old Desktop version with reviewed stock instructions."});
     req["instructions"] = aliased.back().text;

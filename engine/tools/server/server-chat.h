@@ -14,6 +14,7 @@ using json = nlohmann::ordered_json;
 struct server_desktop_passage {
     std::string field;
     std::string text;
+    std::string skill_path = {};
 };
 
 // A publisher-reviewed profile installed alongside this model's prefix caches.

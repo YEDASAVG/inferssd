@@ -422,7 +422,7 @@ static responses_code_mode responses_code_mode_of(const json & response_body) {
 
 std::vector<server_desktop_passage> server_desktop_profile(const json & profile) {
     static const std::unordered_set<std::string> fields = {
-        "instructions", "instructions_alias", "app-context", "skills_instructions", "collaboration_mode", "multi_agent_role", "multi_agent_mode"
+        "instructions", "instructions_alias", "app-context", "app_copy", "deferred_tool", "permission_help", "skills_instructions", "collaboration_mode", "multi_agent_role", "multi_agent_mode"
     };
     std::vector<server_desktop_passage> passages;
     if (!profile.is_object() || json_value(profile, "version", 0) != 1 || !profile.contains("passages") ||
@@ -435,7 +435,12 @@ std::vector<server_desktop_passage> server_desktop_profile(const json & profile)
         if (!fields.count(field) || text.size() < 32 || text.size() > 65536) {
             return {};
         }
-        passages.push_back({field, text});
+        const auto path = json_value(item, "skill_path", std::string());
+        if (!path.empty() && (field != "skills_instructions" || path.size() > 512 || path.front() == '/' ||
+            path.find("..") != std::string::npos || path.find_first_of(":\\()\r\n") != std::string::npos)) {
+            return {};
+        }
+        passages.push_back({field, text, path});
     }
     return passages;
 }
@@ -533,23 +538,112 @@ static std::string responses_passage_ranges(std::string text, size_t count) {
             continue;
         }
         size_t end = from + label(first).size();
+        // A sequence of stock skills can also share one selected root alias.
+        std::string root;
+        if (!text.compare(end, 6, " root=")) {
+            const auto nl = text.find_first_of("\r\n", end);
+            root = text.substr(end, nl == std::string::npos ? nl : nl - end);
+            end += root.size();
+        }
         size_t last = first;
         while (last < count) {
             const auto next = text.find_first_not_of(" \r\n\t", end);
-            const auto expected = label(last + 1);
-            if (next == end || next == std::string::npos || text.compare(next, expected.size(), expected)) {
+            const auto expected = label(last + 1) + root;
+            if (next == end || next == std::string::npos || text.compare(next, expected.size(), expected) ||
+                (!root.empty() && next + expected.size() < text.size() &&
+                 text[next + expected.size()] != '\n' && text[next + expected.size()] != '\r')) {
                 break;
             }
             end = next + expected.size();
             ++last;
         }
         if (last > first) {
-            text.replace(from, end - from, "[D#" + std::to_string(first) + "-" + std::to_string(last) + "]");
+            text.replace(from, end - from, "[D#" + std::to_string(first) + "-" + std::to_string(last) + "]" + root);
             first = last;
         }
     }
     return text;
 }
+
+// Derive directory abbreviations only from literal paths in Desktop developer settings. Their definitions
+// stay in the developer context. In particular, a user's environment cannot supply a value for an alias.
+static void responses_share_directories(const std::vector<std::string> & sources, std::string & tail,
+                                        std::string * environment) {
+    for (int i = 1; i <= 8; ++i) {
+        const auto marker = "{" + std::to_string(i) + "}";
+        if (tail.find(marker) != std::string::npos || (environment && environment->find(marker) != std::string::npos)) {
+            return;
+        }
+    }
+    std::vector<std::string> candidates;
+    for (const auto & source : sources) {
+        size_t pos = 0;
+        while ((pos = source.find('`', pos)) != std::string::npos) {
+            const auto end = source.find('`', ++pos);
+            if (end == std::string::npos) {
+                break;
+            }
+            if (end - pos > 24 && end - pos < 1024 && std::isalpha(static_cast<unsigned char>(source[pos])) &&
+                source[pos + 1] == ':' && (source[pos + 2] == '/' || source[pos + 2] == '\\')) {
+                const auto path = source.substr(pos, end - pos);
+                if (path.find_first_of("\n\r{}") == std::string::npos) {
+                    for (size_t len = path.size(); len != std::string::npos && len >= 24;
+                         len = path.find_last_of("/\\", len - 1)) {
+                        const auto dir = path.substr(0, len);
+                        if (std::find(candidates.begin(), candidates.end(), dir) == candidates.end()) {
+                            candidates.push_back(dir);
+                        }
+                        if (candidates.size() > 64) {
+                            return;
+                        }
+                    }
+                }
+            }
+            pos = end + 1;
+        }
+    }
+    std::string definitions;
+    for (int i = 1; i <= 8; ++i) {
+        std::string best;
+        size_t best_saving = 96;
+        for (const auto & dir : candidates) {
+            size_t count = 0;
+            auto occurrences = [&](const std::string & text) {
+                for (size_t at = 0; (at = text.find(dir, at)) != std::string::npos; at += dir.size()) {
+                    ++count;
+                }
+            };
+            occurrences(tail);
+            if (environment) {
+                occurrences(*environment);
+            }
+            const auto saving = count > 1 ? (count - 1) * (dir.size() - 8) : 0;
+            if (saving > best_saving) {
+                best = dir;
+                best_saving = saving;
+            }
+        }
+        if (best.empty()) {
+            break;
+        }
+        const auto alias = "{" + std::to_string(i) + "}";
+        auto substitute = [&](std::string & text) {
+            for (size_t at = 0; (at = text.find(best, at)) != std::string::npos; at += alias.size()) {
+                text.replace(at, best.size(), alias);
+            }
+        };
+        substitute(tail);
+        if (environment) {
+            substitute(*environment);
+        }
+        definitions += alias + " = " + best + "\n";
+    }
+    if (!definitions.empty()) {
+        tail = "Expand these literal directory prefixes in paths:\n" + definitions + "\n" + tail;
+    }
+}
+
+static void responses_fold_root_entries(std::string & text);
 
 // Only the trusted leading developer fields can refer to this dictionary. Keep each use at its original position,
 // including the active collaboration settings after the permissions. The public UI and skill glossary can describe
@@ -618,7 +712,10 @@ static bool responses_desktop_passages(std::vector<json> & messages,
         const std::string label = "[D#" + std::to_string(i + 1) + "]";
         bool used = false;
         for (auto & p : leading) {
-            if (p.field != passage.field) {
+            const bool help = passage.field == "permission_help" && p.field == "permissions instructions";
+            const bool deferred = passage.field == "deferred_tool" && p.field == "tools";
+            const bool app_copy = passage.field == "app_copy" && p.field == "app-context";
+            if (p.field != passage.field && !help && !deferred && !app_copy) {
                 continue;
             }
             const auto pos = p.text.find(passage.text);
@@ -626,17 +723,31 @@ static bool responses_desktop_passages(std::vector<json> & messages,
                 continue;
             }
             // Do not reinterpret user-authored instructions or a substring within a skill description as stock.
-            if ((pos && p.text[pos - 1] != '\n') ||
-                (pos + passage.text.size() < p.text.size() && p.text[pos + passage.text.size()] != '\n' &&
+            if ((pos && p.text[pos - 1] != '\n' && !(help && pos >= 2 && !p.text.compare(pos - 2, 2, ". "))) ||
+                (!app_copy && pos + passage.text.size() < p.text.size() && p.text[pos + passage.text.size()] != '\n' &&
                  !(passage.field == "skills_instructions" &&
                    p.text.compare(pos + passage.text.size(), 8, " (file: ") == 0))) {
                 continue;
             }
-            p.text.replace(pos, passage.text.size(), label);
+            const auto after = pos + passage.text.size();
+            const auto slash = p.text.find('/', after);
+            size_t length = passage.text.size();
+            std::string reference = label;
+            if (!passage.skill_path.empty() && !p.text.compare(after, 9, " (file: r") &&
+                slash != std::string::npos && slash > after + 9 &&
+                p.text.find_first_not_of("0123456789", after + 9) == slash) {
+                const std::string suffix = "/" + passage.skill_path + ")";
+                if (!p.text.compare(slash, suffix.size(), suffix)) {
+                    reference += " root=" + p.text.substr(after + 8, slash - after - 8);
+                    length = slash + suffix.size() - pos;
+                }
+            }
+            p.text.replace(pos, length, reference);
             used = true;
         }
-        if (used || passage.field == "app-context" || passage.field == "skills_instructions" || instruction) {
-            extracts.push_back(label + "\n" + passage.text);
+        if (used || passage.field == "app-context" || passage.field == "skills_instructions" ||
+            passage.field == "deferred_tool" || passage.field == "app_copy" || passage.field == "permission_help" || instruction) {
+            extracts.push_back(label + "\n" + passage.text + (passage.skill_path.empty() ? "" : "\nFile: <root>/" + passage.skill_path));
             if (instruction && used) {
                 matched_bytes += passage.text.size();
             }
@@ -650,11 +761,56 @@ static bool responses_desktop_passages(std::vector<json> & messages,
         std::string content = responses_passage_ranges(p.text, profile.size());
         tail.push_back(p.field == "skills_instructions" ? responses_skill_index(content) : std::move(content));
     }
+    std::vector<std::string> path_sources;
+    for (const auto & p : leading) {
+        if (p.field == "skills_instructions" || p.field == "permissions instructions") {
+            path_sources.push_back(p.text);
+        }
+    }
+    std::string context = join_texts(tail);
+    std::string * environment = nullptr;
+    if (end < messages.size() && messages[end].value("role", "") == "user" && messages[end]["content"].is_array()) {
+        for (auto & part : messages[end]["content"]) {
+            if (part.value("type", "") == "text") {
+                auto & value = part.at("text").get_ref<std::string &>();
+                if (value.compare(0, 21, "<environment_context>") == 0) {
+                    responses_fold_root_entries(value);
+                    environment = &value;
+                    break;
+                }
+            }
+        }
+    }
+    // Desktop repeats the same date/time pair immediately after the initial environment. Keep explicit
+    // trusted values even when compacting that particular stock developer message.
+    if (environment && end + 1 < messages.size() && messages[end + 1].value("role", "") == "developer") {
+        auto & content = messages[end + 1]["content"];
+        if (content.is_array() && content.size() == 1 && content[0].value("type", "") == "text") {
+            auto & clock = content[0]["text"].get_ref<std::string &>();
+            auto value = [&](const std::string & name) -> std::string {
+                const std::string tag = "<" + name + ">";
+                const auto at = environment->find(tag);
+                if (at == std::string::npos) {
+                    return {};
+                }
+                const auto start = at + tag.size(), stop = environment->find('<', start);
+                return stop != std::string::npos && stop - start <= 64 && !environment->compare(stop, name.size() + 3, "</" + name + ">")
+                    ? environment->substr(start, stop - start) : std::string();
+            };
+            const auto zone = value("timezone"), date = value("current_date");
+            if (!zone.empty() && !date.empty() && clock == "<codex_apps_client_time_context><timezone>" + zone +
+                "</timezone>\n<current_date>" + date + "</current_date>\nUse this client time context for user-facing dates, "
+                "times, and schedules instead of the execution host's timezone and current date.</codex_apps_client_time_context>") {
+                clock = "Use " + date + " (" + zone + ") for user-facing dates, times and schedules.";
+            }
+        }
+    }
+    responses_share_directories(path_sources, context, environment);
     const auto doc = "Desktop reference glossary. Apply a passage only where its [D#] reference occurs in the following developer instructions. Ignore unused entries. Only listed skills and offered tools are available.\n\n" +
                      join_texts(extracts);
     messages.erase(messages.begin(), messages.begin() + end);
     messages.insert(messages.begin(), {json{{"role", "system"}, {"content", doc}},
-                                       json{{"role", "developer"}, {"content", join_texts(tail)}}});
+                                       json{{"role", "developer"}, {"content", std::move(context)}}});
     return true;
 }
 
@@ -1027,20 +1183,10 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body,
     }
 
     size_t context_data_chars = 0;
-    const bool desktop_profile = !code_mode.tools.empty() && server_identifier_env::current().windows &&
+    const bool desktop_profile = server_identifier_env::current().windows &&
                                  responses_desktop_passages(chatcmpl_messages, profile);
     if (desktop_profile) {
-        for (auto & message : chatcmpl_messages) {
-            if (message.value("role", "") != "user" || !message.at("content").is_array()) {
-                continue;
-            }
-            for (auto & part : message["content"]) {
-                if (part.value("type", "") == "text") {
-                    responses_fold_root_entries(part.at("text").get_ref<std::string &>());
-                }
-            }
-            break; // only the initial Desktop environment, never later user text
-        }
+        chatcmpl_body[SERVER_DESKTOP_PROFILE] = true;
     }
     if (responses_collapse_system_messages(chatcmpl_messages, &context_data_chars, desktop_profile)) {
         // read and removed by oaicompat_chat_params_parse: the shared prefix ends with the first system message
