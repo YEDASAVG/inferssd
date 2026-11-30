@@ -3575,7 +3575,7 @@ private:
                     // A disk cache for memory that can only save its current state stops at the base-model shared
                     // prefix. Save it as soon as that batch decodes, before the next batch or a cancellation.
                     const bool building_profile = checkpoint_at_align == 0 && prompt_cache && prompt_cache->on_disk() &&
-                        !params_base.build_desktop_prefix.empty();
+                        (!params_base.build_desktop_prefix.empty() || !params_base.build_native_prefix.empty());
                     const int64_t n_shared = slot.task->points.n_shared;
                     const int64_t persist_at = checkpoint_at_align == 0 && prompt_cache && prompt_cache->on_disk() &&
                         slot.task->type == SERVER_TASK_TYPE_COMPLETION && slot.task->params.cache_prompt &&
@@ -4717,13 +4717,19 @@ server_routes::server_routes(const common_params & params, server_context & ctx_
 int server_context::build_desktop_prefix(common_params params) {
     try {
         const bool native = !params.build_native_prefix.empty();
-        if (native == !params.build_desktop_prefix.empty() || (native && params.verify_prefix_with.empty())) {
-            throw std::invalid_argument("choose one offline layout; --build-native-prefix requires --verify-prefix-with");
+        if (native == !params.build_desktop_prefix.empty()) {
+            throw std::invalid_argument("choose exactly one offline prefix layout");
+        }
+        if (native && params.verify_prefix_with.empty()) {
+            throw std::invalid_argument("--build-native-prefix requires --verify-prefix-with");
         }
         const auto destination = std::filesystem::u8path(params.cache_disk);
-        if (params.cache_disk.empty() || (!native && params.prefix_cache.empty()) ||
+        if (!native && params.prefix_cache.empty()) {
+            throw std::invalid_argument("specify the public glossary directory with --prefix-cache");
+        }
+        if (params.cache_disk.empty() ||
                 (std::filesystem::exists(destination) && !std::filesystem::is_empty(destination))) {
-            throw std::invalid_argument("specify --prefix-cache and an empty staging directory with --cache-disk");
+            throw std::invalid_argument("specify an empty staging directory with --cache-disk");
         }
         const auto read_fixture = [](const std::string & path) {
             std::ifstream input(std::filesystem::u8path(path), std::ios::binary);
