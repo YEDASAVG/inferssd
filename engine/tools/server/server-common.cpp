@@ -1129,14 +1129,15 @@ std::string turn_memory_key(const std::string & context, const std::string & mes
 
 // Renders the request's assistant turns this server generated as it generated them; returns the turn_context of the
 // whole request, which the turn generated for it is recorded under.
-std::string server_turn_memory_restore(json & messages) {
+template <typename Messages>
+std::string server_turn_memory_restore(Messages & messages, const std::string & source = {}) {
     std::lock_guard<std::mutex> lock(g_turn_memory.mutex);
     auto & memory = g_turn_memory;
     turn_context context;
     for (auto & msg : messages) {
         const bool generated = json_value(msg, "role", std::string()) == "assistant" &&
             (!msg.contains("content") || msg.at("content").is_null() || msg.at("content").is_string());
-        const auto found = generated ? memory.by_key.find(turn_memory_key(context.str(), message_turn_key(msg)))
+        const auto found = generated ? memory.by_key.find(turn_memory_key(source + context.str(), message_turn_key(msg)))
                                      : memory.by_key.end();
         context.add(msg);
         if (found == memory.by_key.end()) {
@@ -1162,10 +1163,16 @@ std::string server_turn_memory_restore(json & messages) {
             }
         }
     }
-    return context.str();
+    return source + context.str();
 }
 
 } // namespace
+
+void server_restore_source_turns(json & body, std::vector<json> & messages) {
+    const auto key = server_turn_memory_restore(messages, SERVER_SOURCE_HISTORY);
+    // An HTTP JSON request cannot supply this internal binary value.
+    body[SERVER_SOURCE_HISTORY] = json::binary(std::vector<uint8_t>(key.begin(), key.end()));
+}
 
 void server_turn_memory_record(const common_chat_msg & msg, const std::string & context) {
     // a turn without content and tool calls has no identity to find it by
@@ -1325,6 +1332,15 @@ json oaicompat_chat_params_parse(
     const std::function<bool(const json &)> & select_layout)
 {
     json llama_params;
+    std::string source_context;
+    const auto history = body.find(SERVER_SOURCE_HISTORY);
+    if (history != body.end()) {
+        if (history->is_binary()) {
+            const auto & key = history->get_binary();
+            source_context.assign(key.begin(), key.end());
+        }
+        body.erase(history);
+    }
 
     // The line Claude Code bills by goes, so do the time zone and the account name in the Claude desktop app's
     // environment block and the writable root of Codex that is its cwd, and stand-ins take the place of the
@@ -1518,7 +1534,7 @@ json oaicompat_chat_params_parse(
 
     // Render the assistant turns this server generated as they were generated (see server_turn_memory_record); the
     // turn generated for this request is recorded under its messages.
-    llama_params["turn_context"] = server_turn_memory_restore(messages);
+    llama_params["turn_context"] = source_context.empty() ? server_turn_memory_restore(messages) : std::move(source_context);
 
     common_chat_templates_inputs inputs;
     inputs.messages              = common_chat_msgs_parse_oaicompat(messages);

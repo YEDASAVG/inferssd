@@ -484,8 +484,9 @@ struct server_task_result_cmpl_final : server_task_result {
     virtual void update(task_result_state & state) override {
         is_updated = true;
         oaicompat_msg = state.update_chat_msg(content, false, oaicompat_msg_diffs, false, &output_source);
-        // as the model wrote it: a later request is matched once its identifiers are replaced by the stand-ins
-        server_turn_memory_record(state.chat_msg, state.turn_context);
+        // Source history matches client-visible identifiers before the next request is normalized.
+        const bool source = state.turn_context.compare(0, sizeof(SERVER_SOURCE_HISTORY) - 1, SERVER_SOURCE_HISTORY) == 0;
+        server_turn_memory_record(source ? state.chat_msg_sent : state.chat_msg, state.turn_context);
         content = state.identifiers.to_identifiers(content, false);
 
         oai_resp_id = state.oai_resp_id;

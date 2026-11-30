@@ -1180,7 +1180,11 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body,
     }
 
     size_t context_data_chars = 0;
-    const bool desktop_profile = server_identifier_env::current().windows &&
+    const bool windows = server_identifier_env::current().windows;
+    if (windows) {
+        server_restore_source_turns(chatcmpl_body, chatcmpl_messages);
+    }
+    const bool desktop_profile = windows &&
                                  responses_desktop_passages(chatcmpl_messages, profile);
     if (desktop_profile) {
         chatcmpl_body[SERVER_DESKTOP_PROFILE] = true;
