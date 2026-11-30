@@ -56,6 +56,9 @@ def test_rejects_adapted_file_before_contacting_service(publisher, tmp_path, mon
         publisher.main()
 
 
+PROVENANCE = "|settings-cache=1|adapter-cache=1"
+
+
 def published_entry(prompt):
     digest = hashlib.sha256(prompt).hexdigest()
     return {
@@ -356,7 +359,7 @@ def test_explicit_profile_on_legacy_cache(publisher, tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("app", ["codex", "claude-code", "claude-desktop", "chatgpt-desktop"])
 def test_tool_layout_options_in_multivariant_catalog(publisher, tmp_path, monkeypatch, capsys, app):
-    first_prompt = prepare(tmp_path, monkeypatch, "|adapter-cache=1")
+    first_prompt = prepare(tmp_path, monkeypatch, PROVENANCE)
     entries_path = tmp_path / "entries.json"
     item = dict(json.loads(entries_path.read_text())[0], app=app)
     passage = "This sample is a public system instruction."
