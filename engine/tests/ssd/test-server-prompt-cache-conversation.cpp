@@ -763,6 +763,123 @@ static void test_chatgpt_detail_modes_share_the_context() {
             "and part where the data starts: " + prompt_prose.substr(at_prose));
 }
 
+static void test_profile_tool_layout(const std::filesystem::path & directory, const json & codex, const json & chatgpt,
+                                     const json & cli, const json & desktop) {
+    for (const char * file : {"windows-codex-prefix.json", "windows-desktop-profile.json",
+                              "windows-claude-code-prefix.json", "windows-claude-desktop-prefix.json"}) {
+        auto profile = json::parse(std::ifstream(directory / file));
+        profile["canonical_tool_order"] = true;
+        std::ofstream(directory / file) << profile.dump();
+    }
+
+    const std::string policy = "Ask before writing outside the checkout. Approved command: git status.";
+    std::string catalog = "<skills_instructions>\n### Available skills\n";
+    for (int i = 0; i < 32; ++i) {
+        const auto id = std::to_string(i);
+        catalog += "- project" + id + ": Inspect the source for catalog entry " + id +
+                   ". (file: r1/project" + id + "/SKILL.md)\n";
+    }
+    catalog += "</skills_instructions>";
+    const json schema = {
+        {"type", "object"}, {"additionalProperties", false}, {"required", {"records"}},
+        {"properties", {{"records", {{"type", "array"}, {"minItems", 1}, {"items", {
+            {"type", "object"}, {"required", {"type"}}, {"properties", {{"type", {{"enum", {"delta", "snapshot"}}}}}}
+        }}}}, {"cursor", {{"type", {"string", "null"}}, {"default", nullptr}}}}}
+    };
+
+    {
+        std::ifstream file(std::filesystem::path(INFERSSD_TEST_TEMPLATES) / "openai-gpt-oss-120b.jinja");
+        const std::string tmpl{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+        auto templates = common_chat_templates_init(nullptr, tmpl);
+        common_chat_templates_inputs input;
+        input.messages = common_chat_msgs_parse_oaicompat(json::array({
+            {{"role", "system"}, {"content", policy}}, {{"role", "user"}, {"content", "Read the records."}}
+        }));
+        input.tools = {{"ReadRecords", "Read selected records.", schema.dump()}};
+        const auto native = common_chat_templates_apply(templates.get(), input);
+        input.windows_agent_layout = true;
+        const auto flagged = common_chat_templates_apply(templates.get(), input);
+        require(flagged.prompt == native.prompt && flagged.parser == native.parser && flagged.grammar == native.grammar,
+                "GPT-OSS keeps its native prompt, parser, and grammar");
+    }
+
+    for (const char * name : {"unsloth-Qwen3.6-35B-A3B.jinja", "google-gemma-4-31B-it.jinja"}) {
+        std::ifstream file(std::filesystem::path(INFERSSD_TEST_TEMPLATES) / name);
+        const std::string tmpl{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+        server_chat_params opt{};
+        opt.use_jinja = true;
+        opt.tmpls = common_chat_templates_init(nullptr, tmpl);
+        for (auto req : {codex, chatgpt, cli, desktop}) {
+            const bool anthropic = req.contains("messages");
+            if (anthropic) {
+                req["system"].push_back({{"type", "text"}, {"text", policy}});
+                req["messages"] = json::array({{{"role", "user"}, {"content", catalog + "\nInspect this checkout."}}});
+            } else {
+                req["input"].insert(req["input"].end() - 1, json{{"role", "developer"}, {"content", catalog}});
+                req["input"].insert(req["input"].end() - 1, json{{"role", "developer"}, {"content", policy}});
+            }
+            auto add_tool = [&](const std::string & id, const json & params) {
+                json tool = {{"name", id}, {"description", "Read the records selected by the caller."}};
+                tool[anthropic ? "input_schema" : "parameters"] = params;
+                if (!anthropic) {
+                    tool["type"] = "function";
+                }
+                req["tools"].push_back(std::move(tool));
+            };
+            auto render = [&]() {
+                bool profiled = false;
+                std::vector<raw_buffer> files;
+                auto out = server_agent_chat_params(req, anthropic, directory.u8string(), opt, files, profiled);
+                require(profiled, std::string(name) + " accepted the Windows profile");
+                require(out.value("parse_tool_calls", false), "native tool calls remain enabled");
+                return out;
+            };
+            const json stock_schema = {{"type", "object"}, {"properties", json::object()}};
+            add_tool("ReadRecords", stock_schema);
+            const auto stock = render().at("prompt").get<std::string>();
+            for (int i = 0; i < 16; ++i) {
+                add_tool("mcp__records__read_" + std::to_string(i) + "_batch", schema);
+            }
+            const auto full = render();
+            const auto & prompt = full.at("prompt").get_ref<const std::string &>();
+            const auto glossary = prompt.find("reference");
+            const auto shared = prompt.find("ReadRecords");
+            const auto optional = prompt.find("mcp__records__read_");
+            require(glossary < shared && shared < optional && optional < prompt.find(policy) &&
+                    prompt.find(policy) != std::string::npos, std::string(name) + " preserves public / tools / active policy order");
+            const auto stock_params = prompt.find(stock_schema.dump(), shared);
+            require(stock_params < optional &&
+                    prompt.compare(0, stock_params + stock_schema.dump().size(), stock, 0, stock_params + stock_schema.dump().size()) == 0,
+                    "adding optional declarations retains the glossary and the complete stock tool");
+            size_t pos = optional;
+            const auto encoded = schema.dump();
+            for (int i = 0; i < 16; ++i) {
+                require(prompt.find("mcp__records__read_" + std::to_string(i) + "_batch") != std::string::npos,
+                        "each external tool is callable by its own name");
+                pos = prompt.find(encoded, pos);
+                require(pos != std::string::npos, "each complete parameter schema reaches the prompt");
+                pos += encoded.size();
+            }
+            for (int i = 0; i < 32; ++i) {
+                const auto skill = "catalog entry " + std::to_string(i) + ".";
+                require(prompt.find(skill, optional) != std::string::npos, "each active skill description survives");
+            }
+            common_chat_parser_params parser;
+            parser.format = static_cast<common_chat_format>(full.at("chat_format").get<int>());
+            parser.generation_prompt = full.at("generation_prompt").get<std::string>();
+            parser.parser.load(full.at("chat_parser").get<std::string>());
+            const auto call = parser.format == COMMON_CHAT_FORMAT_PEG_GEMMA4 ?
+                "<|tool_call>call:mcp__records__read_15_batch{records:[{type:<|\"|>delta<|\"|>}]}<tool_call|>" :
+                "<tool_call>\n<function=mcp__records__read_15_batch>\n<parameter=records>\n[{\"type\":\"delta\"}]\n"
+                "</parameter>\n</function>\n</tool_call>";
+            const auto reply = common_chat_parse(call, false, parser);
+            require(reply.tool_calls.size() == 1 && reply.tool_calls[0].name == "mcp__records__read_15_batch" &&
+                    json::parse(reply.tool_calls[0].arguments).at("records").at(0).at("type") == "delta",
+                    std::string(name) + " dispatches the native call with its nested argument");
+        }
+    }
+}
+
 static void test_windows_agent_profiles() {
     if (!server_identifier_env::current().windows) {
         return;
@@ -918,6 +1035,7 @@ static void test_windows_agent_profiles() {
     auto family = server_agent_request(make_request(rows,perms),false,dir.u8string());
     require(family.dump().find("1..4 inclusive")!=std::string::npos && family.dump().find("Send item 7 elsewhere.")!=std::string::npos,
             "compact contiguous sibling descriptions while retaining a distinct description");
+    test_profile_tool_layout(dir, request, chatgpt, claude, desktop);
 }
 
 int main() {

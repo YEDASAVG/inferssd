@@ -1554,6 +1554,7 @@ json oaicompat_chat_params_parse(
     llama_params["turn_context"] = server_turn_memory_restore(messages);
 
     common_chat_templates_inputs inputs;
+    inputs.windows_agent_layout  = canonical_order;
     inputs.messages              = common_chat_msgs_parse_oaicompat(messages);
     inputs.tools                 = common_chat_tools_parse_oaicompat(tools);
     inputs.tool_choice           = common_chat_tool_choice_parse_oaicompat(tool_choice);

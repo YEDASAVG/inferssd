@@ -9,6 +9,67 @@
 #include <vector>
 
 namespace inferssd { namespace chat {
+std::unique_ptr<common_chat_template> windows_agent_tool_template(const common_chat_template & native) {
+    std::string src = native.source();
+    // Qwen3.6 merges the public glossary and the private context *after* all declarations.
+    // Edit the Jinja program, not rendered bytes: literal input spans, tool grammar, history,
+    // thinking and every checkpoint probe must all use the same layout.
+    const std::string list = R"({{- "# Tools\n\nYou have access to the following functions:\n\n<tools>" }}
+    {%- for tool in tools %}
+        {{- "\n" }}
+        {{- tool | tojson }}
+    {%- endfor %}
+    {{- "\n</tools>" }})";
+    const std::string merged = R"({%- if merged_system %}
+        {{- '\n\n' + merged_system }}
+    {%- endif %})";
+    const size_t begin = src.find(list);
+    if (begin != std::string::npos && src.find(R"({%- set merged_system = first + '\n' + second %})") < begin) {
+        const size_t guide = begin + list.size();
+        const size_t after = src.find(merged, guide);
+        if (after == std::string::npos) {
+            return nullptr;
+        }
+        const std::string usage = src.substr(guide, after - guide);
+        if (!string_starts_with(usage, R"(
+    {{- '\n\nIf you choose to call a function )") || !string_ends_with(usage, "</IMPORTANT>' }}\n    ")) {
+            return nullptr;
+        }
+        std::string declarations = list;
+        string_replace_all(declarations, "tool | tojson", "tool | tojson(separators=[',', ':'])");
+        src.replace(begin, after + merged.size() - begin,
+            "{{- first | default('') }}" + usage + "{{- '\\n\\n' }}" + declarations +
+            R"({%- if second is defined %}{{- '\n\n' + second }}{%- endif %})");
+    } else {
+        // Gemma already renders the glossary first. Its declaration macro projects only a
+        // subset of JSON Schema. Retain the native declaration envelope and call syntax, with
+        // the complete parameter schema in one compact field, including refs and constraints.
+        const std::string params = R"({%- if params -%}
+        ,parameters:{
+        {%- if params['properties'] -%}
+            properties:{ {{- format_parameters(params['properties'], params['required']) -}} },
+        {%- endif -%}
+        {%- if params['required'] -%}
+            required:[
+            {%- for item in params['required'] -%}
+                <|"|>{{- item -}}<|"|>
+                {{- ',' if not loop.last -}}
+            {%- endfor -%}
+            ],
+        {%- endif -%}
+        {%- if params['type'] -%}
+            type:<|"|>{{- params['type'] | upper -}}<|"|>}
+        {%- endif -%}
+    {%- endif -%})";
+        const size_t at = src.find(params);
+        if (at == std::string::npos || src.find("'<|tool_call>call:'") == std::string::npos) {
+            return nullptr;
+        }
+        src.replace(at, params.size(), "{%- if params is defined -%},parameters:{{- params | tojson(separators=[',', ':']) -}}{%- endif -%}");
+    }
+    return std::make_unique<common_chat_template>(src, native.bos_token(), native.eos_token());
+}
+
 void configure_muse_caps(common_chat_template * default_template, common_chat_template * tool_use_template) {
     for (auto * tmpl : { default_template, tool_use_template }) {
         if (tmpl && tmpl->source().find("to=commentary") != std::string::npos &&
