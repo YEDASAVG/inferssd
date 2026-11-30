@@ -149,6 +149,18 @@ def test_windows_agent_profile_context_limit(tmp_path, monkeypatch):
         assert used["cache_read_input_tokens"] > 0
         assert expanded == used["input_tokens"] + used["cache_read_input_tokens"]
 
+    # Installation can finish while a user's ordinary conversation is still
+    # resident. Count and generation should select that same warm layout.
+    server.stop()
+    server.start()
+    path.unlink()
+    assert usage()["input_tokens"] == original
+    path.write_text(json.dumps(profile))
+    assert count() == original
+    warm = usage()
+    assert warm["input_tokens"] + warm["cache_read_input_tokens"] == original
+    assert warm["cache_read_input_tokens"] >= original - 1
+
     request["max_tokens"] = server.n_ctx - expanded + 1
     assert count() == original
     del request["max_tokens"]
