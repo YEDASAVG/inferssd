@@ -396,10 +396,13 @@ def test_tool_layout_options_in_multivariant_catalog(publisher, tmp_path, monkey
     passage = "This sample is a public system instruction."
     if app == "chatgpt-desktop":
         field = "desktop_profile"
-        profile = {"version": 1, "passages": [
-            {"field": "instructions_stock", "text": passage + "\nVersion A."},
-            {"field": "instructions_stock", "text": passage + "\r\nVersion B."},
-        ]}
+        profile = {
+            "version": 1,
+            "passages": [
+                {"field": "instructions_stock", "text": passage + "\nVersion A."},
+                {"field": "instructions_stock", "text": passage + "\r\nVersion B."},
+            ],
+        }
     else:
         field = "agent_profile"
         profile = {"version": 1, "app": app, "base": [passage], "context": []}
