@@ -38,7 +38,9 @@ extern "C" {
 #include <windows.h>
 #elif defined(__linux__)
 #include <fcntl.h>
+#include <linux/fs.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 #endif
 
@@ -340,6 +342,34 @@ static bool server_prompt_same_file(const ssd::platform::file_identity & a, cons
 
 static bool server_prompt_file_identity(FILE * f, ssd::platform::file_identity & out) {
     return f != nullptr && ssd::platform::identity(ssd::platform::stream_fd(f), out);
+}
+
+// A cache file becomes visible only when complete. Preserve an existing destination
+// even if an external process replaced it between writing and publication.
+static std::error_code server_prompt_publish_new(const std::filesystem::path & tmp, const std::filesystem::path & path) {
+#if defined(_WIN32)
+    if (!MoveFileW(tmp.c_str(), path.c_str())) {
+        return { static_cast<int>(GetLastError()), std::system_category() };
+    }
+#elif defined(__APPLE__)
+    if (renamex_np(tmp.c_str(), path.c_str(), RENAME_EXCL) != 0) {
+        return { errno, std::generic_category() };
+    }
+#else
+#if defined(__linux__) && defined(SYS_renameat2)
+    if (syscall(SYS_renameat2, AT_FDCWD, tmp.c_str(), AT_FDCWD, path.c_str(), RENAME_NOREPLACE) == 0) {
+        return {};
+    }
+    if (errno != ENOSYS && errno != EINVAL && errno != EOPNOTSUPP) {
+        return { errno, std::generic_category() };
+    }
+#endif
+    std::error_code ec;
+    std::filesystem::create_hard_link(tmp, path, ec);
+    if (ec) { return ec; }
+    std::filesystem::remove(tmp, ec); // A leftover staging link can be cleaned on restart.
+#endif
+    return {};
 }
 
 static void server_prompt_file_touch(const std::string & path) {
@@ -1043,18 +1073,8 @@ void server_prompt_cache::save(
         // entry may still occupy the token-derived name after failing duplicate checks.
         const auto stem = std::filesystem::path(path).replace_extension();
         for (size_t suffix = 1;; ++suffix) {
-#if defined(_WIN32)
-            if (MoveFileW(std::filesystem::path(tmp).c_str(), std::filesystem::path(path).c_str())) {
-                break;
-            }
-            ec = std::error_code(GetLastError(), std::system_category());
-#else
-            std::filesystem::create_hard_link(tmp, path, ec);
-            if (!ec) {
-                std::filesystem::remove(tmp, ec);
-                break;
-            }
-#endif
+            ec = server_prompt_publish_new(tmp, path);
+            if (!ec) { break; }
             if (ec != std::errc::file_exists) {
                 ok = false;
                 break;
@@ -1561,6 +1581,8 @@ bool server_prompt_cache::add_kept(kept_file & kept, std::unique_lock<std::mutex
     }
     ok = ok && fdatasync(fileno(dst.get())) == 0;
 #endif
+    ssd::platform::file_identity upgraded_version;
+    ok = ok && server_prompt_file_identity(dst.get(), upgraded_version);
     if (dst) {
         server_prompt_file_drop_cache(dst.get());
         ok = std::fclose(dst.release()) == 0 && ok;
@@ -1599,6 +1621,7 @@ bool server_prompt_cache::add_kept(kept_file & kept, std::unique_lock<std::mutex
         lock.lock();
         return false;
     }
+    entry->writable_version = upgraded_version;
     entry->checkpoints      = std::move(upgraded.checkpoints);
     entry->file_data_offset = upgraded.file_data_offset;
     entry->file_data_size   = upgraded.file_data_size;
