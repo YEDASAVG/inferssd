@@ -24,6 +24,7 @@ static constexpr int vocab_size = merged_token + 1;
 static constexpr int width = 32;
 static constexpr llama_token base_token = 3 + 'A';
 static constexpr llama_token adapted_token = 3 + 'B';
+static constexpr llama_token donor_token = 3 + '~';
 
 static void require(bool condition, const char * message) {
     if (!condition) {
@@ -32,7 +33,7 @@ static void require(bool condition, const char * message) {
 }
 
 // Uniform attention makes the first output depend on values stored during prefill.
-// The logits choose A for the base model and B with the active value adapter.
+// The logits choose A for normal inputs, B for a prefix of donor tokens or with the active value adapter.
 static void write_model(const fs::path & path) {
     std::unique_ptr<ggml_context, decltype(&ggml_free)> weights(ggml_init({1u << 20, nullptr, false}), ggml_free);
     std::unique_ptr<gguf_context, decltype(&gguf_free)> model(gguf_init_empty(), gguf_free);
@@ -82,6 +83,7 @@ static void write_model(const fs::path & path) {
     for (int i = 0; i < vocab_size; ++i) {
         embeddings[i * width] = 1.0f;
     }
+    embeddings[donor_token * width + 2] = 4.0f;
     add("output_norm.weight", 0, 1.0f);
     auto * output = add("output.weight", vocab_size);
     output[base_token * width] = 1.0f;
@@ -89,8 +91,9 @@ static void write_model(const fs::path & path) {
     add("blk.0.attn_norm.weight", 0, 1.0f);
     add("blk.0.attn_q.weight", width);
     add("blk.0.attn_k.weight", width);
-    add("blk.0.attn_v.weight", width);
-    add("blk.0.attn_output.weight", width)[width + 1] = 1.0f;
+    add("blk.0.attn_v.weight", width)[2 * width + 2] = 1.0f;
+    auto * projection = add("blk.0.attn_output.weight", width);
+    projection[width + 1] = projection[width + 2] = 1.0f;
     add("blk.0.ffn_norm.weight", 0, 1.0f);
     add("blk.0.ffn_gate.weight", width);
     add("blk.0.ffn_down.weight", width);
@@ -314,7 +317,7 @@ static void test_writable_repair(common_params params, const fs::path & dir, wri
     require(fs::create_directory(dir), "could not create the writable-cache directory");
     params.cache_disk = dir.string();
     params.slot_prompt_similarity = 0;
-    const llama_tokens source(32, base_token), donor(32, 3 + 'x'), filler(32, 3 + 'z');
+    const llama_tokens source(32, base_token), donor(32, donor_token), filler(32, 3 + 'z');
     server_run original(params);
     const auto request = [&](const llama_tokens & tokens) {
         return first_token(original.server, tokens, {}, -1, 0, 0);
@@ -351,7 +354,8 @@ static void test_writable_repair(common_params params, const fs::path & dir, wri
         require(fs::create_directory(donor_dir), "could not create the donor cache");
         params.cache_disk = donor_dir.string();
         server_run producer(params);
-        first_token(producer.server, donor, {}, -1, 0, 0);
+        require_completion(first_token(producer.server, donor, {}, -1, 0, 0), 0, adapted_token,
+                "the donor prefix must have a distinguishable KV state");
         first_token(producer.server, filler, {}, -1, 0, 0);
         index.use_prefix_dir(donor_dir.string(), fingerprint);
         require(index.states.size() == 1, "expected a single donor prompt");
@@ -371,7 +375,7 @@ static void test_writable_repair(common_params params, const fs::path & dir, wri
         require(file_bytes(path) == replacement_bytes, "saving the old tokens clobbered their valid replacement");
         auto donor_request = donor;
         donor_request.push_back(3 + 'y');
-        require_completion(request(donor_request), donor.size(), base_token,
+        require_completion(request(donor_request), donor.size(), adapted_token,
                 "the replacement must serve the real tokens stored in its header");
     }
 }
