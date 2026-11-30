@@ -199,9 +199,10 @@ static int64_t server_prompt_prefix_tokens(const llama_vocab * vocab, const json
 }
 
 // The prompt's points (server_prompt_points): its shared and context prefixes, and its branch points
-// ("branch_points_chars", see oaicompat_chat_params_parse), each the tokens the prompt shares with its text up to
-// that place tokenized on its own, so that a place inside a token stands for the tokens before it. A point less than
-// 64 tokens in, or at or after the prefix it lies in, is left out.
+// ("branch_points_chars", see oaicompat_chat_params_parse, those in the user's context also in
+// "context_branch_points_chars"), each the tokens the prompt shares with its text up to that place tokenized on its
+// own, once, so that a place inside a token stands for the tokens before it. A point less than 64 tokens in, or at or
+// after the prefix it lies in, is left out.
 static server_prompt_points server_prompt_points_of(const llama_vocab * vocab, const json & data,
         const llama_tokens & tokens) {
     server_prompt_points points;
@@ -212,6 +213,7 @@ static server_prompt_points server_prompt_points_of(const llama_vocab * vocab, c
     const int64_t n_context = server_prompt_prefix_tokens(vocab, data, tokens, "context_prefix_chars");
     points.n_context = n_context > points.n_shared ? n_context : 0;
     const int64_t n_kept = std::max(points.n_shared, points.n_context);
+    const json context_chars = json_value(data, "context_branch_points_chars", json::array());
     for (const auto & chars : json_value(data, "branch_points_chars", json::array())) {
         const llama_tokens head = server_prompt_head_tokens(vocab, data, chars.get<size_t>());
         int64_t n = 0;
@@ -220,10 +222,15 @@ static server_prompt_points server_prompt_points_of(const llama_vocab * vocab, c
         }
         if (n >= 64 && n < n_kept && !points.kept(n)) {
             points.branch.push_back(n);
+            if (std::find(context_chars.begin(), context_chars.end(), chars) != context_chars.end()) {
+                points.context_branch.push_back(n);
+            }
         }
     }
-    std::sort(points.branch.begin(), points.branch.end());
-    points.branch.erase(std::unique(points.branch.begin(), points.branch.end()), points.branch.end());
+    for (auto * branch : { &points.branch, &points.context_branch }) {
+        std::sort(branch->begin(), branch->end());
+        branch->erase(std::unique(branch->begin(), branch->end()), branch->end());
+    }
     return points;
 }
 
@@ -288,11 +295,15 @@ struct server_slot {
 
     // Prompt tokens [n0, n1) of the slot went into the batch being decoded, ending at batch row `row_end`. A memory
     // that can save an earlier state (llama_state_seq_at_align) is checkpointed inside them once they are decoded,
-    // instead of stopping the batch at each checkpoint (see checkpoint_decoded_prompt()).
+    // instead of stopping the batch at each checkpoint (see checkpoint_decoded_prompt()). A memory that cannot keeps
+    // the state after n_kept of the prompt's tokens inside the batch when asked to (llama_state_seq_keep_at), for a
+    // checkpoint once the rows up to `kept_row_end` are decoded (see checkpoint_kept_state()); 0 for none.
     struct {
         int64_t n0 = 0;
         int64_t n1 = 0;
         int32_t row_end = -1;
+        int64_t n_kept = 0;
+        int32_t kept_row_end = -1;
     } prompt_batch;
 
     // generation props
@@ -691,6 +702,7 @@ struct server_slot {
     void release() {
         end_request();
         prompt_batch.row_end = -1;
+        prompt_batch.n_kept  = 0;
         collect_usage();
 
         if (is_processing()) {
@@ -1404,7 +1416,12 @@ private:
             SRV_WRN("prompt cache is on disk in %s, size limit: %d MiB\n", params_base.cache_disk.c_str(), params_base.cache_disk_mib);
 
             prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_disk_mib, 0);
-            prompt_cache->use_dir(params_base.cache_disk, prompt_cache_fingerprint(model_fp));
+            try {
+                prompt_cache->use_dir(params_base.cache_disk, prompt_cache_fingerprint(model_fp));
+            } catch (const std::exception & e) {
+                SRV_ERR("%s: %s\n", __func__, e.what());
+                return false;
+            }
         } else if (params_base.cache_ram_mib != 0) {
             if (params_base.cache_ram_mib < 0) {
                 SRV_WRN("prompt cache is enabled, size limit: %s\n", "no limit");
@@ -1682,6 +1699,16 @@ private:
             const bool cache_task = prompt_cache && task.type == SERVER_TASK_TYPE_COMPLETION;
 
             update_cache = update_cache && cache_task;
+
+            // a file of the slot's last request waits for the state it kept, which this task's changes would lose; the
+            // writer leaves the disk to the task
+            if (prompt_cache) {
+                prompt_cache->set_idle(false);
+                prompt_cache->fill_kept(ctx, ret->id);
+            }
+            // what the slot can reuse counts only checkpoints it has: one the memory no longer holds goes before the
+            // slot is ranked against the cache (another slot's batch kept another state, or an operation changed it)
+            drop_lost_kept_checkpoints(*ret);
 
             // A state that cannot be rolled back, or only within a sliding window, reuses the slot's prompt only up
             // to its end or one of its checkpoints, so a cached prompt (a shared prefix, an earlier conversation) may
@@ -2461,6 +2488,83 @@ private:
         }
     }
 
+    // A checkpoint at the state the memory kept inside the decoded batch (prompt_batch.n_kept). The memory holds it:
+    // the slot takes it into host memory only when it uses it (take_kept_checkpoint), so that a prompt that no later
+    // one parts from there pays nothing for it.
+    void checkpoint_kept_state(server_slot & slot) {
+        const int64_t n = slot.prompt_batch.n_kept;
+        slot.prompt_batch.n_kept = 0;
+        if (!llama_state_seq_can_save_at(ctx, slot.id, n)) {
+            SLT_WRN(slot, "cannot save the state after %" PRId64 " tokens\n", n);
+            return;
+        }
+        // the memory keeps one state: the slot's checkpoints at the ones it kept before are gone (another slot's go
+        // before that slot is ranked, drop_lost_kept_checkpoints)
+        drop_lost_kept_checkpoints(slot);
+        if (checkpoint_room(slot, 0, n)) {
+            server_prompt_checkpoint checkpoint = {};
+            checkpoint.pos_min   = (llama_pos) n - 1;
+            checkpoint.pos_max   = (llama_pos) n - 1;
+            checkpoint.n_tokens  = n;
+            checkpoint.kept      = true;
+            add_checkpoint(slot, std::move(checkpoint));
+        }
+    }
+
+    // Takes a checkpoint the memory holds (checkpoint_kept_state) into host memory, to restore it. False when the
+    // memory no longer has it: an operation changed the sequence before it, or a later batch kept another state.
+    bool take_kept_checkpoint(server_slot & slot, server_prompt_checkpoint & checkpoint) {
+        if (!checkpoint.in_memory()) {
+            return true;
+        }
+        const int64_t n = checkpoint.n_tokens;
+        if (!llama_state_seq_can_save_at(ctx, slot.id, n)) {
+            return false;
+        }
+        server_ssd_reservation reservation = server_state_reserve(ctx, llama_state_seq_get_size_at(ctx, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY, n));
+        if (!reservation) {
+            return false;
+        }
+        auto taken = server_get_checkpoint_at(ctx, slot.id, n, checkpoint.pos_min);
+        reservation.commit();
+        checkpoint.data = std::move(taken.data);
+        llama_ssd_host_note_memory_change(ctx);
+        return true;
+    }
+
+    // The slot's checkpoints at a state the memory kept that the memory no longer holds (llama_state_seq_can_save_at,
+    // the one test of whether it is there).
+    void drop_lost_kept_checkpoints(server_slot & slot) {
+        auto & checkpoints = slot.prompt.checkpoints;
+        for (auto it = checkpoints.begin(); it != checkpoints.end();) {
+            if (it->in_memory() && !llama_state_seq_can_save_at(ctx, slot.id, it->n_tokens)) {
+                SLT_WRN(slot, "dropped a context checkpoint the memory no longer holds (n_tokens = %" PRId64 ")\n", it->n_tokens);
+                it = checkpoints.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    // The slot's last checkpoint `pick` accepts, in host memory: one the memory held is taken from it, and one it no
+    // longer has is dropped on the way.
+    template <typename F>
+    server_prompt_checkpoint * pick_checkpoint(server_slot & slot, F && pick) {
+        auto & checkpoints = slot.prompt.checkpoints;
+        for (auto it = checkpoints.end(); it != checkpoints.begin();) {
+            --it;
+            if (!pick(*it)) {
+                continue;
+            }
+            if (take_kept_checkpoint(slot, *it)) {
+                return &*it;
+            }
+            SLT_WRN(slot, "dropped a context checkpoint the memory no longer holds (n_tokens = %" PRId64 ")\n", it->n_tokens);
+            it = checkpoints.erase(it);
+        }
+        return nullptr;
+    }
+
     // Puts the first `n` prompt tokens of the slot, the prompt part other conversations share, in the prompt cache,
     // where a conversation started later, or after a restart, finds it: with the sequence's current state (current,
     // which must be the state after them) or with the earlier state a memory that can save one has after them, and
@@ -2480,7 +2584,7 @@ private:
         prefix.checkpoints.splice(prefix.checkpoints.end(), checkpoints, checkpoints.begin(), lent_end);
         SLT_INF(slot, "keeping the shared prompt prefix of %" PRId64 " tokens\n", n);
         try {
-            prompt_cache->save(prefix, current, ctx, slot.id, slot.cache_seq_rm_type);
+            prompt_cache->save(prefix, current, ctx, slot.id, slot.cache_seq_rm_type, true);
         } catch (...) {
             checkpoints.splice(checkpoints.begin(), prefix.checkpoints);
             throw;
@@ -2510,14 +2614,14 @@ private:
                 it = server_prompt_checkpoint_over_count(checkpoints, points, checkpoint_at_align, n_new, params_base.n_ctx_checkpoints)) {
             erase(it, "count");
         }
-        server_ssd_reservation reservation(ctx, bytes);
+        server_ssd_reservation reservation = server_state_reserve(ctx, bytes);
         while (!reservation) {
             if (checkpoints.empty()) {
                 SLT_WRN(slot, "skipping a context checkpoint of %.3f MiB: no room in the memory limit\n", (float) bytes / 1024 / 1024);
                 return {};
             }
             erase(checkpoints.begin(), "memory");
-            reservation = server_ssd_reservation(ctx, bytes);
+            reservation = server_state_reserve(ctx, bytes);
         }
         return reservation;
     }
@@ -2526,9 +2630,9 @@ private:
         const auto & cur = slot.prompt.checkpoints.emplace_back(std::move(checkpoint));
 
         SLT_WRN(slot,
-                "created context checkpoint %d of %d (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
+                "created context checkpoint %d of %d (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB%s)\n",
                 (int) slot.prompt.checkpoints.size(), params_base.n_ctx_checkpoints, cur.pos_min,
-                cur.pos_max, cur.n_tokens, (float) cur.data.size() / 1024 / 1024);
+                cur.pos_max, cur.n_tokens, (float) cur.data.size() / 1024 / 1024, cur.in_memory() ? ", in the memory" : "");
     }
 
     // Recurrent targets cannot commit a verifier batch directly: evaluating
@@ -2929,6 +3033,13 @@ private:
         }
     }
 
+    // the state blocks kept for the requests in progress go once none is (server_state_bytes_allocate)
+    void release_state_spares() {
+        if (server_state_bytes_release() > 0) {
+            llama_ssd_host_note_memory_change(ctx);
+        }
+    }
+
     void update_slots() {
         // check if all slots are idle
         {
@@ -2943,6 +3054,10 @@ private:
 
             if (all_idle) {
                 SRV_INF("%s", "all slots are idle\n");
+                release_state_spares();
+                if (prompt_cache) {
+                    prompt_cache->set_idle(true);
+                }
 
                 return;
             }
@@ -3299,9 +3414,7 @@ private:
                                     SLT_WRN(slot, "n_past = %d, slot.prompt.tokens.size() = %d, seq_id = %d, pos_min = %d, n_swa = %d\n", n_past, (int) slot.prompt.tokens.size(), slot.id, pos_min, n_swa);
 
                                     // search for a context checkpoint
-                                    const auto it = std::find_if(
-                                        slot.prompt.checkpoints.rbegin(),
-                                        slot.prompt.checkpoints.rend(),
+                                    server_prompt_checkpoint * const it = pick_checkpoint(slot,
                                         [&, func_name = __func__](const auto & cur) {
                                             // guarantee that a checkpoint will result in at least one token being processed [TAG_PROMPT_LOGITS]
                                             LOG_INF("slot %12.*s: id %2d | task %d | Checking checkpoint with [%d, %d] against %d...\n", 12,
@@ -3317,7 +3430,7 @@ private:
                                         }
                                     );
 
-                                    bool do_reset = it == slot.prompt.checkpoints.rend();
+                                    bool do_reset = it == nullptr;
 
                                     if (!do_reset) {
                                         // restore the context checkpoint
@@ -3404,7 +3517,9 @@ private:
 
                         if (slot.ctx_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
                                 slot.ctx_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS) {
-                            const server_prompt_checkpoint * checkpoint = server_prompt_find_checkpoint_before_pos(slot.prompt, p0);
+                            const server_prompt_checkpoint * checkpoint = pick_checkpoint(slot, [&](const server_prompt_checkpoint & cp) {
+                                return &cp == server_prompt_find_checkpoint_before_pos(slot.prompt, p0);
+                            });
 
                             if (checkpoint != nullptr) {
                                 const size_t checkpoint_size = checkpoint->data.size();
@@ -3580,6 +3695,21 @@ private:
                         slot.prompt_batch.row_end = batch.n_tokens;
                     }
 
+                    // A memory checkpointed only between batches does not stop the batch where the user's context
+                    // parts (another mode, commands the user approved), which would cost a pass over the weights: it
+                    // keeps the state there inside the batch when it can.
+                    slot.prompt_batch.n_kept = 0;
+                    if (do_checkpoint && n_tokens_cur > 0 && !has_mtmd) {
+                        const int64_t n_kept = slot.task->points.context_branch_in(n_batch_start, slot.prompt.n_tokens());
+                        if (n_kept >= 64 && prompt_cache) {
+                            prompt_cache->fill_kept(ctx, -1);
+                        }
+                        if (n_kept >= 64 && llama_state_seq_keep_at(ctx, slot.id, n_kept)) {
+                            slot.prompt_batch.n_kept       = n_kept;
+                            slot.prompt_batch.kept_row_end = batch.n_tokens;
+                        }
+                    }
+
                     // entire prompt has been processed
                     if (slot.prompt.n_tokens() == slot.task->n_tokens()) {
                         slot.state = SLOT_STATE_DONE_PROMPT;
@@ -3628,9 +3758,16 @@ private:
                     // do not checkpoint after mtmd chunks
                     do_checkpoint = do_checkpoint && !has_mtmd;
 
-                    // no need to create checkpoints that are too close together, except at the points
+                    // no need to create checkpoints that are too close together, except at the points, nor one the
+                    // slot has (the one it restored to start this batch); one the memory no longer holds counts for
+                    // neither
+                    if (do_checkpoint) {
+                        drop_lost_kept_checkpoints(slot);
+                    }
                     do_checkpoint = do_checkpoint && (at_point || slot.prompt.checkpoints.empty() ||
                         slot.prompt.n_tokens() - n_tokens_cur > slot.prompt.checkpoints.back().n_tokens + 64);
+                    do_checkpoint = do_checkpoint && std::none_of(slot.prompt.checkpoints.begin(), slot.prompt.checkpoints.end(),
+                        [&](const server_prompt_checkpoint & cp) { return cp.n_tokens == slot.prompt.n_tokens() - n_tokens_cur; });
                     SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
 
                     // note: we create the checkpoint before calling llama_decode(), so the current batch is not
@@ -3767,6 +3904,9 @@ private:
             for (auto & slot : slots) {
                 if (slot.prompt_batch.row_end > 0 && slot.prompt_batch.row_end <= i_next && slot.task) {
                     checkpoint_decoded_prompt(slot);
+                }
+                if (slot.prompt_batch.n_kept > 0 && slot.prompt_batch.kept_row_end <= i_next && slot.task) {
+                    checkpoint_kept_state(slot);
                 }
             }
 
@@ -4074,6 +4214,21 @@ private:
             }
         }
 
+        // the files of the requests done that wait for a state the memory kept (server_prompt_cache::fill_kept)
+        bool processing = false;
+        for (const auto & slot : slots) {
+            processing = processing || slot.is_processing();
+            if (prompt_cache && !slot.is_processing()) {
+                prompt_cache->fill_kept(ctx, slot.id);
+            }
+        }
+        if (!processing) {
+            release_state_spares();
+        }
+        if (prompt_cache) {
+            prompt_cache->set_idle(!processing);
+        }
+
         SRV_DBG("%s", "run slots completed\n");
     }
 
@@ -4169,6 +4324,7 @@ server_context_meta server_context::get_meta() const {
 // generator-like API for HTTP response generation
 // may have bypass_sleep = true if the task does not use ctx_server
 struct server_res_generator : server_http_res {
+    server_request_in_flight in_flight; // from the route's start to the response's end
     server_response_reader rd;
     server_usage_request_ptr usage;
     server_res_generator(server_queue & queue_tasks, server_response & queue_results, int sleep_idle_seconds, bool bypass_sleep = false)

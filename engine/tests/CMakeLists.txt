@@ -133,6 +133,12 @@ add_test(NAME q2_0 COMMAND test-q2_0)
 set_property(TEST q2_0 PROPERTY LABELS unit)
 inferssd_ci_test(test-q2_0 q2_0)
 
+# The standard the engine's sources are written for, whatever the compiler's default (test-cxx-standard.cpp).
+add_executable(test-cxx-standard ssd/test-cxx-standard.cpp)
+add_test(NAME cxx_standard COMMAND test-cxx-standard)
+set_property(TEST cxx_standard PROPERTY LABELS unit)
+inferssd_ci_test(test-cxx-standard cxx_standard)
+
 add_executable(test-diffusion-sampling test-diffusion-sampling.cpp
     ../src/llama-diffusion-sampling.cpp ../src/models/magi2-preview-pipeline.cpp)
 target_compile_features(test-diffusion-sampling PRIVATE cxx_std_17)
@@ -1059,6 +1065,12 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     endif()
     llama_test(test-llama-archs NAME test-llama-archs-nextn ARGS --nextn -s 42)
     inferssd_ci_test(test-llama-archs test-llama-archs-nextn)
+    # a recurrent state kept inside a ubatch, on the CPU alone
+    llama_test(test-llama-archs NAME test-llama-archs-keep-at ARGS --keep-at -s 42)
+    inferssd_ci_test(test-llama-archs test-llama-archs-keep-at)
+    # ... and random operations on it against a model of its rule, at fixed seeds
+    llama_test(test-llama-archs NAME test-llama-archs-keep-random ARGS --keep-random)
+    inferssd_ci_test(test-llama-archs test-llama-archs-keep-random)
 endif()
 
 llama_build_and_test(test-chat-peg-parser.cpp peg-parser/simple-tokenize.cpp)

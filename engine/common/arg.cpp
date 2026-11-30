@@ -1412,7 +1412,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--cache-disk"}, "PATH",
         "keep the prompt cache in this directory instead of in memory (replaces --cache-ram); cached prompts, "
         "including the shared prefix of the leading system messages and tools, outlive the server and are found "
-        "again by a server running the same model file and build (default: disabled)",
+        "again by a server running the same model file and build; one server at a time uses a directory "
+        "(default: disabled)",
         [](common_params & params, const std::string & value) {
             params.cache_disk = value;
         }

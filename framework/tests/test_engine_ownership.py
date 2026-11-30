@@ -500,6 +500,68 @@ def test_command_mode_checks_natural_exit_and_descendants(
     assert result == expected
 
 
+@pytest.mark.parametrize("unit", [None, "inferssd-x.scope"])
+def test_a_container_worker_proves_cleanup_by_the_server_group(tmp_path, monkeypatch, unit):
+    # A container's cgroup also holds the processes that started the launch: its first process,
+    # the controller, the guardian. Only a scope of the launch's own must be left to the worker.
+    out = tmp_path / "run"
+    out.mkdir()
+
+    class Lease:
+        fd = 88
+
+        def __init__(self, *a, **kw):
+            pass
+
+        def check(self):
+            pass
+
+        def close(self):
+            pass
+
+    class Resources:
+        baseline, scope = None, tmp_path / "cgroup"
+
+        def __init__(self, *_):
+            pass
+
+        def prepare(self):
+            return {}
+
+        def sample(self, pid):
+            return {}
+
+    child = SimpleNamespace(pid=123, returncode=0, poll=lambda: 0)
+    sleeps = []
+
+    def sleep(_):
+        sleeps.append(1)
+        if len(sleeps) > 3:
+            raise KeyboardInterrupt("worker kept the lock")
+
+    monkeypatch.setattr(worker, "Lease", Lease)
+    monkeypatch.setattr(worker, "Resources", Resources)
+    monkeypatch.setattr(worker.subprocess, "Popen", lambda *a, **kw: child)
+    monkeypatch.setattr(
+        worker,
+        "stop_owned",
+        lambda *a: {"group_gone": True, "forced_kill": False, "orphaned_descendants": False},
+    )
+    monkeypatch.setattr(worker, "scope_pids", lambda _: {1, 7, os.getpid()})
+    monkeypatch.setattr(worker.signal, "signal", lambda *a: None)
+    monkeypatch.setattr(worker.time, "sleep", sleep)
+    monkeypatch.setenv("INFERSSD_INTERNAL_SERVER_ENV", "{}")
+    arguments = argparse.Namespace(socket="unused", lock_dev=1, lock_ino=2)
+    specification = {"directory": str(out), "argv": ["fixture"], "command_mode": True, "unit": unit}
+    if unit is not None:
+        with pytest.raises(KeyboardInterrupt, match="kept the lock"):
+            worker.run_worker(arguments, specification, policy(tmp_path, "linux"))
+        return
+    assert worker.run_worker(arguments, specification, policy(tmp_path, "linux")) == 0
+    receipt = json.loads((out / "ownership.json").read_text())
+    assert receipt["server"] == {"owned_processes_gone": True, "resource_scope_gone": True}
+
+
 def test_inherited_batch_fd_must_match_existing_lock_inode(tmp_path):
     claim = reserve(str(tmp_path / "run"))
     p = policy(tmp_path)

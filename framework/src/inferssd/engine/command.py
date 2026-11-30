@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
+import os
 import signal
 import sys
 import time
@@ -18,6 +20,26 @@ from inferssd.launch.typed_command import specification
 from inferssd.launch.types import LaunchInput, Output
 from inferssd.platform.host import STOP_SIGNALS
 from inferssd.platform.policy import Policy
+
+# io_uring_setup has this number on every Linux architecture.
+IO_URING_SETUP = 425
+
+
+def io_uring_refusal() -> Optional[int]:
+    """The error io_uring_setup returns here, or None where it makes a ring.
+
+    On Linux the engine reads the model through io_uring and through nothing else, so the machine
+    profile and the server fail where the kernel or a seccomp filter refuses it, as Docker 25 and
+    later do by default.
+    """
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.syscall.restype = ctypes.c_long
+    parameters = ctypes.create_string_buffer(120)  # struct io_uring_params, zeroed
+    fd = libc.syscall(ctypes.c_long(IO_URING_SETUP), ctypes.c_long(1), parameters)
+    if fd < 0:
+        return ctypes.get_errno()
+    os.close(fd)
+    return None
 
 
 def run_native(
@@ -37,6 +59,16 @@ def run_native(
     policy = Policy.read(data)
     if policy.platform != args.platform:
         raise ValueError("--platform differs from runtime policy")
+    if sys.platform == "linux" and policy.platform == "linux":
+        refused = io_uring_refusal()
+        if refused is not None:
+            raise ValueError(
+                "the engine reads the model through io_uring, which this system refuses "
+                f"(io_uring_setup: {os.strerror(refused)}). In a Docker container, add "
+                "--security-opt seccomp=unconfined: Docker 25 and later block io_uring by "
+                "default (see docs/docker.md). Elsewhere, check the sysctl "
+                "kernel.io_uring_disabled"
+            )
 
     def emit(event: Output) -> None:
         stream = sys.stdout if event.channel == "stdout" and session is None else sys.stderr

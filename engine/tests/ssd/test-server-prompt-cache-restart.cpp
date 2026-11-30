@@ -221,8 +221,12 @@ static void save_completed_prefix(const common_params & params, std::optional<fl
 }
 
 static void test_import_replacement(common_params params, const fs::path & work) {
-    const auto source = fs::directory_iterator(params.cache_disk)->path();
-    require(source.extension() == ".prompt", "expected the saved prefix file");
+    fs::path source;
+    for (const auto & item : fs::directory_iterator(params.cache_disk)) {
+        require(item.path().extension() != ".prompt" || source.empty(), "expected one saved prefix file");
+        source = item.path().extension() == ".prompt" ? item.path() : source;
+    }
+    require(!source.empty(), "expected the saved prefix file");
     const auto dir = work / "imported-prefixes";
     require(fs::create_directory(dir), "could not create the prefix import directory");
     const auto imported = dir / "prefix.prompt";
