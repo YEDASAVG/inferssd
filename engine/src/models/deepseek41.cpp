@@ -2,7 +2,6 @@
 #include "models.h"
 #include "deepseek41-candidate.h"
 #include "deepseek41-engram.h"
-#include "deepseek41-prefill-tail.h"
 
 #include "llama-engram.h"
 #include "llama-impl.h"
@@ -50,56 +49,6 @@
 //  - no per-layer input embedding extraction and no MTP graph.
 
 namespace {
-
-// Keep input tensors full-sized: set_input and cache accounting still describe
-// the original ubatch. Only graph consumers take these query-row views.
-ggml_tensor * dsv41_tail_mask(ggml_context * ctx, ggml_tensor * mask, int64_t offset, int64_t rows) {
-    if (offset == 0) { return mask; }
-    GGML_ASSERT(mask && mask->ne[2] == 1 && mask->ne[3] == 1 && offset + rows <= mask->ne[1]);
-    return ggml_view_4d(ctx, mask, mask->ne[0], rows, 1, 1,
-            mask->nb[1], mask->nb[2], mask->nb[3], offset*mask->nb[1]);
-}
-
-ggml_tensor * dsv41_tail_raw_kv(ggml_context * ctx, ggml_tensor * kv, int64_t offset) {
-    if (!offset) { return kv; }
-    // The raw cache still has cells for every original row. Initialize dead
-    // prefix cells too: an attention backend may load masked keys before applying
-    // the mask, and uninitialized NaNs must not contaminate the live suffix.
-    ggml_tensor * prefix = ggml_fill(ctx, ggml_new_tensor_3d(ctx, kv->type, kv->ne[0], kv->ne[1], offset), 0.0f);
-    return ggml_concat(ctx, prefix, kv, 2);
-}
-
-bool dsv41_tail_graph_eligible(const llm_graph_params & params, const dsv41_prefill_tail_plan & plan) {
-    if (!dsv41_prefill_tail_batch(params.cparams, params.ubatch, params.n_outputs, plan)) { return false; }
-    const auto * memory = static_cast<const llama_kv_cache_dsv4_context *>(params.mctx);
-    // The current DSV4 cache refuses partial removal without rollback planes.
-    // Do not enable this optimization if rollback support is added/enabled.
-    return memory && memory->get_csa_state()->get_n_rs_seq() == 0 &&
-        memory->get_hca_state()->get_n_rs_seq() == 0 && memory->get_lid_state()->get_n_rs_seq() == 0;
-}
-
-class llm_graph_input_dsv41_tail : public llm_graph_input_i {
-public:
-    llm_graph_input_dsv41_tail(const llm_graph_params & params, dsv41_prefill_tail_plan plan, bool cropped) :
-        cp(params.cparams), plan(plan), cropped(cropped) {}
-
-    void set_input(const llama_ubatch *) override {
-        if (cropped && cp.dsv41_prefill_tail_reported && !cp.dsv41_prefill_tail_reported->exchange(true)) {
-            // Emitted only when an actual batch populates a graph with the cut.
-            LLAMA_LOG_INFO("%s: using bounded DeepSeek prefill tail (%" PRId64 " rows)\n", __func__, plan.rows);
-        }
-    }
-
-    bool can_reuse(const llm_graph_params & params) override {
-        // A same-sized batch can request a different output row, positions, or
-        // embedding extraction. Such a batch must rebuild the full graph.
-        return cropped == dsv41_tail_graph_eligible(params, plan);
-    }
-private:
-    llama_cparams cp;
-    dsv41_prefill_tail_plan plan;
-    bool cropped;
-};
 
 float dsv41_rope_attn_factor(float freq_scale, float ext_factor) {
     if (ext_factor == 0.0f) {
@@ -508,23 +457,18 @@ ggml_tensor * llm_build_deepseek41::build_inp_engram(int il) {
     ggml_tensor * rows = inp->rows;
     res->add_input(std::move(inp));
 
-    const int64_t nt = n_tokens - tail_offset;
-    if (tail_offset) {
-        rows = ggml_view_1d(ctx0, rows, n_cols*nt, n_cols*tail_offset*rows->nb[0]);
-    }
-
     // gather then flatten, laying the buckets out slowest, as the reference does
     ggml_tensor * emb = nullptr;
     if (hparams.engram_e4m3_e8m0_32_row264) {
         ggml_tensor * args[] = { model.layers[il].engram_embd, rows };
-        emb = ggml_custom_4d(ctx0, GGML_TYPE_F32, key_len, n_cols, nt, 1,
+        emb = ggml_custom_4d(ctx0, GGML_TYPE_F32, key_len, n_cols, n_tokens, 1,
                              args, 2, dsv41_engram_decode_op, GGML_N_TASKS_MAX, nullptr);
         ggml_backend_sched_set_tensor_backend(sched, rows, backend_cpu);
         ggml_backend_sched_set_tensor_backend(sched, emb, backend_cpu);
     } else {
         emb = ggml_get_rows(ctx0, model.layers[il].engram_embd, rows);
     }
-    emb = ggml_reshape_2d(ctx0, emb, key_len * n_cols, nt);
+    emb = ggml_reshape_2d(ctx0, emb, key_len * n_cols, n_tokens);
     cb(emb, "engram_embd", il);
 
     return emb;
@@ -695,7 +639,7 @@ ggml_tensor * llm_build_deepseek41::build_raw_attention(
 
     const llama_kv_cache_dsv4_raw_context * mctx_cur = inp_attn->mctx;
 
-    ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, dsv41_tail_raw_kv(ctx0, kv, tail_offset), inp_attn->get_k_idxs(), il));
+    ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, kv, inp_attn->get_k_idxs(), il));
 
     ggml_tensor * kq_mask = inp_attn->get_kq_mask();
 
@@ -941,18 +885,12 @@ ggml_tensor * llm_build_deepseek41::build_attention_v41(
         ggml_tensor * inp_pos,
         int il) const {
     const auto & layer = model.layers[il];
-    auto raw = *inp_dsv4->get_raw();
-    llm_graph_input_dsv4_raw * inp_attn = &raw;
+    llm_graph_input_dsv4_raw * inp_attn = inp_dsv4->get_raw();
 
     const int64_t n_embd_head      = hparams.n_embd_head_k();
     const int64_t n_embd_head_rope = hparams.n_rot();
     const int64_t nt               = cur->ne[1];
     const int64_t ratio            = hparams.dsv4_compress_ratios[il];
-
-    if (tail_offset) {
-        GGML_ASSERT(!hparams.dsv41_is_kv_source(il));
-        raw.self_kq_mask_cnv = dsv41_tail_mask(ctx0, raw.self_kq_mask_cnv, tail_offset, nt);
-    }
 
     GGML_ASSERT(n_embd_head == n_embd_head_v);
     GGML_ASSERT(n_head % hparams.dsv4_o_group_count == 0);
@@ -996,8 +934,7 @@ ggml_tensor * llm_build_deepseek41::build_attention_v41(
     // plan produced them.
     const bool use_csa = (uint32_t) ratio == inp_dsv4->mctx->get_csa_state()->get_ratio();
 
-    auto inp_comp = use_csa ? inp_dsv4->get_csa() : inp_dsv4->get_hca();
-    inp_comp.kq_mask = dsv41_tail_mask(ctx0, inp_comp.kq_mask, tail_offset, nt);
+    const auto & inp_comp = use_csa ? inp_dsv4->get_csa() : inp_dsv4->get_hca();
 
     const llama_dsv4_comp_state * comp_state = use_csa
         ? inp_dsv4->mctx->get_csa_state()
@@ -1107,9 +1044,6 @@ ggml_tensor * llm_build_deepseek41::build_attention_v41(
         GGML_ASSERT(hparams.dsv4_compress_ratios[source] == hparams.dsv4_compress_ratios[il]);
         GGML_ASSERT(hparams.dsv41_kv_source[il] == hparams.dsv41_kv_source[source]);
         top_k_mask = top_k_masks[source];
-        if (tail_offset && top_k_mask && top_k_mask->ne[1] != nt) {
-            top_k_mask = dsv41_tail_mask(ctx0, top_k_mask, tail_offset, nt);
-        }
         n_top_k    = top_k_counts[source];
         GGML_ASSERT(top_k_mask != nullptr && "an index source must be built before its readers");
         GGML_ASSERT(top_k_mask->ne[0] == inp_comp.kq_mask->ne[0] && top_k_mask->ne[1] == inp_comp.kq_mask->ne[1] &&
@@ -1127,7 +1061,7 @@ ggml_tensor * llm_build_deepseek41::build_attention_v41(
 
     const llama_kv_cache_dsv4_raw_context * mctx_raw = inp_attn->mctx;
 
-    ggml_build_forward_expand(gf, mctx_raw->cpy_k(ctx0, dsv41_tail_raw_kv(ctx0, kv, tail_offset), inp_attn->get_k_idxs(), il));
+    ggml_build_forward_expand(gf, mctx_raw->cpy_k(ctx0, kv, inp_attn->get_k_idxs(), il));
 
     ggml_tensor * raw_k = mctx_raw->get_k(ctx0, il);
     cb(raw_k, "raw_k", il);
@@ -1152,8 +1086,8 @@ ggml_tensor * llm_build_deepseek41::build_attention_v41(
     ggml_tensor * kq_mask = ggml_concat(ctx0, raw_mask, comp_mask, 0);
     cb(kq_mask, "kq_mask", il);
 
-    const int64_t n_kv_max = top_k_mask && raw.sparse_raw_key_bound > 0
-        ? int64_t(raw.sparse_raw_key_bound) + n_top_k
+    const int64_t n_kv_max = top_k_mask && inp_attn->sparse_raw_key_bound > 0
+        ? int64_t(inp_attn->sparse_raw_key_bound) + n_top_k
         : 0;
 
     out = build_attn_mha(q, k_all, k_all, nullptr, kq_mask, layer.attn_sinks,
@@ -1170,16 +1104,9 @@ llm_build_deepseek41::llm_build_deepseek41(const llama_model & model, const llm_
     llm_graph_context(params), model(model) {
     ggml_tensor * cur;
 
-    const auto tail_plan = dsv41_prefill_tail_layout(hparams);
-    const bool crop = dsv41_tail_graph_eligible(params, tail_plan);
-    res->add_input(std::make_unique<llm_graph_input_dsv41_tail>(params, tail_plan, crop));
-
     ggml_tensor * inp = build_inp_embd(model.tok_embd);
     ggml_tensor * inp_pos = build_inp_pos();
-    // The eligibility guard proves the sole output is the last original row.
-    ggml_tensor * inp_out_ids = crop
-        ? ggml_cast(ctx0, ggml_arange(ctx0, float(tail_plan.rows - 1), float(tail_plan.rows), 1.0f), GGML_TYPE_I32)
-        : build_inp_out_ids();
+    ggml_tensor * inp_out_ids = build_inp_out_ids();
     llm_graph_input_dsv4 * inp_dsv4 = build_inp_dsv4();
     llm_graph_input_dsv4_raw * inp_attn = inp_dsv4->get_raw();
     ggml_build_forward_expand(gf, inp_attn->self_kq_mask);
@@ -1197,21 +1124,6 @@ llm_build_deepseek41::llm_build_deepseek41(const llama_model & model, const llm_
     cb(pre_mix, "hc_pre_init", -1);
 
     for (int il = 0; il < n_layer; ++il) {
-        if (crop && il == tail_plan.after + 1) {
-            // After the final shared source, D local windows are the only
-            // cross-row dependencies: D*(W-1)+1 rows preserve the final output
-            // and the live cache suffix required by subsequent decode steps.
-            tail_offset = n_tokens - tail_plan.rows;
-            inpL = ggml_view_3d(ctx0, inpL, n_embd, hc, tail_plan.rows,
-                    inpL->nb[1], inpL->nb[2], tail_offset*inpL->nb[2]);
-            pre_mix = ggml_view_2d(ctx0, pre_mix, hc, tail_plan.rows,
-                    pre_mix->nb[1], tail_offset*pre_mix->nb[1]);
-            inp_pos = ggml_view_1d(ctx0, inp_pos, tail_plan.rows, tail_offset*inp_pos->nb[0]);
-            if (candidate_blocks) {
-                candidate_blocks = ggml_view_2d(ctx0, candidate_blocks, candidate_blocks->ne[0], tail_plan.rows,
-                        candidate_blocks->nb[1], tail_offset*candidate_blocks->nb[1]);
-            }
-        }
         // the engram sits before the block and writes straight into the stream; embedding input has no token ids,
         // so it skips the Engram, like the reference's masked (image) positions
         if (model.engram_index(il) >= 0 && ubatch.token) {
@@ -1306,7 +1218,7 @@ llm_build_deepseek41::llm_build_deepseek41(const llama_model & model, const llm_
     }
 
     if (inp_out_ids) {
-        ggml_tensor * flat = ggml_reshape_2d(ctx0, inpL, n_embd*hc, n_tokens - tail_offset);
+        ggml_tensor * flat = ggml_reshape_2d(ctx0, inpL, n_embd*hc, n_tokens);
         inpL = ggml_reshape_3d(ctx0, ggml_get_rows(ctx0, flat, inp_out_ids), n_embd, hc, n_outputs);
         pre_mix = ggml_get_rows(ctx0, pre_mix, inp_out_ids);
     }

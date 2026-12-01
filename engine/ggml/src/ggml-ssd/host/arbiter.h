@@ -65,6 +65,7 @@ struct snapshot {
     uint64_t file_reserve = 0, refaults = 0, file_updates = 0;
     uint64_t granted = 0, margin_updates = 0, overlap_skips = 0;
     std::string cgroup;
+    gpu_set gpus; // every context's (use_gpu)
 };
 
 class process_arbiter;
@@ -133,6 +134,11 @@ class context_client {
     // GPU tier and the RAM cache share it. The owner publishes its total before it commits an allocation's ticket and
     // after it frees. Off unified memory device memory is not this DRAM and the value is ignored.
     [[nodiscard]] result<void> set_device_held(uint64_t) noexcept;
+    // A GPU this context allocates device memory on, by ggml's device id (its PCI bus id, "domain:bus:device.function";
+    // null when the backend reports none), before the context's first admission. The ledger reads the video memory of
+    // the discrete GPUs every context of the process named, and of every discrete GPU when one named has no id
+    // (gpu_set). Allowed before configure.
+    [[nodiscard]] result<void> use_gpu(const char * pci_bus_id) noexcept;
     [[nodiscard]] result<void> clear_prefill_pages() noexcept { return set_prefill_pages(0); }
     [[nodiscard]] result<uint64_t> dram_bytes(uint64_t host, uint64_t device) const noexcept;
     [[nodiscard]] result<room> measure(uint64_t extra, bool full_boost = false) const noexcept;

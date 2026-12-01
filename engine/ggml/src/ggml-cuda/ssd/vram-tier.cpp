@@ -1374,18 +1374,11 @@ struct tier {
         }
         group_routes.clear();group_first.assign(1,0);
         for(const auto & list:per){group_routes.insert(group_routes.end(),list.begin(),list.end());group_first.push_back(int32_t(group_routes.size()));}
-        // a pass larger than announced (no reserve_accumulate before it): the engine grows here, without making room
-        if(int(group_tokens.size())>group_rows){
-            const size_t pass_known=group_tokens.size()*(4*size_t(latent)*sizeof(float)+32*(sizeof(int32_t)+sizeof(float)));
-            const size_t fixed=group_api->device_bytes(group)?0:size_t(64)<<20;
-            auto ticket=take_unified(pass_known+fixed);
-            char error[512]={};
-            if(group_api->reserve(group,int(group_tokens.size()),int(group_tokens.size())*16,error,sizeof(error)))
-                throw std::runtime_error(error[0]?error:"grouped prefill engine reserve failed");
-            publish_engine_held();
-            ticket.commit();
-            group_rows=int(group_tokens.size());
-        }
+        // Every pass announces its tokens before its reads (reserve_accumulate, and reserve_pass with the prompt's graph),
+        // which sizes the engine: a row for each of them, up to 16 routes a row. The tokens with GPU work are among
+        // them, so a pass with more is a caller's fault, and its rows would not fit the engine's staging.
+        if(int(group_tokens.size())>group_rows)
+            throw std::runtime_error("grouped prefill pass has more tokens with GPU work than its announcement reserved");
         float * rows=group_api->input_rows(group);
         for(size_t row=0;row<group_tokens.size();++row)
             std::memcpy(rows+row*size_t(latent),q+size_t(group_tokens[row])*input_stride,size_t(latent)*sizeof(float));

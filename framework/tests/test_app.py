@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import errno
 import io
 import json
 import sys
@@ -216,6 +217,45 @@ def test_default_policy_leaves_memory_to_the_engine(tmp_path):
     assert policy.max_compressor_growth_bytes is None
     assert policy.max_swap_growth_bytes is None
     assert policy.runtime_seconds is None
+
+
+@pytest.mark.parametrize(
+    "booted,cgroup,budget",
+    [
+        (False, ("1073741824", "0"), 1 << 30),  # a container: its memory limit
+        (False, ("max", "0"), 7),  # an unbounded one, which the launch refuses
+        (True, ("1073741824", "0"), 7),  # systemd makes a scope of the whole machine
+    ],
+)
+def test_a_container_budget_is_its_memory_limit(tmp_path, monkeypatch, booted, cgroup, budget):
+    systemd = tmp_path / "systemd"
+    if booted:
+        systemd.mkdir()
+    monkeypatch.setattr(command, "SYSTEMD", str(systemd))
+    monkeypatch.setattr(command.sys, "platform", "linux")
+    monkeypatch.setattr(command, "scope_memory", lambda _read: cgroup)
+    monkeypatch.setattr(command, "physical_memory", lambda: 7)
+    assert command.memory_budget() == budget
+
+
+def test_native_launch_names_a_refused_io_uring(tmp_path, monkeypatch):
+    path = tmp_path / "policy.json"
+    path.write_text(json.dumps(dict(command.default_policy(tmp_path), platform="linux")))
+    args = SimpleNamespace(
+        result=None,
+        host_facts=None,
+        runtime_policy=path,
+        output_dir=tmp_path / "run",
+        port=8080,
+        platform="linux",
+        machine=None,
+        reprofile=False,
+    )
+    monkeypatch.setattr(engine_command.sys, "platform", "linux")
+    monkeypatch.setattr(engine_command, "io_uring_refusal", lambda: errno.EPERM)
+    monkeypatch.setattr(engine_command, "Runtime", Mock(side_effect=AssertionError("launched")))
+    with pytest.raises(ValueError, match="--security-opt seccomp=unconfined"):
+        engine_command.run_native(args, SimpleNamespace(mode="server", extra=()))
 
 
 @pytest.mark.parametrize("outcome", [0, RuntimeError("request failed"), KeyboardInterrupt()])

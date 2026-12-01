@@ -29,7 +29,8 @@ irm https://github.com/wici-ai/inferssd/releases/latest/download/install.ps1 | i
 
 A release includes prebuilt [macOS](macos-package.md) and [Windows](windows-package.md)
 packages from the same tagged commit. Its installers download that version without developer
-tools on Apple Silicon macOS 15 or later and Windows 10 or 11 x64. Linux still builds from source.
+tools on Apple Silicon macOS 15 or later and Windows 10 or 11 x64. Linux builds from source, or
+runs the release's [Docker image](docker.md) on a machine with an NVIDIA GPU.
 The installer on `main` installs the latest published package:
 
 ```sh
@@ -245,9 +246,9 @@ The [Linux resource prerequisites](testing.md#linux-resource-prerequisites) desc
 
 ### Linux requirements
 
-On Linux the launch runs the server in a systemd scope whose memory limit is the policy's `memory_budget_bytes` and which forbids the server to swap; other programs may still use swap. This needs:
+On Linux the launch runs the server in a systemd scope whose memory limit is the policy's `memory_budget_bytes` and which forbids the server to swap; other programs may still use swap. Without systemd as the init system, as in a container, the launch runs the server in the cgroup it starts in, which must have that memory limit and no swap; `serve` and `cli` take its limit as the budget. For Docker, see [Docker](docker.md). The systemd scope needs:
 
-- systemd as the init system. Most containers, and WSL without systemd enabled, do not provide it.
+- systemd as the init system. WSL without systemd enabled does not provide it.
 - The cgroup v2 unified hierarchy. It is the default on current distributions, for example Ubuntu 22.04 and later, Debian 11 and later, Fedora and RHEL 9.
 - When you do not launch as root: a systemd user manager for your account (a login session, or `loginctl enable-linger`), with the memory controller delegated to it (`Delegate=memory` in a `user@.service` drop-in if your distribution does not already delegate it).
 

@@ -476,14 +476,17 @@ static void test_chat_request_reports_branch_points() {
         std::vector<raw_buffer> files;
         return oaicompat_chat_params_parse(body, opt, files);
     };
-    const auto points = [](const json & params) {
+    const auto points_of = [](const json & params, const char * key) {
         std::vector<std::string> out;
         const std::string prompt = params.at("prompt").get<std::string>();
-        for (const auto & p : json_value(params, "branch_points_chars", json::array())) {
+        for (const auto & p : json_value(params, key, json::array())) {
             out.push_back(prompt.substr(0, p.get<size_t>()));
         }
         return out;
     };
+    const auto points = [&](const json & params) { return points_of(params, "branch_points_chars"); };
+    // the points in the user's context, apart from the tools' (server_prompt_points::context_branch)
+    const auto context_points = [&](const json & params) { return points_of(params, "context_branch_points_chars"); };
 
     json body = {
         {"messages", json::array({{{"role", "system"}, {"content", "App."}},
@@ -499,6 +502,7 @@ static void test_chat_request_reports_branch_points() {
                 params.at("prompt").get<std::string>());
     const std::vector<std::string> tools_points = points(params);
     require(tools_points.size() == 3, "a point where each group of tools ends");
+    require(context_points(params).empty(), "none of them in the user's context");
     // where the renders part, here one byte into the next tag; the server keeps the state of the whole tokens before
     require(tools_points[0] == system + "<tool>read</tool><tool>write</tool><", "after the app's tools: " + tools_points[0]);
     require(tools_points[1] == system + "<tool>read</tool><tool>write</tool><tool>mcp__docs__search</tool><",
@@ -537,6 +541,7 @@ static void test_chat_request_reports_branch_points() {
     const json data_params = parse(with_data);
     const std::string context = "<|im_start|>system\nApp.<|im_end|>\n<|im_start|>system\n<permissions instructions>\nAsk.\n</permissions instructions>";
     require(points(data_params) == std::vector<std::string>({ context }), "a point where the data starts");
+    require(context_points(data_params) == std::vector<std::string>({ context }), "in the user's context");
     require(!data_params.contains(SERVER_USER_CONTEXT_DATA_CHARS), "the request field is not passed on");
 
     // data that names the folder of a plugin's version, which the model sees as 0.0.0 (inferssd/identifiers.h): the
@@ -702,6 +707,84 @@ static void test_chatgpt_detail_modes_share_the_context() {
             "and part where the data starts: " + prompt_prose.substr(at_prose));
 }
 
+// Codex's skills: the user's own skill roots and their skills go to the end of the user's context, so a user with
+// skills of their own shares the context with one without up to there; Codex's system skills and the OpenAI plugins
+// the apps bundle stay, numbered as for a user without skills of their own.
+static void test_responses_user_skills_move() {
+    const std::string head = "<skills_instructions>\n## Skills\nA skill is a set of local instructions.\n";
+    const auto skills = [&](const std::vector<std::pair<std::string, std::string>> & roots,
+                            const std::vector<std::string> & lines) {
+        std::string t = head + "### Skill roots\n";
+        for (const auto & [label, path] : roots) {
+            t += "- `" + label + "` = `" + path + "`\n";
+        }
+        t += "### Available skills\n";
+        for (const auto & line : lines) {
+            t += line + "\n";
+        }
+        return t + "</skills_instructions>";
+    };
+    const std::string permissions = "<permissions instructions>\nApproval policy is `never`.\n</permissions instructions>";
+    const auto convert = [&](const std::string & skills_text) {
+        return server_chat_convert_responses_to_chatcmpl({
+            {"model", "m"},
+            {"input", json::array({
+                {{"role", "developer"}, {"content", json::array({{{"type", "input_text"}, {"text", "You are Codex."}}})}},
+                {{"role", "developer"}, {"content", json::array({{{"type", "input_text"}, {"text", skills_text}},
+                                                                 {{"type", "input_text"}, {"text", permissions}}})}},
+                {{"role", "user"}, {"content", "hi"}},
+            })},
+        });
+    };
+    const auto context_of = [](const json & chat) { return chat.at("messages").at(1).at("content").get<std::string>(); };
+    const auto data_of    = [](const json & chat) { return json_value(chat, SERVER_USER_CONTEXT_DATA_CHARS, (size_t) 0); };
+
+    // macOS: Codex lists the user's root first
+    const std::string sys  = "/Users/infer/.codex/skills/.system";
+    const std::string own  = "/Users/infer/.codex/skills";
+    const std::string none = skills({ { "r0", sys } }, { "- imagegen: Images. (file: r0/imagegen/SKILL.md)",
+                                                         "- skill-creator: Skills. (file: r0/skill-creator/SKILL.md)" });
+    const std::string with = skills({ { "r0", own }, { "r1", sys } },
+                                    { "- imagegen: Images. (file: r1/imagegen/SKILL.md)",
+                                      "- skill-creator: Skills. (file: r1/skill-creator/SKILL.md)",
+                                      "- release-notes: Notes. (file: r0/release-notes/SKILL.md)" });
+    const json chat_none = convert(none);
+    const json chat_with = convert(with);
+    require(context_of(chat_none) == none + "\n\n" + permissions && data_of(chat_none) == 0,
+            "a user without skills of their own: as sent: " + context_of(chat_none));
+    const std::string moved =
+        "<skills_instructions>\n## More skills\nThe user also installed the skills below. Use them exactly like the "
+        "skills above: when a task matches one, read its SKILL.md first. Their short paths expand with these roots.\n"
+        "### Skill roots\n- `r1` = `" + own + "`\n### Available skills\n"
+        "- release-notes: Notes. (file: r1/release-notes/SKILL.md)\n</skills_instructions>";
+    require(context_of(chat_with) == none + "\n\n" + permissions + "\n\n" + moved,
+            "the user's skills go to the end, the system skills stay as a user without any has them: " +
+                context_of(chat_with));
+    require(data_of(chat_with) == moved.size() + 2, "they are data");
+
+    // Windows with the ChatGPT desktop app: its OpenAI plugins stay with the system skills
+    const std::string wsys = "C:/Users/infer/.codex/skills/.system", bundled = "C:/Users/infer/.codex/plugins/cache/openai-bundled";
+    const std::string wown = "C:/Users/infer/.codex/skills";
+    const json chat_win = convert(skills({ { "r0", wown }, { "r1", wsys }, { "r2", bundled } },
+                                         { "- imagegen: Images. (file: r1/imagegen/SKILL.md)",
+                                           "- pdf:pdf: PDFs. (file: r2/pdf/1.0.0/skills/pdf/SKILL.md)",
+                                           "- notes: Notes. (file: r0/notes/SKILL.md)" }));
+    const std::string win_kept = skills({ { "r0", wsys }, { "r1", bundled } },
+                                        { "- imagegen: Images. (file: r0/imagegen/SKILL.md)",
+                                          "- pdf:pdf: PDFs. (file: r1/pdf/1.0.0/skills/pdf/SKILL.md)" });
+    require(context_of(chat_win).rfind(win_kept + "\n\n" + permissions + "\n\n<skills_instructions>", 0) == 0 &&
+                context_of(chat_win).find("- `r2` = `" + wown + "`\n### Available skills\n- notes: Notes. (file: r2/notes/SKILL.md)\n") !=
+                    std::string::npos,
+            "the plugins stay, the user's root is r2: " + context_of(chat_win));
+
+    // only the user's own roots, or a table Codex does not write so: as sent
+    const std::string only_own = skills({ { "r0", own } }, { "- notes: Notes. (file: r0/notes/SKILL.md)" });
+    require(context_of(convert(only_own)) == only_own + "\n\n" + permissions, "no shared root: as sent");
+    std::string odd = with;
+    odd.replace(odd.find("- `r0`"), 6, "* `r0`");
+    require(context_of(convert(odd)) == odd + "\n\n" + permissions, "another layout: as sent");
+}
+
 int main() {
     try {
         test_supersedes();
@@ -713,6 +796,7 @@ int main() {
         test_chat_request_reports_branch_points();
         test_responses_request_layout();
         test_chatgpt_detail_modes_share_the_context();
+        test_responses_user_skills_move();
     } catch (const std::exception & e) {
         std::fprintf(stderr, "%s\n", e.what());
         return 1;

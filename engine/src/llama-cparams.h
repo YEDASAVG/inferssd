@@ -2,9 +2,7 @@
 
 #include "llama.h"
 
-#include <atomic>
 #include <cstdint>
-#include <memory>
 #include <vector>
 
 #define LLAMA_MAX_SEQ 256
@@ -48,8 +46,6 @@ struct llama_cparams {
     bool pipeline_parallel;
     bool ssd_engram_prefetch = false;
     bool ssd_hc_fused = true;
-    bool dsv41_prefill_tail = false;
-    std::shared_ptr<std::atomic<bool>> dsv41_prefill_tail_reported;
 
     std::vector<bool> embeddings_layer_inp; // [n_layer + 1], extract layer input embeddings
 

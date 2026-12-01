@@ -133,6 +133,12 @@ add_test(NAME q2_0 COMMAND test-q2_0)
 set_property(TEST q2_0 PROPERTY LABELS unit)
 inferssd_ci_test(test-q2_0 q2_0)
 
+# The standard the engine's sources are written for, whatever the compiler's default (test-cxx-standard.cpp).
+add_executable(test-cxx-standard ssd/test-cxx-standard.cpp)
+add_test(NAME cxx_standard COMMAND test-cxx-standard)
+set_property(TEST cxx_standard PROPERTY LABELS unit)
+inferssd_ci_test(test-cxx-standard cxx_standard)
+
 # The queries answered before the parser loads backends (common_params_answer_query): the real parser, compiled here with
 # its backend loader turned into a tripwire, so the test needs no GPU. The parser's --license reads LICENSES, which
 # llama-common does not export from its DLL on Windows, so the test compiles its own copy.
@@ -906,7 +912,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     target_include_directories(test-server-identifiers PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-server-identifiers PRIVATE server-context)
     inferssd_ci_test(test-server-identifiers test-server-identifiers)
-    llama_build_and_test(ssd/test-server-app-versions.cpp)
+    llama_build_and_test(ssd/test-server-app-versions.cpp WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
     target_include_directories(test-server-app-versions PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-server-app-versions PRIVATE server-context)
     inferssd_ci_test(test-server-app-versions test-server-app-versions)
@@ -939,6 +945,10 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     target_include_directories(test-server-responses-custom-tools PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-server-responses-custom-tools PRIVATE server-context)
     inferssd_ci_test(test-server-responses-custom-tools test-server-responses-custom-tools)
+    llama_build_and_test(ssd/test-server-context-tools.cpp WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+    target_include_directories(test-server-context-tools PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+    target_link_libraries(test-server-context-tools PRIVATE server-context)
+    inferssd_ci_test(test-server-context-tools test-server-context-tools)
     llama_build_and_test(ssd/test-server-code-mode.cpp WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
                          ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-qwen2.gguf)
     target_include_directories(test-server-code-mode PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
@@ -1004,12 +1014,10 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
 
     llama_build_and_test(test-llama-archs.cpp)
     target_include_directories(test-llama-archs PRIVATE ../src ../ggml/src)
-    llama_test(test-llama-archs NAME test-kv-cache-grow ARGS --kv-grow -s 42)
-    llama_test(test-llama-archs NAME test-dsv41-engram-layouts ARGS --engram-layouts -s 42)
-    llama_test(test-llama-archs NAME test-dsv41-prefill-tail ARGS --prefill-tail -s 42)
-    inferssd_ci_test(test-llama-archs test-dsv41-prefill-tail)
     llama_test(test-llama-archs NAME test-dsv41-sparse-bound ARGS --dsv41-sparse-bound -s 42)
     inferssd_ci_test(test-llama-archs test-dsv41-sparse-bound)
+    llama_test(test-llama-archs NAME test-kv-cache-grow ARGS --kv-grow -s 42)
+    llama_test(test-llama-archs NAME test-dsv41-engram-layouts ARGS --engram-layouts -s 42)
     llama_test(test-llama-archs NAME test-llama-archs-dense-ssd ARGS --dense-ssd -s 42)
     # On the hosted macOS runner's paravirtual GPU it aborts on a MUL_MAT the Metal backend does not encode.
     if (NOT APPLE)
@@ -1023,6 +1031,12 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     endif()
     llama_test(test-llama-archs NAME test-llama-archs-nextn ARGS --nextn -s 42)
     inferssd_ci_test(test-llama-archs test-llama-archs-nextn)
+    # a recurrent state kept inside a ubatch, on the CPU alone
+    llama_test(test-llama-archs NAME test-llama-archs-keep-at ARGS --keep-at -s 42)
+    inferssd_ci_test(test-llama-archs test-llama-archs-keep-at)
+    # ... and random operations on it against a model of its rule, at fixed seeds
+    llama_test(test-llama-archs NAME test-llama-archs-keep-random ARGS --keep-random)
+    inferssd_ci_test(test-llama-archs test-llama-archs-keep-random)
 endif()
 
 llama_build_and_test(test-chat-peg-parser.cpp peg-parser/simple-tokenize.cpp)

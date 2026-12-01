@@ -25,6 +25,7 @@ from inferssd.launch.resources import cmake_gpu_backends
 from inferssd.launch.types import Fact, LaunchInput, Reply
 from inferssd.machine.identity import KFD_NODES
 from inferssd.platform.captured_command import run_captured
+from inferssd.platform.resources import scope_memory
 from inferssd.strategy import inputs as strategy_inputs
 from inferssd.strategy.weights import dense_weights
 
@@ -118,8 +119,8 @@ class NativeHost:
 
 
 HOST_FACTS = frozenset(
-    "gpu_available ss_available systemd cgroup_v2 user_manager memory_controller euid "
-    "memory_kib filesystem gpu_memory gpu_processes port_busy scope_suffix "
+    "gpu_available ss_available systemd cgroup_v2 scope_memory user_manager memory_controller "
+    "euid memory_kib filesystem gpu_memory gpu_processes port_busy scope_suffix "
     "platform_system platform_machine default_threads physical_memory disk_free "
     "runtime_facts model_drive_key engine_gpu_backends cpu_topology model_facts "
     "draft_model_facts decode_steps decode_probe".split()
@@ -188,6 +189,9 @@ class LiveArtifacts:
             return host.exists("/run/systemd/system")
         if name == "cgroup_v2":
             return host.exists("/sys/fs/cgroup/cgroup.controllers")
+        if name == "scope_memory":
+            # The cgroup a launch without systemd runs in: memory.max and memory.swap.max.
+            return list(scope_memory(host.text))
         if name == "memory_kib":
             rows = {
                 line.split()[0]: line.split()[1]

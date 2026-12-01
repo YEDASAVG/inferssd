@@ -2516,7 +2516,8 @@ extern "C" {
 
     // Use finite mask entries as a sparse K/V set. Set 0 to disable.
     // n_kv_max must bound the number of finite entries in every mask row.
-    // stored in op_params[4]; note: currently informational only, the kernels do not read it
+    // Eligible CUDA kernels use this bound to size and gather the finite K/V indices.
+    // Backends or kernels without sparse support continue to use the dense mask.
     GGML_API void ggml_flash_attn_ext_set_n_kv_max(
             struct ggml_tensor * a,
             int32_t              n_kv_max);

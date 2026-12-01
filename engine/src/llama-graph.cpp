@@ -360,6 +360,7 @@ bool llm_graph_input_rs::can_reuse(const llm_graph_params & params) {
 
     res &= head == mctx->get_head();
     res &= rs_z == mctx->get_rs_z();
+    res &= keep == mctx->get_keep();
 
     return res;
 }
@@ -779,6 +780,17 @@ static void dsv4_build_comp_inputs(
     }
 }
 
+static uint32_t dsv4_sparse_decode_key_bound(
+        const llama_cparams & cparams, const llama_kv_cache_dsv4_raw_context * raw, const llama_ubatch & ubatch) {
+    // Keep the original prompt graph (including its cache warming and
+    // reduction order). Gather the finite K/V set for one decode query.
+    if (!cparams.finite_mask_sparse_fa || !cparams.flash_attn || !cparams.causal_attn ||
+            cparams.warmup || cparams.embeddings || ubatch.n_tokens != 1 || !ubatch.pos || ubatch.pos[0] <= 0) {
+        return 0;
+    }
+    return raw->causal_swa_key_bound(ubatch);
+}
+
 void llm_graph_input_dsv4_raw::set_input(const llama_ubatch * ubatch) {
     if (self_k_idxs && self_k_idxs->buffer) {
         mctx->set_input_k_idxs(self_k_idxs);
@@ -835,9 +847,7 @@ bool llm_graph_input_dsv4::can_reuse(const llm_graph_params & params) {
 
     const auto * raw_ctx = mctx->get_raw();
     inp_raw->mctx = raw_ctx;
-    const auto & cp = params.cparams;
-    const uint32_t raw_bound = cp.finite_mask_sparse_fa && cp.flash_attn && cp.causal_attn
-        ? raw_ctx->causal_swa_key_bound(params.ubatch) : 0;
+    const uint32_t raw_bound = dsv4_sparse_decode_key_bound(params.cparams, raw_ctx, params.ubatch);
     res &= inp_raw->sparse_raw_key_bound == raw_bound;
 
     if (inp_raw->self_k_idxs && inp_raw->self_k_idxs->buffer) {
@@ -939,6 +949,7 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
 
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
+    res &= inp_rs->keep == mctx->get_recr()->get_keep();
 
     return res;
 }
@@ -982,6 +993,7 @@ bool llm_graph_input_mem_hybrid_k::can_reuse(const llm_graph_params & params) {
 
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
+    res &= inp_rs->keep == mctx->get_recr()->get_keep();
 
     return res;
 }
@@ -1066,6 +1078,7 @@ bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params)
 
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
+    res &= inp_rs->keep == mctx->get_recr()->get_keep();
 
     return res;
 }
@@ -3245,9 +3258,7 @@ llm_graph_input_dsv4 * llm_graph_context::build_inp_dsv4() const {
     const auto * raw_ctx  = mctx_cur->get_raw();
 
     auto inp_raw = std::make_unique<llm_graph_input_dsv4_raw>(cparams, raw_ctx);
-    if (cparams.finite_mask_sparse_fa && cparams.flash_attn && cparams.causal_attn) {
-        inp_raw->sparse_raw_key_bound = raw_ctx->causal_swa_key_bound(ubatch);
-    }
+    inp_raw->sparse_raw_key_bound = dsv4_sparse_decode_key_bound(cparams, raw_ctx, ubatch);
 
     const int64_t n_stream = mctx_cur->get_csa_plan(ubatch).n_stream;
 
@@ -3331,6 +3342,7 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
 
     inp->head = mctx_cur->get_head();
     inp->rs_z = mctx_cur->get_rs_z();
+    inp->keep = mctx_cur->get_keep();
 
     return inp;
 }

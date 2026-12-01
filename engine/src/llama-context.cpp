@@ -1,5 +1,4 @@
 #include "llama-context.h"
-#include "models/deepseek41-prefill-tail.h"
 #include "llama-node-name.h"
 
 #include "ggml.h"
@@ -46,8 +45,7 @@ static std::atomic<uint64_t> ssd_cpu_sink_context_epoch { 1 };
 
 llama_context::llama_context(
         const llama_model & model,
-              llama_context_params params,
-              bool enable_dsv41_prefill_tail) :
+              llama_context_params params) :
     model(model),
     ssd_runtime(params.ssd_options ? std::make_unique<llama_ssd_context>(*params.ssd_options) : nullptr),
     cvec(std::make_unique<llama_adapter_cvec>()),
@@ -75,6 +73,7 @@ llama_context::llama_context(
     }
 
     cparams.finite_mask_sparse_fa = model.arch == LLM_ARCH_DEEPSEEK41;
+
     cparams.n_threads        = params.n_threads;
     cparams.n_threads_batch  = params.n_threads_batch;
     cparams.yarn_ext_factor  = params.yarn_ext_factor  >= 0.0f ? params.yarn_ext_factor  : hparams.yarn_ext_factor;
@@ -98,15 +97,6 @@ llama_context::llama_context(
     cparams.embeddings_layer_inp.resize(hparams.n_layer + 1, false);
     embd_layer_inp.resize(hparams.n_layer + 1);
     cparams.ctx_other = nullptr;
-
-    // Resolve once per context before the graph consumer is constructed.
-    // Normal entry points enable it; native validation can request a full-row
-    // reference through the internal constructor without a launch setting.
-    cparams.dsv41_prefill_tail = enable_dsv41_prefill_tail && model.arch == LLM_ARCH_DEEPSEEK41 &&
-        !params.embeddings && dsv41_prefill_tail_layout(hparams).rows > 0;
-    if (cparams.dsv41_prefill_tail) {
-        cparams.dsv41_prefill_tail_reported = std::make_shared<std::atomic<bool>>(false);
-    }
 
     cparams.n_ctx            = params.n_ctx           == 0    ? hparams.n_ctx_train           : params.n_ctx;
     // A sequence's context past the trained one holds positions the model has not seen, and its cache memory is
@@ -4089,6 +4079,10 @@ uint32_t llama_context::state_seq_at_align() {
     return memory ? memory->state_write_at_align() : 0;
 }
 
+bool llama_context::state_seq_keep_at(llama_seq_id seq_id, int32_t n_tokens) {
+    return memory && n_tokens > 0 && memory->state_keep_at(seq_id, n_tokens);
+}
+
 bool llama_context::state_seq_can_save_at(llama_seq_id seq_id, int32_t n_tokens) {
     return n_tokens < 0 || (memory && memory->state_can_write_at(seq_id, n_tokens));
 }
@@ -5200,6 +5194,10 @@ uint32_t llama_state_seq_at_align(llama_context * ctx) {
 
 bool llama_state_seq_can_save_at(llama_context * ctx, llama_seq_id seq_id, int32_t n_tokens) {
     return ctx->state_seq_can_save_at(seq_id, n_tokens);
+}
+
+bool llama_state_seq_keep_at(llama_context * ctx, llama_seq_id seq_id, int32_t n_tokens) {
+    return ctx->state_seq_keep_at(seq_id, n_tokens);
 }
 
 llama_pos llama_state_seq_pos_min_at(llama_context * ctx, llama_seq_id seq_id, int32_t n_tokens) {

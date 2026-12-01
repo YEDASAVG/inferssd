@@ -6,6 +6,7 @@
 #include "llama-memory.h"
 #include "llama-memory-recurrent.h"
 
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -74,7 +75,10 @@ public:
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
 
-    void set_commit(const commit_cb & commit) override { mem_attn->set_commit(commit); }
+    void set_commit(const commit_cb & commit) override {
+        mem_attn->set_commit(commit);
+        mem_recr->set_commit(commit);
+    }
     bool set_kv_spill(const std::string & directory, uint32_t resident,
                       const std::function<void(bool)> & synchronize) override {
         return mem_attn->set_kv_spill(directory, resident, synchronize);
@@ -91,6 +95,17 @@ public:
 
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0)       override;
+
+    // the state the recurrent memory kept inside a ubatch (llama_memory_recurrent::state_keep_at), with the attention
+    // cache up to its place
+    bool state_keep_at(llama_seq_id seq_id, llama_pos n_tokens) override;
+    bool state_can_write_at(llama_seq_id seq_id, llama_pos n_tokens) const override;
+    // whether the attention cells of the sequence below position n_tokens are positions 0 .. n_tokens - 1, one each
+    bool prefix_at_indices(llama_seq_id seq_id, llama_pos n_tokens) const;
+    // another sequence's positions [p0, p1) moved to `to`: the kept state goes if a cell it is made of moves
+    // (llama_memory_recurrent::keep_changed)
+    void keep_cells_moved(llama_seq_id seq_id, llama_pos p0, llama_pos p1, const std::function<llama_pos(llama_pos)> & to);
+    void state_write_at(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags, llama_pos n_tokens) const override;
 
     //
     // llama_memory_hybrid specific API

@@ -332,6 +332,12 @@ inline constexpr const char * SERVER_USER_CONTEXT_SYSTEM_MESSAGE = "inferssd_use
 inline constexpr const char * SERVER_USER_CONTEXT_DATA_CHARS = "inferssd_user_context_data_chars";
 
 // A chat request field set by the conversion of a Responses request (server_chat_convert_responses_to_chatcmpl): the
+// names of the tools that the request's user context offers as text at its end, with the data there (the tools of the
+// MCP servers that not every user of the app has, see inferssd/app-versions.h). oaicompat_chat_params_parse reads and
+// removes it, renders the prompt without them, and builds the grammar and the parser of the reply with every tool.
+inline constexpr const char * SERVER_CONTEXT_TOOLS = "inferssd_context_tools";
+
+// A chat request field set by the conversion of a Responses request (server_chat_convert_responses_to_chatcmpl): the
 // names of its custom tools as the prompt offers them, each a function of the one string argument "input".
 // oaicompat_chat_params_parse offers them after the other tools (server_order_tools) and passes the field on; the task
 // keeps it (task_params::custom_tools), and the Responses output calls these tools with custom_tool_call items.

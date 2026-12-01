@@ -247,7 +247,6 @@ def test_cannot_override_index_model_or_owned_listener(tmp_path, extra):
 @pytest.mark.parametrize(
     "fact,value,message",
     [
-        ("systemd", False, "systemd is required"),
         ("cgroup_v2", False, "cgroup v2"),
         ("gpu_available", False, "nvidia-smi"),
     ],
@@ -259,6 +258,46 @@ def test_resource_preparation_refuses_before_materialized_settings(tmp_path, fac
     with pytest.raises(ValueError, match=message):
         resolve(inputs, spec, adapter, out)
     assert not (out / "settings.ssd").exists()
+
+
+def test_without_systemd_the_bounded_cgroup_is_the_scope(tmp_path):
+    inputs, spec, host, _, out = setup(tmp_path)
+    host.update(systemd=False, scope_memory=[str(4 << 30), "0"])
+    result = resolve(inputs, spec, RecordedArtifacts(inputs, host), out)
+    assert result.code == 0 and result.scope == () and result.argv
+
+
+@pytest.mark.parametrize(
+    "limits",
+    [
+        ["max", "0"],  # no --memory
+        [str(4 << 30), "max"],  # --memory-swap -1
+        [str(4 << 30), str(4 << 30)],  # --memory without --memory-swap
+        [str(2 << 30), "0"],  # a budget the container does not hold
+        ["", ""],  # cgroup v1, or no memory controller
+    ],
+)
+def test_without_systemd_an_unbounded_cgroup_is_refused(tmp_path, limits):
+    inputs, spec, host, _, out = setup(tmp_path)
+    host.update(systemd=False, scope_memory=limits)
+    with pytest.raises(ValueError, match="set --memory and --memory-swap to the same size"):
+        resolve(inputs, spec, RecordedArtifacts(inputs, host), out)
+    assert not (out / "settings.ssd").exists()
+
+
+def test_an_unbounded_cgroup_is_refused_before_the_strategy_runs(tmp_path):
+    # The strategy may run the engine (a decode probe loads the model): refuse first.
+    inputs, spec, host, _, out = setup(tmp_path)
+    host.update(systemd=False, scope_memory=["max", "0"])
+    recorded, asked = RecordedArtifacts(inputs, host), []
+
+    def observe(fact):
+        asked.append(fact.name)
+        return recorded(fact)
+
+    with pytest.raises(ValueError, match="--memory-swap"):
+        resolve(inputs, replace(spec, strategy=True), observe, out)
+    assert not {"machine_characteristics", "runtime_facts", "decode_probe"} & set(asked)
 
 
 @pytest.mark.parametrize(

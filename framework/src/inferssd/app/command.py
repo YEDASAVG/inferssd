@@ -16,6 +16,7 @@ from inferssd.launch import typed_command
 from inferssd.launch.resources import data_directory, installed_resources, read_resources
 from inferssd.launch.typed import LOOPBACK, connect_host, listen_host
 from inferssd.platform.captured_command import run_captured
+from inferssd.platform.resources import scope_memory
 from inferssd.platform.windows import win32
 
 
@@ -108,13 +109,32 @@ def physical_memory() -> int:
     raise ValueError("cannot read system RAM; provide --runtime-policy")
 
 
+# Present when systemd is the init system, the test sd_booted() makes.
+SYSTEMD = "/run/systemd/system"
+
+
+def memory_budget() -> int:
+    """The machine's memory, or in a container the container's memory limit.
+
+    Without systemd as the init system, as in a container, a launch runs in the cgroup it starts
+    in (docs/docker.md), so a finite memory.max there is the budget. The launch refuses a cgroup
+    without one, or one that allows swap.
+    """
+    if sys.platform == "linux" and not Path(SYSTEMD).exists():
+        limit, _ = scope_memory(lambda path: Path(path).read_text())
+        if limit.isdigit():
+            return int(limit)
+    return physical_memory()
+
+
 def default_policy(state: Path) -> dict[str, object]:
-    """The whole machine: the engine uses what is available and keeps its own margin."""
+    """The whole machine (or container): the engine uses what is available and keeps its own
+    margin."""
     return {
         "platform": host_platform(),
         "lock_path": str(state / "runtime.lock"),
         "stop_path": str(state / "runtime.stop"),
-        "memory_budget_bytes": physical_memory(),
+        "memory_budget_bytes": memory_budget(),
         "minimum_memlock_bytes": 0,
         "cleanup_seconds": 30,
     }
