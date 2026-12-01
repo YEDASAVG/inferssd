@@ -4,7 +4,8 @@ name: Release
 # (Vulkan and CUDA) packages of one commit, signed. Each reaches the CDN and the installers' package
 # list, which the desktop app follows, as soon as it is checked, not when the slowest is; then one
 # GitHub release holds them all and tags the commit with the version. Every published package is a
-# release's. See docs/macos-package.md and docs/windows-package.md.
+# release's. The Linux CUDA image of the same commit goes to ghcr.io on its own. See
+# docs/macos-package.md, docs/windows-package.md and docs/docker.md.
 on:
   workflow_dispatch:
     inputs:
@@ -108,6 +109,18 @@ jobs:
       ES_PASSWORD: ${{ secrets.ES_PASSWORD }}
       ES_CREDENTIAL_ID: ${{ secrets.ES_CREDENTIAL_ID }}
       ES_TOTP_SECRET: ${{ secrets.ES_TOTP_SECRET }}
+
+  # The Linux CUDA image, pushed to ghcr.io as <version>-cuda and cuda once both architectures are
+  # built. The GitHub release does not wait for it.
+  docker:
+    needs: validate
+    uses: ./.github/workflows/docker.yml
+    permissions:
+      contents: read
+      packages: write
+    with:
+      source_ref: ${{ needs.validate.outputs.revision }}
+      release_tag: ${{ needs.validate.outputs.tag }}
 
   # Each package reaches the CDN and points its package list at it once its own checks pass.
   publish-macos:

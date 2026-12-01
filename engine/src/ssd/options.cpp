@@ -177,7 +177,16 @@ llama_ssd_context::llama_ssd_context(const llama_ssd_options & options)
 }
 
 void llama_ssd_context::attach_backend(ggml_backend_t backend, llama_split_mode mode) {
-    const auto registry = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+    const auto dev = ggml_backend_get_device(backend);
+    // The host ledger reads the video memory of the discrete GPUs the context allocates on, not of every one in the
+    // machine (gpu_set). An integrated GPU's memory is host memory, which the ledger reads as such.
+    if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+        ggml_backend_dev_props props {};
+        ggml_backend_dev_get_props(dev, &props);
+        const auto used = host->use_gpu(props.device_id);
+        if (!used) { throw std::runtime_error(used.error); }
+    }
+    const auto registry = ggml_backend_dev_backend_reg(dev);
     const auto get = reinterpret_cast<ssd::gpu::get_provider_v1>(
         ggml_backend_reg_get_proc_address(registry, "ggml_backend_ssd_provider_v1"));
     // A backend without the provider (the CPU) has no GPU tier: a GPU there runs

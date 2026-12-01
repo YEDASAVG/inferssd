@@ -2,6 +2,12 @@ cmake_minimum_required(VERSION 3.14...3.28) # for add_link_options and implicit 
 project("llama.cpp" C CXX)
 include(CheckIncludeFileCXX)
 
+# The sources are C++17: under C++20, std::filesystem::path::u8string() returns std::u8string.
+# cxx_std_17 is only a minimum, so a compiler that defaults to C++20 (GCC 16) gets no -std flag.
+# Set here rather than in the top-level CMakeLists.txt so that building engine/ directly gets it too.
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
 #set(CMAKE_WARN_DEPRECATED YES)
 set(CMAKE_WARN_UNUSED_CLI YES)
 

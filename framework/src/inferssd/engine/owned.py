@@ -40,6 +40,10 @@ def scope_command(resolution: Resolution, policy: Policy) -> tuple[list[str], Op
             )
         return [], None
     prefix = list(resolution.scope)
+    if not prefix:
+        # Without systemd, as in a container: the cgroup the launch starts in is the scope, and
+        # the worker refuses one that does not hold the budget with zero swap.
+        return [], None
     if prefix[:2] not in (["systemd-run", "--scope"], ["systemd-run", "--user"]):
         raise ValueError("native Linux launch requires the resolved systemd scope")
     memory = [value.split("=", 1)[1] for value in prefix if value.startswith("MemoryMax=")]
