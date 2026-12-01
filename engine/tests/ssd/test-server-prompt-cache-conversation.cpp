@@ -781,6 +781,39 @@ static void test_chatgpt_detail_modes_share_the_context() {
             "and part where the data starts: " + prompt_prose.substr(at_prose));
 }
 
+// A Messages client returns a tool input as an object, losing the generated JSON formatting.
+static void test_claude_billing_replay(json request, const std::string & directory) {
+    const std::string header = request.at("system")[0].at("text");
+    request["system"][0]["text"] = header + " cch=a5145;";
+    const auto first = server_agent_request(request, true, directory);
+    const auto & key = first.at(SERVER_SOURCE_HISTORY).get_binary();
+
+    common_chat_msg generated;
+    generated.role = "assistant";
+    generated.reasoning_content = "Check the requested notes first.";
+    generated.tool_calls.push_back({"inspect", R"({ "file" : "notes.md" })", "read-notes"});
+    server_turn_memory_record(generated, std::string(key.begin(), key.end()));
+
+    auto & turns = request.at("messages");
+    turns.push_back({{"role", "assistant"}, {"content", json::array({
+        {{"type", "tool_use"}, {"id", "read-notes"}, {"name", "inspect"}, {"input", {{"file", "notes.md"}}}}
+    })}});
+    turns.push_back({{"role", "user"}, {"content", json::array({
+        {{"type", "tool_result"}, {"tool_use_id", "read-notes"}, {"content", "done"}}
+    })}});
+    request["system"][0]["text"] = header + " cch=b6216;";
+    for (const auto & pack : {std::string(), directory}) {
+        const auto body = server_agent_request(request, true, pack);
+        const auto & messages = body.at("messages");
+        const auto assistant = std::find_if(messages.begin(), messages.end(), [](const auto & msg) {
+            return msg.value("role", "") == "assistant";
+        });
+        require(assistant != messages.end() && assistant->value("reasoning_content", "") == generated.reasoning_content &&
+                assistant->at("tool_calls")[0].at("function").at("arguments") == generated.tool_calls[0].arguments,
+                "Claude's billing nonce can rotate between a generated and a replayed tool turn with or without its pack");
+    }
+}
+
 static void test_compact_schema_display() {
     using inferssd::chat::compact_parameter_schema;
     const json schema = {
@@ -1303,6 +1336,18 @@ static void test_windows_agent_profiles() {
         {"base",{instruction}},{"context",{skill}}}.dump();
     require(server_agent_request(desktop,true,dir.u8string()).value(SERVER_AGENT_PREFIX_APP,std::string())=="claude-desktop",
             "the Code tab selects its own installed profile");
+    test_claude_billing_replay(claude, dir.u8string());
+    test_claude_billing_replay(desktop, dir.u8string());
+
+    auto other_sdk = claude;
+    const std::string other_header = "x-anthropic-billing-header: cc_version=2.1.328.ce7; cc_entrypoint=cli;";
+    other_sdk["system"][0]["text"] = other_header;
+    for (const auto & pack : {std::string(), dir.u8string()}) {
+        const auto ordinary = server_agent_request(other_sdk, true, pack);
+        require(!ordinary.contains(SERVER_SOURCE_HISTORY) && !ordinary.contains(SERVER_AGENT_PREFIX_APP) &&
+                ordinary.at("messages")[0].at("content") == other_header + sdk + instruction,
+                "the ordinary SDK's cli entrypoint preserves its system and uses the normal parser's turn history");
+    }
     const auto scheduled = [&](const std::string & path) {
         auto request = desktop;
         request["tools"] = json::array({{
