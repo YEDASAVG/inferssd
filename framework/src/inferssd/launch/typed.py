@@ -633,6 +633,10 @@ def _resolve(
             "--fit",
             "on" if fit_layers else "off",
             "--no-warmup",
+            # Each line starts with the local time and its level, so a log read later lines up
+            # with the logs of the programs beside it (docs/server-log.md).
+            "--log-prefix",
+            "--log-timestamps",
             "-ngl",
             "auto" if fit_layers else str(GPU_LAYERS),
             "-c",

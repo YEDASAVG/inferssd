@@ -32,6 +32,7 @@ struct checked_client {
     void configure(const client_config & c) { checked(raw->configure(c)); }
     snapshot state() const { return checked(raw->state()); }
     void set_prefill_pages(uint64_t p) { checked(raw->set_prefill_pages(p)); }
+    void use_gpu(const char * id) { checked(raw->use_gpu(id)); }
     void clear_prefill_pages() { checked(raw->clear_prefill_pages()); }
     room measure(uint64_t x, bool full = false) const { return checked(raw->measure(x, full)); }
     room project_decode_capacity(uint64_t x = 0, bool full = false) const { return checked(raw->project_decode_capacity(x, full)); }
@@ -628,6 +629,38 @@ static void zero_takes_measure_nothing() {
     require(f.reads > before, "a take of something did not measure the room");
 }
 
+// The GPUs the ledger reads the video memory of (gpu_set): those every open context named, by PCI address; all of them
+// once one named has no address. On Windows a GPU no context named is never queried: on a laptop the idle discrete GPU
+// took 0.1 to 1 s a query, and the ledger queried it every measurement.
+static void gpus_in_use() {
+    gpu_set set;
+    require(set.empty() && !set.has(0x010000), "an empty set names no GPU");
+    set.add_pci("0000:01:00.0"); set.add_pci("0000:01:00.0"); set.add_pci("0000:c3:1f.7");
+    require(set.count == 2 && set.has(0x010000) && set.has(0xc31f07) && !set.has(0x020000), "PCI bus ids by address");
+    const char * unreadable[] = { nullptr, "", "01:00.0", "0000:100:00.0", "0000:01:20.0", "0000:01:00.8" };
+    for (const char * bad : unreadable) {
+        gpu_set one; one.add_pci(bad);
+        require(one.every && one.has(0x020000), "a GPU without a readable address makes every GPU count");
+    }
+    gpu_set many;
+    for (uint32_t i = 0; i < 17; ++i) { many.add(i << 16); }
+    require(many.every, "more GPUs than the set holds make every GPU count");
+    require(gpu_set::all().every && !gpu_set::all().empty(), "all() names every GPU");
+
+    files f; auto owner = std::make_shared<test_owner>(f.reader());
+    auto a = owner->make_client(), b = owner->make_client();
+    a->use_gpu("0000:01:00.0"); // before configure, as a context names its GPUs while it attaches its backends
+    a->configure(config()); b->configure(config());
+    b->use_gpu("0000:02:00.0");
+    auto seen = b->state().gpus;
+    require(seen.count == 2 && seen.has(0x010000) && seen.has(0x020000) && !seen.every, "every context's GPUs");
+    a->close();
+    seen = b->state().gpus;
+    require(seen.count == 1 && seen.has(0x020000) && !seen.has(0x010000), "a closed context's GPUs leave the set");
+    b->use_gpu(nullptr);
+    require(b->state().gpus.every, "a GPU without an id makes every GPU count");
+}
+
 // The RAM cache's load step on unified memory (expert-cache.h reserve_at_load): one take admits all of its slots, and
 // it measures MemAvailable at the full watermark boost, so the slots are sized from that room. Sized from MemAvailable
 // as it is, the step also asked for the boost's headroom and was refused whole, and the cache started empty, every
@@ -661,6 +694,7 @@ int main() {
         interval_isolation_and_close(); close_waits_for_reclaimer();
         result_errors_and_tracked_allocations(); unified_device_held(); reclaim_order(); needed_allocations();
         pass_while_others_take_memory(); margin_learning(); zero_takes_measure_nothing(); cache_load_at_full_boost();
-        std::cout << "host arbiter: serial equations, holds, atomic tickets, reclaim order, needed allocations, a prompt pass while others take memory, margin learning, interval, close, unified device gates, unmeasured takes of nothing and the cache's load step at the full boost passed\n";
+        gpus_in_use();
+        std::cout << "host arbiter: serial equations, holds, atomic tickets, reclaim order, needed allocations, a prompt pass while others take memory, margin learning, interval, close, unified device gates, unmeasured takes of nothing, the cache's load step at the full boost and the GPUs in use passed\n";
     } catch (const std::exception & error) { std::cerr << error.what() << '\n'; return 1; }
 }

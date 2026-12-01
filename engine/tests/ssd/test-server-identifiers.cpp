@@ -400,6 +400,36 @@ static void test_claude_working_directories_share_their_context() {
             "a request whose stand-ins would not come back exactly stays");
 }
 
+
+// With the working directories in the user's part of the environment (SERVER_WORKING_DIRECTORIES_AS_IS), they keep
+// their place under the home's stand-in, so a folder beside the working directory is where the model sees it; the
+// memory folder in the system prompt still names the project's stand-in, the same for every user.
+static void test_claude_working_directories_as_is() {
+    const server_identifier_env alice = mac_env(users("alice"), "/var/folders/ab/abc123/T");
+    const server_identifier_env bob   = mac_env(users("bob"), "/var/folders/cd/def456/T");
+    const std::string cwd = alice.home + "/code/app";
+    json a = claude_code_env_request(alice.home, cwd);
+    json b = claude_code_env_request(bob.home, bob.home + "/work/site");
+    const json original = a;
+    const server_identifier_map map = server_identifiers_apply(a, alice, true);
+    server_identifiers_apply(b, bob, true);
+    require(a["messages"][0] == b["messages"][0], "two users with other project folders get the same system message: " +
+                                                      text_of(a["messages"][0]) + " | " + text_of(b["messages"][0]));
+    require(text_of(a["messages"][0]).find(STAND_IN + "/.claude/projects/-Users-infer-project/memory/") !=
+                std::string::npos,
+            "the memory folder's stand-in: " + text_of(a["messages"][0]));
+    require(env_text_of(a).find(" - Primary working directory: " + STAND_IN + "/code/app\n") != std::string::npos,
+            "the working directory keeps its place under the home's stand-in: " + env_text_of(a));
+    require(args_of(a) == json({{"file_path", STAND_IN + "/code/app/notes.txt"}, {"content", "hi"}}).dump(),
+            "tool-call arguments: " + args_of(a));
+    require(map.to_identifiers(env_text_of(a), false) == env_text_of(original) &&
+                map.to_identifiers(args_of(a), false) == args_of(original),
+            "the stand-ins come back out of the request exactly");
+    require(map.to_identifiers("Read " + STAND_IN + "/code/lib/x.py", false) == "Read " + alice.home + "/code/lib/x.py",
+            "a folder beside the working directory goes back to its own place: " +
+                map.to_identifiers("Read " + STAND_IN + "/code/lib/x.py", false));
+}
+
 // A working directory outside the home gets the same stand-in, on Windows in every spelling of it.
 static void test_claude_working_directories_outside_the_home() {
     const server_identifier_env alice = mac_env(users("alice"), "");
@@ -1038,6 +1068,7 @@ int main() {
     test_claude_desktop_sessions_share_their_context();
     test_claude_desktop_title_jobs_share_their_context();
     test_claude_working_directories_share_their_context();
+    test_claude_working_directories_as_is();
     test_claude_working_directories_outside_the_home();
     test_claude_working_directories_that_hold_the_home();
     test_claude_desktop_working_directories_stay();

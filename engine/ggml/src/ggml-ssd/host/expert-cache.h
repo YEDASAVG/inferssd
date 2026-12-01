@@ -9,6 +9,7 @@
 #include "../platform/file.h"
 #include "../platform/memory.h"
 #include "ggml.h"
+#include "../../ggml-impl.h"
 #include <algorithm>
 #include <atomic>
 #include <climits>
@@ -288,7 +289,7 @@ struct expert_cache {
         drop_geometry();
         stats.capacity_bytes = stats.enabled_bytes = 0;
         paused = true; ++stats.pressure_stops;
-        std::fprintf(stderr, "[ssd_cpu_sink_cache] paused=1 reason=%s term=%s reserve_bytes=%llu extra_bytes=%llu\n",
+        GGML_LOG_INFO("[ssd_cpu_sink_cache] paused=1 reason=%s term=%s reserve_bytes=%llu extra_bytes=%llu\n",
                 reason, term, (unsigned long long) ledger.state().reserve,
                 (unsigned long long) stats.last_guard_extra_bytes);
     }
@@ -348,7 +349,7 @@ struct expert_cache {
         if ((elastic || partial_reclaim) && !layer_quotas.empty()) {
             throw std::runtime_error("cache reclaim cannot use explicit layer quotas");
         }
-        std::fprintf(stderr, "[ssd_host_ledger] unified=%d reserve=%llu margin=%llu explicit_reserve=%llu reclaimable_file=%d cgroup=%s\n",
+        GGML_LOG_INFO("[ssd_host_ledger] unified=%d reserve=%llu margin=%llu explicit_reserve=%llu reclaimable_file=%d cgroup=%s\n",
                 int(ledger.state().unified), (unsigned long long) ledger.state().reserve, (unsigned long long) ledger.state().margin,
                 (unsigned long long) ledger.state().explicit_reserve, int(ledger.state().reclaimable_file),
                 ledger.state().cgroup.empty() ? "-" : ledger.state().cgroup.c_str());
@@ -423,19 +424,19 @@ struct expert_cache {
         drop_geometry(); layer_experts = experts;
         quota = per_layer; active = has_token = paused = elastic_prefill = false;
         if (ledger.state().reclaimable_file) {
-            std::fprintf(stderr, "[ssd_cpu_sink_cache] reclaimable_file=1 active_file_counts_as_headroom=1 inactive_file_counts_as_headroom=1\n");
+            GGML_LOG_INFO("[ssd_cpu_sink_cache] reclaimable_file=1 active_file_counts_as_headroom=1 inactive_file_counts_as_headroom=1\n");
         }
         if (!layer_quotas.empty() || ledger.state().reserve != 2ull * 1024 * 1024 * 1024) {
-            std::fprintf(stderr, "[ssd_cpu_sink_cache] fixed_layer_quotas=%zu reserve_bytes=%llu\n",
+            GGML_LOG_INFO("[ssd_cpu_sink_cache] fixed_layer_quotas=%zu reserve_bytes=%llu\n",
                     layer_quotas.size(), (unsigned long long) ledger.state().reserve);
         }
         if (elastic) {
-            std::fprintf(stderr,
+            GGML_LOG_INFO(
                     "[ssd_cpu_sink_cache] elastic=1 prefill_slots=%zu reserve_bytes=%llu mapping=retained\n",
                     prefill_slots, (unsigned long long) ledger.state().reserve);
         }
         if (partial_reclaim) {
-            std::fprintf(stderr,
+            GGML_LOG_INFO(
                     "[ssd_cpu_sink_cache] partial_reclaim=1 reserve_bytes=%llu mapping=retained_on_known_pressure\n",
                     (unsigned long long) ledger.state().reserve);
         }
@@ -452,7 +453,7 @@ struct expert_cache {
                 const bool room = partial_reclaim
                         ? reclaim_for_guard(0, "prefill_headroom") : guard(0);
                 if (room) {
-                    std::fprintf(stderr,
+                    GGML_LOG_INFO(
                             "[ssd_cpu_sink_cache] retained_prefill=1 elastic=1 enabled_bytes=%llu resident_bytes=%llu valid_bytes=%llu\n",
                             (unsigned long long) stats.enabled_bytes,
                             (unsigned long long) stats.committed_bytes,
@@ -460,21 +461,21 @@ struct expert_cache {
                     for (auto & l : layers) { l.seen = false; }
                 } else {
                     ++stats.pressure_stops; count_rejection();
-                    std::fprintf(stderr, "[ssd_cpu_sink_cache] paused=1 reason=prefill_headroom term=%s reserve_bytes=%llu\n",
+                    GGML_LOG_INFO("[ssd_cpu_sink_cache] paused=1 reason=prefill_headroom term=%s reserve_bytes=%llu\n",
                             binding_term(last_room), (unsigned long long) ledger.state().reserve);
                     release();
                 }
             } else if (keep_across_requests && arena &&
                     (partial_reclaim ? reclaim_for_guard(0, "prefill_headroom") : guard(0))) {
                 if (active) {
-                    std::fprintf(stderr, "[ssd_cpu_sink_cache] retained_prefill=1 valid_bytes=%llu\n",
+                    GGML_LOG_INFO("[ssd_cpu_sink_cache] retained_prefill=1 valid_bytes=%llu\n",
                             (unsigned long long) stats.valid_bytes);
                 }
                 for (auto & l : layers) { l.seen = false; }
             } else {
                 if (keep_across_requests && arena) {
                     ++stats.pressure_stops; count_rejection();
-                    std::fprintf(stderr, "[ssd_cpu_sink_cache] paused=1 reason=prefill_headroom term=%s reserve_bytes=%llu\n",
+                    GGML_LOG_INFO("[ssd_cpu_sink_cache] paused=1 reason=prefill_headroom term=%s reserve_bytes=%llu\n",
                             binding_term(last_room), (unsigned long long) ledger.state().reserve);
                 }
                 release();
@@ -614,7 +615,7 @@ struct expert_cache {
             ++stats.shrink_ops;
             if (guard_reclaim) { ++stats.guard_reclaims; }
             stats.shrink_us = add(stats.shrink_us, ggml_time_us() - started);
-            std::fprintf(stderr,
+            GGML_LOG_INFO(
                     "[ssd_cpu_sink_cache] cache_shrink=1 reason=%s target_slots=%zu before_slots=%zu after_slots=%zu released_bytes=%llu valid_bytes=%llu\n",
                     reason, target, before, after,
                     (unsigned long long) (stats.released_bytes - released_before),
@@ -630,7 +631,7 @@ struct expert_cache {
         elastic_prefill = false;
         if (before != entries.size()) {
             ++stats.phase_grows;
-            std::fprintf(stderr,
+            GGML_LOG_INFO(
                     "[ssd_cpu_sink_cache] elastic_grow=1 before_slots=%zu after_slots=%zu resident_bytes=%llu\n",
                     before, entries.size(), (unsigned long long) stats.committed_bytes);
         }
@@ -677,7 +678,7 @@ struct expert_cache {
         for (auto & e : entries) { e.protected_now = false; }
         current.cache_hits = current.cache_new_slot_bytes = 0;
         ++stats.pressure_stops;
-        std::fprintf(stderr,
+        GGML_LOG_INFO(
                 "[ssd_cpu_sink_cache] admission_rejected=1 reason=%s term=%s mapping_retained=1 reserve_bytes=%llu extra_bytes=%llu enabled_slots=%zu\n",
                 reason, binding_term(last_room), (unsigned long long) ledger.state().reserve,
                 (unsigned long long) stats.last_guard_extra_bytes, enabled_slots());
@@ -835,7 +836,7 @@ struct expert_cache {
                     : (state == room_ok ? surplus : 0);
             const auto & r = last_room;
             // binding: the term that sizes the cache, or the short one when the room is already taken
-            std::fprintf(stderr, "[ssd_cpu_sink_cache] auto_budget=%llu unified=%d tier=%d slot_bytes=%zu smallest_slot_bytes=%zu cgroup_surplus=%llu system_surplus=%llu available=%llu floor=%llu binding=%s\n",
+            GGML_LOG_INFO("[ssd_cpu_sink_cache] auto_budget=%llu unified=%d tier=%d slot_bytes=%zu smallest_slot_bytes=%zu cgroup_surplus=%llu system_surplus=%llu available=%llu floor=%llu binding=%s\n",
                     (unsigned long long) budget, int(ledger.state().unified), int(tier_caches), largest, smallest,
                     (unsigned long long) (r.cgroup == room_unreadable ? 0 : r.cgroup_surplus), (unsigned long long) r.system_surplus,
                     (unsigned long long) r.available, (unsigned long long) r.floor,
@@ -884,7 +885,7 @@ struct expert_cache {
             if (sized) { count = limit; }
             slot_cost_bytes = slot_cost(largest);
             metadata_bytes = add(add(node_storage, node_guard), 64 * 1024);
-            std::fprintf(stderr,
+            GGML_LOG_INFO(
                     "[ssd_cpu_sink_cache] auto_capacity_bytes=%llu capacity_cost_bytes=%llu surplus_bytes=%llu slot_cost_bytes=%llu metadata_node_storage_bytes=%llu metadata_guard_bytes=%llu limit_slots=%zu\n",
                     (unsigned long long) slots_cost(fits, strides, bytes_of), (unsigned long long) cost(fits),
                     (unsigned long long) budget, (unsigned long long) slot_cost_bytes,
@@ -1230,7 +1231,7 @@ struct expert_cache {
         // A step that does not load says why: the cache then starts empty at the first decode token, and every
         // expert it holds is read from the drive first.
         const auto skipped = [&](const char * why, const room & r) {
-            std::fprintf(stderr, "[ssd_cpu_sink_cache] reason=load_skipped why=%s slots=%zu bytes=%llu available=%llu"
+            GGML_LOG_INFO("[ssd_cpu_sink_cache] reason=load_skipped why=%s slots=%zu bytes=%llu available=%llu"
                     " boost_headroom=%llu floor=%llu system_shortage=%llu cgroup_shortage=%llu\n",
                     why, n, (unsigned long long) cost(n), (unsigned long long) r.available,
                     (unsigned long long) r.boost_headroom, (unsigned long long) r.floor,
@@ -1276,7 +1277,7 @@ struct expert_cache {
         stats.page_table_bytes = tables;
         stats.peak_bytes = std::max(stats.peak_bytes, stats.committed_bytes);
         adopt = true;
-        std::fprintf(stderr, "[ssd_cpu_sink_cache] reason=load slots=%zu of=%zu slot_bytes=%zu committed_bytes=%llu us=%.0f threads=%zu pages=%s\n",
+        GGML_LOG_INFO("[ssd_cpu_sink_cache] reason=load slots=%zu of=%zu slot_bytes=%zu committed_bytes=%llu us=%.0f threads=%zu pages=%s\n",
                 n, entries.size(), stride, (unsigned long long) stats.committed_bytes, us, workers,
                 touched ? "touched" : "populated");
         return n;
@@ -1325,7 +1326,7 @@ struct expert_cache {
         enable_to(before + size_t(more));
         if (quiet && enabled_slots() == before) { return; }
         if (sized) { stats.capacity_bytes = std::max(stats.capacity_bytes, stats.enabled_bytes); }
-        std::fprintf(stderr, "[ssd_cpu_sink_cache] %s_regrow=1 before_slots=%zu after_slots=%zu of=%zu owed_slots=%llu surplus_bytes=%llu committed_bytes=%llu\n",
+        GGML_LOG_INFO("[ssd_cpu_sink_cache] %s_regrow=1 before_slots=%zu after_slots=%zu of=%zu owed_slots=%llu surplus_bytes=%llu committed_bytes=%llu\n",
                 after, before, enabled_slots(), entries.size(), (unsigned long long) owed, (unsigned long long) surplus,
                 (unsigned long long) stats.committed_bytes);
     }

@@ -46,18 +46,22 @@ struct kmt_video_memory_info {
     UINT64 budget, current_usage, current_reservation, available_for_reservation;
     UINT physical_adapter;
 };
+enum : int { kmt_query_adapter_address = 6 };    // KMTQAITYPE_ADAPTERADDRESS
 enum : int { kmt_query_adapter_type = 15 };       // KMTQAITYPE_ADAPTERTYPE
 enum : UINT { kmt_indirect_display = 1u << 6 };   // D3DKMT_ADAPTERTYPE::IndirectDisplayDevice
 struct kmt_query_adapter_info { kmt_handle adapter; int type; void * data; UINT size; };
+struct kmt_adapter_address { UINT bus, device, function; }; // D3DKMT_ADAPTERADDRESS
 
 // The adapters whose local segments are not host memory: those that also have a non-local segment group, the
 // system memory a discrete GPU maps. A unified (integrated) adapter has the local group only, and its segments
 // are host memory. An indirect display adapter (a remote desktop session's, for one) has no memory of its own: it
 // renders on another adapter and reports that adapter's video memory, which would count twice. Opened once and kept
-// open; an adapter added later is not seen.
+// open; an adapter added later is not seen. Each with its PCI address (gpu_set), unknown when it cannot be read.
 struct discrete_adapters {
+    static constexpr uint32_t unknown = UINT32_MAX;
     LONG (APIENTRY * query)(kmt_video_memory_info *) = nullptr;
     std::vector<kmt_handle> handles;
+    std::vector<uint32_t> addresses;
     discrete_adapters() {
         LONG (APIENTRY * enumerate)(kmt_enum_adapters2 *) = nullptr;
         LONG (APIENTRY * close)(const kmt_close_adapter *) = nullptr;
@@ -83,7 +87,11 @@ struct discrete_adapters {
             // an adapter whose type cannot be read is counted, as before the type was asked
             const bool indirect = describe(&info) == 0 && (type & kmt_indirect_display);
             if (!indirect && query(&non_local) == 0 && non_local.budget > 0) {
+                kmt_adapter_address at{};
+                const kmt_query_adapter_info where{adapter.adapter, kmt_query_adapter_address, &at, UINT(sizeof(at))};
+                const bool known = describe(&where) == 0 && at.bus <= 0xff && at.device <= 0x1f && at.function <= 7;
                 handles.push_back(adapter.adapter);
+                addresses.push_back(known ? at.bus << 16 | at.device << 8 | at.function : unknown);
                 continue;
             }
             const kmt_close_adapter closing{adapter.adapter};
@@ -96,14 +104,17 @@ const discrete_adapters & discrete() {
     return adapters;
 }
 
-// This process's video memory in the local segments of the discrete adapters: what it holds (`used`) and what it may
-// still allocate on the adapters it uses (`claimable`, the budget less the usage of each adapter it holds memory on).
-bool discrete_memory(uint64_t & used, uint64_t & claimable) {
+// This process's video memory in the local segments of the discrete adapters among `gpus`: what it holds (`used`) and
+// what it may still allocate on the adapters it uses (`claimable`, the budget less the usage of each adapter it holds
+// memory on). An adapter whose address is unknown counts while any GPU is in use.
+bool discrete_memory(const gpu_set & gpus, uint64_t & used, uint64_t & claimable) {
     const discrete_adapters & adapters = discrete();
     used = claimable = 0;
-    for (const kmt_handle adapter : adapters.handles) {
+    if (gpus.empty()) { return true; }
+    for (size_t i = 0; i < adapters.handles.size(); ++i) {
+        if (adapters.addresses[i] != discrete_adapters::unknown && !gpus.has(adapters.addresses[i])) { continue; }
         kmt_video_memory_info local{};
-        local.adapter = adapter;
+        local.adapter = adapters.handles[i];
         local.group = kmt_local;
         if (adapters.query(&local) != 0) { return false; }
         used += local.current_usage;
@@ -163,29 +174,29 @@ bool commit_use(uint64_t & bytes) {
     return true;
 }
 
-bool device_commit(uint64_t & bytes) {
+bool device_commit(uint64_t & bytes, const gpu_set & gpus) {
     uint64_t claimable = 0;
-    return discrete_memory(bytes, claimable);
+    return discrete_memory(gpus, bytes, claimable);
 }
 
-bool device_claimable(uint64_t & bytes) {
+bool device_claimable(uint64_t & bytes, const gpu_set & gpus) {
     uint64_t used = 0;
-    return discrete_memory(used, bytes);
+    return discrete_memory(gpus, used, bytes);
 }
 
-bool process_use(uint64_t & bytes) {
+bool process_use(uint64_t & bytes, const gpu_set & gpus) {
     uint64_t commit = 0, device = 0;
-    if (!commit_use(commit) || !device_commit(device)) { return false; }
+    if (!commit_use(commit) || !device_commit(device, gpus)) { return false; }
     bytes = commit > device ? commit - device : 0;
     return true;
 }
 
-bool available(uint64_t & bytes) {
+bool available(uint64_t & bytes, const gpu_set & gpus) {
     MEMORYSTATUSEX status{};
     status.dwLength = sizeof(status);
     if (!GlobalMemoryStatusEx(&status)) { return false; }
     uint64_t claimable = 0;
-    if (!device_claimable(claimable)) { return false; }
+    if (!device_claimable(claimable, gpus)) { return false; }
     // Commit is a hard limit, so room is the smaller of the physical memory available and the commit a new host
     // allocation can still get: what is free under the commit limit now plus what the paging files may grow by, less
     // the video memory this process may still allocate on its discrete adapters, which WDDM will charge to commit.
@@ -202,7 +213,7 @@ bool physical(uint64_t & bytes) {
     return true;
 }
 
-bool job_limits(envelopes & out) {
+bool job_limits(envelopes & out, const gpu_set & gpus) {
     BOOL in_job = FALSE;
     if (!IsProcessInJob(GetCurrentProcess(), nullptr, &in_job)) { return false; }
     if (!in_job) { return true; }
@@ -215,7 +226,8 @@ bool job_limits(envelopes & out) {
     // The kernel holds both limits against commit, the device memory WDDM charges included, so the video memory this
     // process may still allocate on its discrete adapters counts as used too.
     uint64_t claimable = 0;
-    if ((flags & (JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_JOB_MEMORY)) && !device_claimable(claimable)) {
+    if ((flags & (JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_JOB_MEMORY)) &&
+            !device_claimable(claimable, gpus)) {
         return false;
     }
     if (flags & JOB_OBJECT_LIMIT_PROCESS_MEMORY) {
@@ -236,7 +248,7 @@ bool job_limits(envelopes & out) {
 
 #else // __APPLE__
 
-bool process_use(uint64_t & bytes) {
+bool process_use(uint64_t & bytes, const gpu_set &) {
     task_vm_info_data_t info{};
     mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
     if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&info), &count) != KERN_SUCCESS ||
@@ -267,7 +279,7 @@ struct page_counter {
     }
 };
 
-bool available(uint64_t & bytes) {
+bool available(uint64_t & bytes, const gpu_set &) {
     // What a new allocation takes before the kernel compresses anyone's memory, by the kernel's own live
     // thresholds: the free pages above its free target (below it the pageout scan runs); the file-backed pages
     // (the speculative ones among them) above its file cache minimum, which the scan takes before it compresses
@@ -295,7 +307,7 @@ bool physical(uint64_t & bytes) {
     return true;
 }
 
-bool job_limits(envelopes &) { return true; }
+bool job_limits(envelopes &, const gpu_set &) { return true; }
 
 #endif
 

@@ -99,7 +99,11 @@ struct server_identifier_env {
 
 // Puts stand-ins in place of the identifiers in the messages and tools of a chat request (OpenAI chat completions
 // form), and returns the map that takes them back; empty when the request has none or cannot be mapped exactly.
-server_identifier_map server_identifiers_apply(nlohmann::ordered_json & body, const server_identifier_env & env);
+// With working_directories_as_is, the working directories of Claude's environment get no stand-in of their own: they
+// keep their place under the home's (SERVER_WORKING_DIRECTORIES_AS_IS); the folder of Claude Code's memory for the
+// project still gets the stand-in of a project folder.
+server_identifier_map server_identifiers_apply(nlohmann::ordered_json & body, const server_identifier_env & env,
+                                               bool working_directories_as_is = false);
 
 // Codex names the project's folder in that context as well, as a writable root in its permission instructions
 // (" The writable roots are `<cwd>`, `/private/tmp`."), after it says that the sandbox permits "editing files in `cwd`

@@ -4964,6 +4964,45 @@ static void test_template_reasoning() {
     }
 }
 
+// Qwen3.6 writes its reasoning "<think>\n...\n</think>\n\n" and the generation prompt opens it with "<think>\n". A model
+// that closes its reasoning in another layout, with the tag right after the generation prompt or no blank line after
+// it, keeps its words out of the reasoning; the template's own layout parses as before.
+static void test_reasoning_end_layouts() {
+    printf("[%s]\n", __func__);
+    auto tmpls = read_templates("models/templates/unsloth-Qwen3.6-35B-A3B.jinja");
+    for (const bool with_tools : { false, true }) {
+        common_chat_templates_inputs inputs;
+        common_chat_msg user;
+        user.role    = "user";
+        user.content = "How many days are left until December 25?";
+        inputs.messages.push_back(user);
+        inputs.use_jinja        = true;
+        inputs.enable_thinking  = true;
+        inputs.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
+        if (with_tools) {
+            inputs.tools.push_back({ "exec_command", "Run a command.",
+                                     R"({"type": "object", "properties": {"cmd": {"type": "string"}}, "required": ["cmd"]})" });
+        }
+        const auto rendered = common_chat_templates_apply(tmpls.get(), inputs);
+        common_chat_parser_params params(rendered);
+        params.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
+        params.parser.load(rendered.parser);
+        const struct {
+            std::string output, reasoning, content;
+        } cases[] = {
+            { "Nov 30 to Dec 25 is 25 days.\n</think>\n\n25", "Nov 30 to Dec 25 is 25 days.", "25" },
+            { "</think>\n\n25",                                 "",                             "25" },
+            { "Nov 30 to Dec 25 is 25 days.\n</think>25",      "Nov 30 to Dec 25 is 25 days.\n", "25" },
+            { "Nov 30 to Dec 25 is 25 days.</think>\n25",      "Nov 30 to Dec 25 is 25 days.", "25" },
+        };
+        for (const auto & c : cases) {
+            const auto msg = common_chat_parse(c.output, false, params);
+            assert_equals(c.reasoning, msg.reasoning_content);
+            assert_equals(c.content, msg.content);
+        }
+    }
+}
+
 static void test_reka_edge_common_path() {
     auto tmpls = read_templates("models/templates/Reka-Edge.jinja");
 
@@ -5221,6 +5260,7 @@ int main(int argc, char ** argv) {
         test_anthropic_system_messages();
         test_reka_edge_common_path();
         test_template_reasoning();
+        test_reasoning_end_layouts();
         test_template_output_peg_parsers(detailed_debug);
         std::cout << "\n[chat] All tests passed!" << '\n';
     }

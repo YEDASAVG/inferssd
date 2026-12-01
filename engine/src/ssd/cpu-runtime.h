@@ -5,6 +5,7 @@
 #include "ggml-ssd/settings/settings.h"
 #include "ggml-ssd/telemetry/telemetry.h"
 #include "ggml-ssd/store/expert-layout.h"
+#include "../../ggml/src/ggml-impl.h"
 
 #include <cerrno>
 #include <algorithm>
@@ -118,7 +119,7 @@ struct llama_ssd_cpu_sink_runtime {
     ~llama_ssd_cpu_sink_runtime() {
         prefill.reset();
         if (sink) {
-            std::fprintf(stderr,
+            GGML_LOG_INFO(
                 "[ssd_cpu_sink_total] calls=%" PRIu64 " read_requests=%" PRIu64
                 " read_bytes=%" PRIu64 " total_us=%.0f read_errors=%" PRIu64
                 " fallback_count=%" PRIu64 "\n",
@@ -183,7 +184,7 @@ struct llama_ssd_cpu_sink_runtime {
                 static_cast<int>(layer_priority.size()), cache_max_per_layer, error, sizeof(error))) {
             throw std::runtime_error(std::string("CPU sink cache configuration failed: ") + error + "; no fallback");
         }
-        std::fprintf(stderr,
+        GGML_LOG_INFO(
             "[ssd_cpu_sink] enabled ring_experts=%d n_tokens=1 expert_h2d_bytes=0"
             " cache_budget=%" PRIu64 " cache_max_experts_per_layer=%d epoch=%" PRIu64
             " cache_admission=direct_read fixed_scope=ring_only\n",
@@ -208,7 +209,7 @@ struct llama_ssd_cpu_sink_runtime {
         if (!sink || !cache_budget) { return; }
         ssd_cpu_sink_cache_stats stats = {};
         cache_get_stats(sink, &stats);
-        std::fprintf(stderr,
+        GGML_LOG_INFO(
             "[ssd_cpu_sink_cache] reason=%s epoch=%" PRIu64 " token=%" PRIu64 " decode=%d"
             " budget_bytes=%" PRIu64 " capacity_bytes=%" PRIu64 " mapped_bytes=%" PRIu64
             " committed_bytes=%" PRIu64 " enabled_bytes=%" PRIu64 " valid_bytes=%" PRIu64 " peak_bytes=%" PRIu64
@@ -291,7 +292,7 @@ struct llama_ssd_cpu_sink_runtime {
         if (prefill_pages && cache_prefill_room) { cache_prefill_room(sink, &settings, &services, prefill_pages, 0, 0); }
         char error[512] = {};
         if (reserve && !reserve(sink, experts_used, error, sizeof(error))) {
-            std::fprintf(stderr, "[ssd_vram_elastic] event=reserve status=fail error=%s\n", error);
+            GGML_LOG_INFO("[ssd_vram_elastic] event=reserve status=fail error=%s\n", error);
         }
     }
 
@@ -341,7 +342,7 @@ struct llama_ssd_cpu_sink_runtime {
         if (!sink || !vram_budget) { return true; }
         char error[512] = {};
         if (!cpu_api->vram_reserve_pass(sink, int(std::min<uint32_t>(tokens, uint32_t(std::numeric_limits<int>::max()))), error, sizeof(error))) {
-            std::fprintf(stderr, "[ssd_vram_elastic] a pass of %u tokens cannot have its GPU working memory: %s\n",
+            GGML_LOG_INFO("[ssd_vram_elastic] a pass of %u tokens cannot have its GPU working memory: %s\n",
                 tokens, error);
             return false;
         }
@@ -358,11 +359,11 @@ struct llama_ssd_cpu_sink_runtime {
         uint64_t held = 0;
         if (!prefill.reserve(prefill.context, int(std::min<uint32_t>(tokens, uint32_t(std::numeric_limits<int>::max()))),
                 pass.slots, pass.swiglu, pass.post_exp_norm, &held, error, sizeof(error))) {
-            std::fprintf(stderr, "[ssd_cpu_prefill] a pass of %u tokens cannot have its workspace: %s\n", tokens, error);
+            GGML_LOG_INFO("[ssd_cpu_prefill] a pass of %u tokens cannot have its workspace: %s\n", tokens, error);
             return false;
         }
         if (held != prefill_workspace) {
-            std::fprintf(stderr, "[ssd_cpu_prefill] event=workspace tokens=%u slots=%d bytes=%" PRIu64 "\n",
+            GGML_LOG_INFO("[ssd_cpu_prefill] event=workspace tokens=%u slots=%d bytes=%" PRIu64 "\n",
                 tokens, pass.slots, held);
             prefill_workspace = held;
         }
@@ -375,7 +376,7 @@ struct llama_ssd_cpu_sink_runtime {
         if (!sink) { return true; }
         char error[512] = {};
         if (!vram_phase_complete(sink, decode, error, sizeof(error))) {
-            std::fprintf(stderr, "[ssd_vram_elastic] phase completion failed: %s\n", error);
+            GGML_LOG_INFO("[ssd_vram_elastic] phase completion failed: %s\n", error);
             return false;
         }
         return true;
@@ -658,7 +659,7 @@ inline void llama_ssd_cpu_sink_compute(ggml_tensor * dst, int ith, int nth, void
     }
     if (runtime.calls == 1 || (runtime.services.debug && runtime.services.debug->trace)) {
         if (node.prefill) {
-            std::fprintf(stderr,
+            GGML_LOG_INFO(
                 "[ssd_cpu_prefill_layer] layer=%d n_tokens=%d slots=%d unique_experts=%" PRIu64
                 " routed_slots=%" PRIu64 " expert_token_pairs=%" PRIu64 " max_group_tokens=%" PRIu64
                 " workspace_bytes=%" PRIu64 " gpu_experts=%" PRIu64 " gpu_routes=%" PRIu64
@@ -681,7 +682,7 @@ inline void llama_ssd_cpu_sink_compute(ggml_tensor * dst, int ith, int nth, void
                 grouped_stats.ram_experts, grouped_stats.ram_routes, grouped_stats.ram_bytes,
                 grouped_stats.ssd_experts, grouped_stats.ssd_routes, grouped_stats.ssd_bytes);
         }
-        std::fprintf(stderr,
+        GGML_LOG_INFO(
             "[ssd_cpu_sink_layer] layer=%d calls=%" PRIu64 " experts=%" PRIu64
             " reads=%" PRIu64 " bytes=%" PRIu64 " ring_bytes=%" PRIu64
             " total_us=%.0f io_us=%.0f compute_us=%.0f wait_io_us=%.0f"

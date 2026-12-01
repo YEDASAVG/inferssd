@@ -99,7 +99,7 @@ struct sink_vram {
             }
         }
         prior = cost;
-        std::fprintf(stderr,
+        GGML_LOG_INFO(
             "[ssd_cpu_prefill_cost] rule=makespan cpu_fixed_us=%.3f cpu_route_us=%.3f gpu_fixed_us=%.3f "
             "gpu_route_us=%.3f gpu_host_fixed_us=%.3f gpu_host_route_us=%.3f link_gbps=%.3f pageable_gbps=%.3f "
             "drive_gbps=%.3f drive_fixed_us=%.3f gpu_token_us=%.3f\n",
@@ -199,9 +199,9 @@ struct sink_vram {
         }
     }
     ~sink_vram() {
-        if (host_experts) { std::fprintf(stderr, "[ssd_vram_host_sink] gpu_host_experts=%llu\n", (unsigned long long) host_experts); }
+        if (host_experts) { GGML_LOG_INFO("[ssd_vram_host_sink] gpu_host_experts=%llu\n", (unsigned long long) host_experts); }
         if (context) { api->destroy(context); }
-        if (deferred_upload) { std::fprintf(stderr, "[ssd_vram_deferred_sink] queued=%llu collected=%llu aborted=%llu stale_leases=%llu\n",
+        if (deferred_upload) { GGML_LOG_INFO("[ssd_vram_deferred_sink] queued=%llu collected=%llu aborted=%llu stale_leases=%llu\n",
             (unsigned long long) deferred_queued, (unsigned long long) deferred_collected, (unsigned long long) deferred_aborted,
             (unsigned long long) deferred_stale); }
     }
@@ -640,7 +640,7 @@ struct sink_vram {
         // Each lane's predicted start of its experts (the GPU's in selection order, a page-locked copy at its
         // place on the link; the CPU's in request order), for the reads' issue order.
         for (size_t i = 0; i < source.size(); ++i) { source[i].lane_start_us = placed.start[i]; }
-        std::fprintf(stderr,
+        GGML_LOG_INFO(
             "[ssd_cpu_prefill_schedule] format=%s rule=makespan ssd_limit=%zu "
             "ram_candidates=%zu ram_selected=%zu ram_selected_routes=%llu ram_upload_bytes=%llu "
             "ssd_candidates=%zu ssd_selected=%zu ssd_selected_routes=%llu ssd_upload_bytes=%llu "
@@ -756,7 +756,7 @@ struct sink_vram {
         const auto & overhead = fitted.overhead;
         ssd::place::observe_prefill_overhead(learning, cost, overhead, overhead_row_prior(table().locked_us_per_mb));
         const ssd_place_table t = table();
-        std::fprintf(stderr,
+        GGML_LOG_INFO(
             "[ssd_cpu_prefill_cost] calibrated=%llu tokens=%d samples=%zu gpu_samples=%zu gpu_host_samples=%zu "
             "cpu_fixed_us=%.3f cpu_route_us=%.3f "
             "gpu_fixed_us=%.3f gpu_route_us=%.3f gpu_host_fixed_us=%.3f gpu_host_route_us=%.3f link_gbps=%.3f "
@@ -780,7 +780,7 @@ struct sink_vram {
                 !prefill_job_active) { return; }
         char error[512] = {};
         if (prefill_api->cancel(context, error, sizeof(error))) {
-            std::fprintf(stderr, "[ssd_vram_prefill] failed to drain GPU work: %s; aborting\n", error);
+            GGML_LOG_INFO("[ssd_vram_prefill] failed to drain GPU work: %s; aborting\n", error);
             std::abort();
         }
         hits = 0; prefill_job_active = false; prefill_transient.clear();
@@ -863,7 +863,7 @@ struct sink_vram {
         if (!context) { return; }
         char error[512] = {};
         if (api->cancel(context, error, sizeof(error))) {
-            std::fprintf(stderr, "[ssd_vram_tier] failed to drain GPU work: %s; aborting\n", error);
+            GGML_LOG_INFO("[ssd_vram_tier] failed to drain GPU work: %s; aborting\n", error);
             std::abort();
         }
         ram_leases.clear(); // caller releases RAM only after this drain

@@ -9,6 +9,8 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -526,6 +528,60 @@ static void test_codex_requests_offer_the_common_mcp_tools() {
     require(names_of(tools_of(json::array({ namespace_of("mcp__docs", { "search" }) }))) ==
                 std::vector<std::string>({ "mcp__docs::search" }),
             "another app's request offers its own tools");
+
+    // every user has these MCP servers, as the server renders a request; the prompt offers other servers' tools in the
+    // user's context (test-server-context-tools)
+    for (const char * ns : { "mcp__codex_tui", "mcp__cua_repl", "mcp__node_repl" }) {
+        require(server_mcp_server_every_user_has(ns), std::string("every user has ") + ns);
+    }
+    for (const char * ns : { "mcp__docs", "mcp__codex_app", "codex_tui", "multi_agent_v1" }) {
+        require(!server_mcp_server_every_user_has(ns), std::string("not every user has ") + ns);
+    }
+}
+
+static json read_json(const std::string & path) {
+    std::ifstream in(path, std::ios::binary);
+    require(in.good(), "cannot read " + path);
+    std::ostringstream out;
+    out << in.rdbuf();
+    return json::parse(out.str());
+}
+
+// The Claude desktop app's agent 2.1.331 describes two scheduled-task tools with sentences on tasks that moved to the
+// cloud; its tools render as 2.1.330's, and any other description stays as sent.
+static void test_claude_desktop_tools_render_as_2_1_330() {
+    const json fx = read_json("tests/ssd/fixtures/claude-desktop-scheduled-tasks.json");
+    const json & v330 = fx.at("2.1.330");
+    const json & v331 = fx.at("2.1.331");
+    require(v330.size() == 2 && v331.size() == 2, "two tools in each version");
+    for (size_t i = 0; i < v331.size(); ++i) {
+        require(v331[i].at("description") != v330[i].at("description") &&
+                    v331[i].at("description").get<std::string>().find("movedToCloud") != std::string::npos,
+                "the fixture's versions differ in the cloud sentences");
+        json tool = v331[i];
+        server_unify_claude_desktop_tool(tool);
+        require(tool == v330[i], "2.1.331's tool renders as 2.1.330's: " + tool.at("name").get<std::string>());
+        json old = v330[i];
+        server_unify_claude_desktop_tool(old);
+        require(old == v330[i], "2.1.330's stays");
+        json other = v331[i];
+        other["description"] = other.at("description").get<std::string>() + " ";
+        const json before = other;
+        server_unify_claude_desktop_tool(other);
+        require(other == before, "another text stays as sent");
+        json renamed = v331[i];
+        renamed["name"] = "mcp__other__list";
+        const json renamed_before = renamed;
+        server_unify_claude_desktop_tool(renamed);
+        require(renamed == renamed_before, "another tool stays as sent");
+    }
+    // through the conversion of a request of the app's agent
+    const json system = json::array({ {{"type", "text"}, {"text", "x-anthropic-billing-header: cc_version=2.1.331.49f;"}},
+                                      {{"type", "text"}, {"text", "You are a Claude agent, built on Anthropic's Claude Agent SDK."}},
+                                      {{"type", "text"}, {"text", "Claude is operating as an agent inside the Claude desktop app."}} });
+    const json converted = converted_tools(system, v331[0]);
+    require(converted.at(0).at("function").at("description") == v330[0].at("description"),
+            "the request's tool renders as 2.1.330's");
 }
 
 int main() {
@@ -536,5 +592,6 @@ int main() {
     test_chatgpt_exec_lists_the_codex_app_tools();
     test_codex_namespace_has_the_worktree_tools();
     test_codex_requests_offer_the_common_mcp_tools();
+    test_claude_desktop_tools_render_as_2_1_330();
     return 0;
 }

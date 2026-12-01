@@ -45,6 +45,7 @@ struct client_state {
     bool configured = false, closing = false, closed = false;
     client_config config;
     uint64_t prefill_pages = 0, committed_grants = 0, pending = 0, external_pending = 0, device_held = 0;
+    gpu_set gpus; // use_gpu
     size_t operations = 0, tickets = 0;
     bool interval_open = false, interval_overlap = false;
     uint64_t interval_available = 0, interval_known = 0, overlap_skips = 0;
@@ -130,6 +131,9 @@ struct process_arbiter::impl {
             // The tightest explicit envelope binds every client of the process.
             if (config.budget_bytes) { envelope = envelope ? std::min(envelope, config.budget_bytes) : config.budget_bytes; }
         }
+        gpu_set gpus;
+        for (const auto & pair : clients) { gpus.add(pair.second->gpus); }
+        budget.gpus = gpus;
         budget.unified = unified; budget.reclaimable_file = reclaimable;
         budget.reserve = reserve; budget.margin = std::max(budget.margin, std::max(margin, reserve));
         budget.explicit_reserve = explicit_reserve;
@@ -255,6 +259,7 @@ result<snapshot> context_client::state() const noexcept {
         out.file_reserve = owner.budget.file_reserve; out.refaults = owner.budget.refaults;
         out.file_updates = owner.budget.file_updates; out.granted = add(state_->committed_grants, state_->external_pending);
         out.margin_updates = owner.margin_updates; out.overlap_skips = state_->overlap_skips; out.cgroup = owner.budget.cgroup;
+        out.gpus = owner.budget.gpus;
         return passed(std::move(out));
     });
 }
@@ -274,6 +279,16 @@ result<void> context_client::set_device_held(uint64_t bytes) noexcept {
         std::lock_guard<std::mutex> lock(owner.mutex);
         const uint64_t held = state_->config.unified ? bytes : 0;
         if (state_->device_held != held) { state_->device_held = held; owner.invalidate_peers(state_->id); }
+        return {};
+    });
+}
+result<void> context_client::use_gpu(const char * pci_bus_id) noexcept {
+    return guarded<void>([&]() -> result<void> {
+        auto & owner = *owner_->impl_; process_arbiter::impl::operation operation(owner, state_, false);
+        if (operation.error) { return {status::invalid, operation.error}; }
+        std::lock_guard<std::mutex> lock(owner.mutex);
+        state_->gpus.add_pci(pci_bus_id);
+        owner.refresh_config(); owner.invalidate_peers(state_->id);
         return {};
     });
 }

@@ -288,6 +288,15 @@ static void test_prompt_points() {
                 points.context_branch_in(12400, 12500) == 0,
             "a batch keeps the state at the context's point inside it");
     require(inside.context_branch_in(0, 12510) == 12410, "a tool group's end stays one without the shared prefix");
+
+    // where the data starts and, after a detail mode's sections, where the user's own data starts: a batch that holds
+    // both keeps the later one, a batch that holds one keeps it
+    server_prompt_points two = points;
+    two.branch.push_back(12450);
+    two.context_branch.push_back(12450);
+    require(two.context_branch_in(11000, 12500) == 12450, "a batch keeps the last of the context's points inside it");
+    require(two.context_branch_in(11000, 12420) == 12400 && two.context_branch_in(12400, 12500) == 12450,
+            "a batch that holds one of them keeps that one");
 }
 
 static void test_checkpoints_at_points_are_kept_by_count() {

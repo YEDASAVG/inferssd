@@ -3,6 +3,7 @@
 #include "../../ggml-ssd/io/ring-types.h"
 #include "../quants.h"
 #include "../vec.h"
+#include "../../ggml-impl.h"
 
 #include <algorithm>
 #include <array>
@@ -595,7 +596,7 @@ extern "C" bool ssd_cpu_prefill_run_activation(
                 if (!group_list.empty()) { group_list += ','; }
                 group_list += std::to_string(group.expert) + ':' + std::to_string(group.columns.size());
             }
-            std::fprintf(stderr, "[ssd_cpu_prefill_groups] layer=%d ntokens=%d groups=%s\n",
+            GGML_LOG_INFO("[ssd_cpu_prefill_groups] layer=%d ntokens=%d groups=%s\n",
                     layer, ntokens, group_list.c_str());
         }
         // Default-off policy audit for cold-prefill admission.  Route
@@ -604,15 +605,15 @@ extern "C" bool ssd_cpu_prefill_run_activation(
         // an offline prompt->decode overlap analysis without changing cache
         // heat, residency, execution order or payload lifetime.
         if (prefill->group_trace) {
-                std::fprintf(stderr, "[ssd_cpu_prefill_admission_audit] layer=%d ntokens=%d candidates=",
+                GGML_LOG_INFO("[ssd_cpu_prefill_admission_audit] layer=%d ntokens=%d candidates=",
                     layer, ntokens);
                 bool first = true;
                 for (const auto & group : prefill->groups) {
                     if (group.columns.size() < 16) { continue; }
-                    std::fprintf(stderr, "%s%d:%zu", first ? "" : ",", group.expert, group.columns.size());
+                    GGML_LOG_CONT("%s%d:%zu", first ? "" : ",", group.expert, group.columns.size());
                     first = false;
                 }
-                std::fprintf(stderr, "\n");
+                GGML_LOG_CONT("\n");
         }
         prefill->activation_config = *activation;
         prefill->output = output;
