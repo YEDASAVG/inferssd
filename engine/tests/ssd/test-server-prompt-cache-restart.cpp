@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "server-context.h"
+#include "inferssd/prompt-cache.h"
 #include "gguf.h"
 
 #include <algorithm>
@@ -397,10 +398,103 @@ static void test_live_slot_text_reuse(common_params params) {
     }
 }
 
+static void test_mtmd_disk_cache(const fs::path & model_path, const fs::path & work) {
+    auto mparams = llama_model_default_params();
+    mparams.n_gpu_layers = 0;
+    std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+            llama_model_load_from_file(model_path.string().c_str(), mparams), llama_model_free);
+    require(bool(model), "could not load model for mtmd prompt-cache test");
+
+    auto cparams = llama_context_default_params();
+    cparams.n_ctx = 512;
+    cparams.n_batch = cparams.n_ubatch = 128;
+    cparams.n_threads = cparams.n_threads_batch = 1;
+    std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
+            llama_init_from_model(model.get(), cparams), llama_free);
+    require(bool(ctx), "could not create context for mtmd prompt-cache test");
+
+    llama_tokens text_tokens(prefix_tokens, base_token);
+    require(llama_decode(ctx.get(), llama_batch_get_one(text_tokens.data(), (int32_t) text_tokens.size())) == 0,
+            "could not decode prefix for mtmd prompt-cache test");
+
+    const fs::path text_dir  = work / "mtmd-text-cache";
+    const fs::path media_dir = work / "mtmd-media-cache";
+    const fs::path kept_dir  = work / "mtmd-kept-cache";
+    const std::string fp = "mtmd-test-fp";
+
+    // 1. Text-only prompt with has_mtmd = true saves to disk without asserting.
+    {
+        server_prompt_cache cache(4, 0);
+        cache.use_dir(text_dir.string(), fp);
+        server_prompt prompt;
+        prompt.tokens = server_tokens(text_tokens, true);
+        cache.save(prompt, true, ctx.get(), 0, COMMON_CONTEXT_SEQ_RM_TYPE_PART);
+        require(has_prompt_file(text_dir), "text-only prompt on multimodal slot must save to disk");
+    }
+
+    // 2. Prompt containing a media token skips disk caching cleanly without asserting.
+    {
+        server_prompt_cache cache(4, 0);
+        cache.use_dir(media_dir.string(), fp);
+        llama_tokens with_media = text_tokens;
+        with_media.push_back(LLAMA_TOKEN_NULL);
+        server_prompt prompt;
+        prompt.tokens = server_tokens(with_media, true);
+        cache.save(prompt, true, ctx.get(), 0, COMMON_CONTEXT_SEQ_RM_TYPE_PART);
+        require(!has_prompt_file(media_dir), "prompt with media tokens must not be cached on disk");
+    }
+
+    // 3. Restoring from disk after restart keeps has_mtmd = true on the slot.
+    {
+        server_prompt_cache reloaded(4, 0);
+        reloaded.use_dir(text_dir.string(), fp);
+        llama_memory_seq_rm(llama_get_memory(ctx.get()), 0, -1, -1);
+
+        server_prompt slot;
+        slot.tokens = server_tokens({}, true);
+        llama_tokens next_tokens = text_tokens;
+        next_tokens.push_back(adapted_token);
+        const server_tokens request(next_tokens, true);
+
+        require(reloaded.load(slot, request, 0, ctx.get(), 0, COMMON_CONTEXT_SEQ_RM_TYPE_PART),
+                "disk prompt cache load failed for multimodal slot");
+        require(slot.tokens.size() == text_tokens.size(), "expected cached prefix tokens to restore");
+        require(slot.tokens.has_mtmd, "restoring from disk must preserve has_mtmd on the slot");
+    }
+
+    // 4. Kept-checkpoint background writer exercises server_prompt_same_layout with has_mtmd = true.
+    {
+        {
+            server_prompt_cache cache(4, 0);
+            cache.use_dir(kept_dir.string(), fp);
+            server_prompt prompt;
+            prompt.tokens = server_tokens(text_tokens, true);
+            server_prompt_checkpoint cp = {};
+            cp.kept     = true;
+            cp.pos_min  = 0;
+            cp.pos_max  = 31;
+            cp.n_tokens = 32;
+            cp.data     = { 1, 2, 3, 4 };
+            prompt.checkpoints.push_back(std::move(cp));
+            cache.save(prompt, true, ctx.get(), 0, COMMON_CONTEXT_SEQ_RM_TYPE_PART, true);
+            cache.set_idle(true);
+        }
+
+        server_prompt_cache reloaded(4, 0);
+        reloaded.use_dir(kept_dir.string(), fp);
+        require(reloaded.states.size() == 1, "expected kept-checkpoint cache entry on disk");
+        require(reloaded.states.front().checkpoints.size() == 1,
+                "kept checkpoint was not written to disk entry");
+        require(reloaded.states.front().checkpoints.front().n_tokens == 32,
+                "unexpected kept checkpoint token count");
+    }
+}
+
 static void test_restart(const fs::path & work) {
     const fs::path model = work / "model.gguf";
     const fs::path cache = work / "cache";
     write_model(model);
+    test_mtmd_disk_cache(model, work);
     common_params params;
     params.model.path = model.string();
     params.n_ctx = 512;
