@@ -21,6 +21,8 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <sys/stat.h>
 #endif
 
 namespace {
@@ -30,7 +32,7 @@ using json = nlohmann::json;
 using vector = std::vector<float>;
 
 constexpr auto model_id = "mistralai/Mistral-Multimodal-Embed-1B";
-constexpr auto cache_version = "clipstral/1@4d0e936674cff0439f1727058fcf98fc15066090:f16:448:224:16";
+constexpr auto cache_version = "clipstral/2@4d0e936674cff0439f1727058fcf98fc15066090:f16:448:224:16";
 constexpr auto dimensions = 1024;
 constexpr auto clip_seconds = 30.0;
 constexpr int max_entries = 2500;
@@ -59,6 +61,9 @@ bool link_or_hidden(const fs::path & path) {
 #ifdef _WIN32
     const auto attributes = GetFileAttributesW(path.c_str());
     if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_HIDDEN))) return true;
+#else
+    struct stat info{};
+    if (lstat(path.c_str(), &info) == 0 && (info.st_flags & UF_HIDDEN)) return true;
 #endif
     return false;
 }
@@ -107,8 +112,28 @@ bool valid_embedding(const vector & values) {
 }
 
 std::string fingerprint(const fs::path & path) {
-    const auto time = std::chrono::duration_cast<std::chrono::nanoseconds>(fs::last_write_time(path).time_since_epoch()).count();
-    return std::to_string(fs::file_size(path)) + ":" + std::to_string(time);
+#ifdef _WIN32
+    const auto handle = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                    nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) throw request_error("Cannot read media file attributes.");
+    BY_HANDLE_FILE_INFORMATION id{};
+    FILE_BASIC_INFO times{};
+    const bool ok = GetFileInformationByHandle(handle, &id)
+        && GetFileInformationByHandleEx(handle, FileBasicInfo, &times, sizeof(times));
+    CloseHandle(handle);
+    if (!ok || (id.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY))) {
+        throw request_error("Cannot read media file attributes.");
+    }
+    return std::to_string(id.dwVolumeSerialNumber) + ":" + std::to_string(id.nFileIndexHigh) + ":"
+        + std::to_string(id.nFileIndexLow) + ":" + std::to_string(id.nFileSizeHigh) + ":" + std::to_string(id.nFileSizeLow)
+        + ":" + std::to_string(times.LastWriteTime.QuadPart) + ":" + std::to_string(times.ChangeTime.QuadPart);
+#else
+    struct stat info{};
+    if (lstat(path.c_str(), &info) != 0 || !S_ISREG(info.st_mode)) throw request_error("Cannot read media file attributes.");
+    return std::to_string(info.st_dev) + ":" + std::to_string(info.st_ino) + ":" + std::to_string(info.st_size)
+        + ":" + std::to_string(info.st_mtimespec.tv_sec) + ":" + std::to_string(info.st_mtimespec.tv_nsec)
+        + ":" + std::to_string(info.st_ctimespec.tv_sec) + ":" + std::to_string(info.st_ctimespec.tv_nsec);
+#endif
 }
 
 fs::path cache_key(const fs::path & directory, const std::string & source) {
@@ -164,6 +189,7 @@ encoded_file encode(clipstral::model & model, const fs::path & path, const fs::p
     const auto receipt = cache_key(cache, source);
     if (auto saved = read_cache(receipt, source, stamp)) return std::move(*saved);
     encoded_file encoded;
+    bool cacheable = type == kind::image;
     if (type == kind::image) {
         encoded.segments.push_back({0, 0, model.encode_image(clipstral::decode_image(path))});
     } else {
@@ -172,6 +198,7 @@ encoded_file encode(clipstral::model & model, const fs::path & path, const fs::p
         const int total = static_cast<int>(std::ceil(duration / clip_seconds));
         const int count = first_only ? 1 : std::min({total, budget, max_video_clips});
         encoded.truncated = count < total;
+        cacheable = !first_only && count == std::min(total, max_video_clips);
         for (int i = 0; i < count; ++i) {
             const int slot = count > 1 && count < total ? i * (total - 1) / (count - 1) : i;
             const auto start = slot * clip_seconds;
@@ -182,7 +209,7 @@ encoded_file encode(clipstral::model & model, const fs::path & path, const fs::p
     }
     for (const auto & item : encoded.segments) if (!valid_embedding(item.embedding)) throw request_error("Invalid media embedding.");
     if (fingerprint(path) != stamp) throw request_error("Media changed while it was being read.");
-    if (!encoded.segments.empty() && (type == kind::image || (!first_only && !encoded.truncated))) write_cache(receipt, source, stamp, encoded);
+    if (!encoded.segments.empty() && cacheable) write_cache(receipt, source, stamp, encoded);
     return encoded;
 }
 
@@ -192,6 +219,9 @@ json search(const json & request) {
     const auto input_root = read_path(request, "root", true);
     if (link_or_hidden(input_root)) throw request_error("Choose an ordinary working folder for media search.");
     const auto root = fs::canonical(input_root);
+    for (const auto & component : root.relative_path()) {
+        if (hidden_or_sensitive(component)) throw request_error("Choose an ordinary working folder for media search.");
+    }
     const auto relative = read_path(request, "directory", false);
     const auto directory = inside(root, relative);
     if (!fs::is_directory(directory)) throw request_error("The requested media folder is unavailable.");
@@ -222,17 +252,21 @@ json search(const json & request) {
     bool truncated = false;
     const auto options = fs::directory_options::skip_permission_denied;
     send({{"progress", "Searching the working folder…"}});
-    for (auto iter = fs::recursive_directory_iterator(directory, options); iter != fs::recursive_directory_iterator(); ++iter) {
+    std::error_code traversal_error;
+    for (auto iter = fs::recursive_directory_iterator(directory, options, traversal_error);
+         !traversal_error && iter != fs::recursive_directory_iterator(); iter.increment(traversal_error)) {
         const auto & entry = *iter;
         if (++entries > max_entries) { truncated = true; break; }
-        if (hidden_or_sensitive(entry.path().filename()) || link_or_hidden(entry.path())) { iter.disable_recursion_pending(); continue; }
-        if (iter.depth() >= 12) { iter.disable_recursion_pending(); if (entry.is_directory()) truncated = true; }
-        if (!entry.is_regular_file() || entry.path() == reference) continue;
-        const auto type = classify(entry.path());
-        if (type == kind::none || (wanted != kind::all && wanted != type)) continue;
-        if (scanned >= max_files) { truncated = true; break; }
-        ++scanned;
         try {
+            if (hidden_or_sensitive(entry.path().filename()) || link_or_hidden(entry.path())) { iter.disable_recursion_pending(); continue; }
+            if (iter.depth() >= 12) { iter.disable_recursion_pending(); if (entry.is_directory()) truncated = true; }
+            if (!entry.is_regular_file()) continue;
+            const auto type = classify(entry.path());
+            if (type == kind::none || (wanted != kind::all && wanted != type)) continue;
+            std::error_code identity_error;
+            if (!reference.empty() && fs::equivalent(reference, entry.path(), identity_error)) continue;
+            if (scanned >= max_files) { truncated = true; break; }
+            ++scanned;
             const auto path = entry.path().lexically_relative(root);
             const auto encoded = encode(model, inside(root, path), cache, type, budget, false);
             truncated |= encoded.truncated;
@@ -242,8 +276,9 @@ json search(const json & request) {
                 for (size_t i = 0; i < query_embedding.size(); ++i) cosine += static_cast<double>(item.embedding[i]) * query_embedding[i];
                 found.push_back({utf8(path), type, std::clamp(cosine, -1.0, 1.0), item.start, item.end});
             }
-        } catch (const std::exception &) { ++skipped; }
+        } catch (const std::exception &) { ++skipped; iter.disable_recursion_pending(); }
     }
+    truncated |= bool(traversal_error);
     std::sort(found.begin(), found.end(), [](const auto & a, const auto & b) {
         return a.score != b.score ? a.score > b.score : std::tie(a.path, a.start) < std::tie(b.path, b.start);
     });

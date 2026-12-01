@@ -2,10 +2,6 @@
 
 find_package(Threads REQUIRED)
 
-if(APPLE AND GGML_CPU AND NOT GGML_BACKEND_DL)
-    enable_language(OBJCXX)
-endif()
-
 # third-party
 
 # ...
