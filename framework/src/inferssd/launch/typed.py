@@ -733,6 +733,43 @@ def _resolve(
         )
         return cast(Union[Mapping[str, Any], str], s.value("decode_probe", *request))
 
+    # The scope the server runs in, checked before the strategy measures anything with the engine.
+    # Without systemd, as in a container, the launch runs in the cgroup it starts in.
+    contained = False
+    if platform == "linux":
+        guide = "; see docs/quickstart.md#linux-requirements"
+        if not s.value("cgroup_v2"):
+            raise ValueError(
+                "cgroup v2 is required for owned Linux execution: "
+                "/sys/fs/cgroup/cgroup.controllers is missing" + guide
+            )
+        contained = not s.value("systemd")
+        if contained:
+            # That cgroup is the scope: the container bounds it, as MemoryMax and MemorySwapMax
+            # bound a systemd scope, and the worker checks the same contract in it.
+            limit, swap = cast(list[str], s.value("scope_memory"))
+            if limit != str(memory) or swap != "0":
+                raise ValueError(
+                    "systemd is not the init system here, so the launch runs in the cgroup it "
+                    f"starts in, which must limit memory to the budget ({memory} bytes) and allow "
+                    f"no swap; its memory.max is {limit or 'unreadable'} and its memory.swap.max "
+                    f"{swap or 'unreadable'}. In a Docker container, set --memory and "
+                    "--memory-swap to the same size (see docs/docker.md); elsewhere, boot with "
+                    "systemd" + guide
+                )
+        else:
+            uid = s.value("euid")
+            if uid != 0:
+                if not s.value("user_manager"):
+                    raise ValueError(
+                        "no systemd user manager is available: start a login session, "
+                        "run `loginctl enable-linger`, or launch as root" + guide
+                    )
+                if not s.value("memory_controller", str(uid)):
+                    raise ValueError(
+                        "the memory controller is not delegated to your systemd user manager: "
+                        "add Delegate=memory to a user@.service drop-in, or launch as root" + guide
+                    )
     planned: Optional[Planned] = None
     if spec.strategy:
         # the MTP head published with the model, looked for once the strategy runs
@@ -756,30 +793,6 @@ def _resolve(
             draft_head=drafter,
         )
     value, threads, planned = launched(planned)
-    if platform == "linux":
-        guide = "; see docs/quickstart.md#linux-requirements"
-        if not s.value("systemd"):
-            raise ValueError(
-                "systemd is required for owned Linux execution: it is not the init system "
-                "here, as in most containers" + guide
-            )
-        if not s.value("cgroup_v2"):
-            raise ValueError(
-                "cgroup v2 is required for owned Linux execution: "
-                "/sys/fs/cgroup/cgroup.controllers is missing" + guide
-            )
-        uid = s.value("euid")
-        if uid != 0:
-            if not s.value("user_manager"):
-                raise ValueError(
-                    "no systemd user manager is available: start a login session, "
-                    "run `loginctl enable-linger`, or launch as root" + guide
-                )
-            if not s.value("memory_controller", str(uid)):
-                raise ValueError(
-                    "the memory controller is not delegated to your systemd user manager: "
-                    "add Delegate=memory to a user@.service drop-in, or launch as root" + guide
-                )
     # The launch reads the VRAM tier's GPUs through their driver: nvidia-smi for CUDA, amdkfd for
     # ROCm. With the engine's backends unknown, the engine itself refuses a budget it has no tier
     # for.
@@ -819,7 +832,7 @@ def _resolve(
         given_sizes = [name for name, size in (("-b", spec.batch), ("-ub", spec.ubatch)) if size]
         cast(list[str], planned.receipt["kept"]).extend("server " + name for name in given_sizes)
     command = server(value, threads, planned, settings, telemetry)
-    if platform == "linux":
+    if platform == "linux" and not contained:
         s.scope = (
             ["systemd-run"]
             + (["--user"] if uid != 0 else [])

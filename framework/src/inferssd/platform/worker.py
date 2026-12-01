@@ -146,7 +146,8 @@ class Scope(Protocol):
 
 
 class Unscoped:
-    """Darwin: no scope; the worker's receipt is the evidence of its cleanup."""
+    """Darwin, and Linux without systemd (a container): no scope of the launch's own; the
+    worker's receipt is the evidence of its cleanup."""
 
     unit: Optional[str] = None
     native: Optional[GuardianNative] = None
@@ -346,9 +347,11 @@ def run_worker(args: argparse.Namespace, specification: dict[str, Any], policy: 
                     and (cleanup["forced_kill"] or cleanup["orphaned_descendants"])
                 ):
                     failure = failure or "command left descendants or required forced cleanup"
-                if runtime.scope is not None:
+                if runtime.scope is not None and specification.get("unit") is not None:
                     # A server that escaped its process group remains inside this
                     # scope. Do not release the last lease while it is present.
+                    # A container's cgroup also holds the processes that started the
+                    # launch; there, as on Darwin, the server's group is the evidence.
                     clean = clean and scope_pids(runtime.scope) == {os.getpid()}
                 if clean:
                     break
@@ -378,7 +381,9 @@ def run_worker(args: argparse.Namespace, specification: dict[str, Any], policy: 
                 "error": failure,
                 "server": {
                     "owned_processes_gone": clean,
-                    "resource_scope_gone": policy.platform == "darwin",
+                    # Without a scope of the launch's own there is none to remove.
+                    "resource_scope_gone": policy.platform == "darwin"
+                    or (policy.platform == "linux" and specification.get("unit") is None),
                 },
                 "evidence": [],
             },

@@ -160,6 +160,16 @@ class RecordedArtifacts:
                 raise ValueError(
                     f"Recorded host fact {name}: expected two integers [total, available]"
                 )
+        elif name == "scope_memory":
+            if (
+                not isinstance(value, (list, tuple))
+                or len(value) != 2
+                or any(not isinstance(item, str) for item in value)
+            ):
+                raise ValueError(
+                    f"Recorded host fact {name}: expected two texts [memory.max, memory.swap.max]"
+                )
+            value = list(value)
         elif name in textual:
             if not isinstance(value, str):
                 raise ValueError(f"Recorded host fact {name}: expected text")

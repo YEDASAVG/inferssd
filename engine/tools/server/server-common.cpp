@@ -1303,7 +1303,8 @@ static bool server_bundled_mcp(const std::string & app, const std::string & serv
     return false;
 }
 
-// Keep the app tools, MCP namespaces, and custom tools in stable groups. In Code Mode the Desktop app's
+// The user context may already offer private MCP tools (SERVER_CONTEXT_TOOLS). Keep the remaining app tools,
+// MCP namespaces and custom tools in stable groups. In Code Mode the Desktop app's
 // exec expands into a large tool block. Optional MCP servers go after that block, so installing one does
 // not invalidate the checkpoint after the tools shipped by the app.
 static std::vector<size_t> server_order_tools(json & tools, const std::vector<std::string> & custom_tools, const std::string & app) {
@@ -1376,6 +1377,8 @@ json oaicompat_chat_params_parse(
     body.erase(SERVER_USER_CONTEXT_DATA_CHARS);
     size_t first_user_context_chars = json_value(body, SERVER_FIRST_USER_CONTEXT_CHARS, (size_t) 0);
     body.erase(SERVER_FIRST_USER_CONTEXT_CHARS);
+    const std::vector<std::string> context_tool_names = json_value(body, SERVER_CONTEXT_TOOLS, std::vector<std::string>());
+    body.erase(SERVER_CONTEXT_TOOLS);
     if (body.contains("messages")) {
         server_strip_anthropic_billing_header(body.at("messages"));
         server_strip_claude_env_user_lines(body.at("messages"));
@@ -1431,6 +1434,19 @@ json oaicompat_chat_params_parse(
 
     auto tools = json_value(body, "tools", json());
     auto has_tools = tools.is_array() && !tools.empty();
+    // the tools the user's context offers (SERVER_CONTEXT_TOOLS), apart from those the template offers
+    json context_tools = json::array();
+    if (has_tools && !context_tool_names.empty()) {
+        json shown = json::array();
+        for (auto & tool : tools) {
+            const json function = json_value(tool, "function", json::object());
+            const std::string name = function.is_object() ? json_value(function, "name", std::string()) : std::string();
+            const bool in_context =
+                std::find(context_tool_names.begin(), context_tool_names.end(), name) != context_tool_names.end();
+            (in_context ? context_tools : shown).push_back(std::move(tool));
+        }
+        tools = std::move(shown);
+    }
     // the custom tools of a Responses request (SERVER_CUSTOM_TOOLS) and the tools its code-mode exec declares
     // (SERVER_CODE_MODE), whose fields stay in the request
     std::vector<std::string> custom_tools = json_value(body, SERVER_CUSTOM_TOOLS, std::vector<std::string>());
@@ -1565,6 +1581,10 @@ json oaicompat_chat_params_parse(
     common_chat_templates_inputs inputs;
     inputs.messages              = common_chat_msgs_parse_oaicompat(messages);
     inputs.tools                 = common_chat_tools_parse_oaicompat(tools);
+    const size_t n_shown_tools   = inputs.tools.size();
+    for (auto & tool : common_chat_tools_parse_oaicompat(context_tools)) {
+        inputs.tools.push_back(std::move(tool));
+    }
     inputs.tool_choice           = common_chat_tool_choice_parse_oaicompat(tool_choice);
     inputs.json_schema           = json_schema.is_null() ? "" : json_schema.dump();
     inputs.grammar               = grammar;
@@ -1652,6 +1672,15 @@ json oaicompat_chat_params_parse(
 
     // Apply chat template to the list of messages
     auto chat_params = common_chat_templates_apply(opt.tmpls.get(), inputs);
+    // The tools the user's context offers (SERVER_CONTEXT_TOOLS) are in the grammar and the parser of the reply, which
+    // take every tool, and not in the template's list of tools: the prompt, and its prefixes below, leave them out.
+    if (inputs.tools.size() > n_shown_tools) {
+        inputs.tools.resize(n_shown_tools);
+        common_chat_params shown = common_chat_templates_apply(opt.tmpls.get(), inputs);
+        chat_params.prompt             = std::move(shown.prompt);
+        chat_params.prompt_input_spans = std::move(shown.prompt_input_spans);
+        chat_params.untracked_content  = std::move(shown.untracked_content);
+    }
 
     std::string rendered = chat_params.prompt;
     const auto append_input = [&](const std::string & text) {

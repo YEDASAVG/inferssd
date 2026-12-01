@@ -3,6 +3,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <string>
 #include <vector>
 
 // Texts in which versions or variants of an agent app differ while they tell the model the same, and the one text the
@@ -25,6 +26,12 @@ void server_unify_claude_code_system(nlohmann::ordered_json & system);
 // A Claude Code request's ToolSearch (an Anthropic tool) that requires both requires only query, as 2.1.332 sends it:
 // 2.1.328 defines max_results as optional, with a default of 5, and takes a call without it as well.
 void server_unify_claude_code_tool(nlohmann::ordered_json & tool);
+
+// The Claude desktop app's agent 2.1.331 (app 7.37095.0) describes two of its scheduled-task tools with sentences on
+// tasks that moved to the cloud (movedToCloud), which a Claude account offers and the third-party gateway profile the
+// WiCi app sets up does not; nothing else in its requests differs from 2.1.330's. An Anthropic tool whose description is
+// 2.1.331's gets 2.1.330's, so that both versions render as 2.1.330. tool is an Anthropic tool.
+void server_unify_claude_desktop_tool(nlohmann::ordered_json & tool);
 
 // Codex's exec_command tool describes its parameter login one way in 0.160 to 0.170 (also in the ChatGPT desktop app)
 // and another in 0.172, which says it differently on macOS and on Windows. The earlier description becomes the 0.172
@@ -50,3 +57,10 @@ void server_unify_codex_tool(nlohmann::ordered_json & tool, bool windows);
 // tools of MCP servers by server after the app's own (server_order_tools). The model may then call such a tool where
 // the user's app does not offer it, and the app answers the call with an error. tools are Responses tools.
 void server_add_codex_common_tools(std::vector<nlohmann::ordered_json> & tools, bool windows);
+
+// Whether every user of the app offers the tools of the MCP server of a Responses namespace ("mcp__<server>"), as the
+// server renders the request: Codex's own mcp__codex_tui, in every request Codex 0.160 to 0.172 sent on macOS and on
+// Windows, and the namespaces server_add_codex_common_tools gives every request. Other MCP servers are the user's own,
+// configured on one computer and not the next, and the prompt offers their tools in the user's context
+// (server_chat_convert_responses_to_chatcmpl).
+bool server_mcp_server_every_user_has(const std::string & ns);

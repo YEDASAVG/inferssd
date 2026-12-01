@@ -14,6 +14,7 @@
 // (arbiter.h) admits allocations and runs the caches' reclaimers with what they measure.
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
 
 namespace ssd { namespace host {
 
@@ -50,6 +51,41 @@ struct room {
     }
 };
 
+// The GPUs this process allocates device memory on, by PCI address (bus << 16 | device << 8 | function; the domain
+// is not compared). The Windows ledger reads the video memory of these discrete adapters only: on another one the
+// process holds nothing and allocates nothing, and on an idle one a read can take 0.1 to 1 s (a laptop's discrete GPU
+// beside the integrated one the process runs on). A GPU in use whose address is unknown makes every discrete adapter
+// count, as all() does, the native reads' default for a caller that names no set.
+struct gpu_set {
+    uint32_t address[16] = {};
+    uint32_t count = 0;
+    bool every = false;
+    static gpu_set all() noexcept { gpu_set set; set.every = true; return set; }
+    [[nodiscard]] bool empty() const noexcept { return !every && !count; }
+    [[nodiscard]] bool has(uint32_t value) const noexcept {
+        return every || std::find(address, address + count, value) != address + count;
+    }
+    void add(uint32_t value) noexcept {
+        if (has(value)) { return; }
+        if (count == 16) { every = true; return; }
+        address[count++] = value;
+    }
+    void add(const gpu_set & other) noexcept {
+        every = every || other.every;
+        for (uint32_t i = 0; i < other.count; ++i) { add(other.address[i]); }
+    }
+    // ggml's device id, "domain:bus:device.function" in hex; a missing or unparsable one is an unknown address.
+    void add_pci(const char * bus_id) noexcept {
+        unsigned domain = 0, bus = 0, device = 0, function = 0;
+        if (!bus_id || std::sscanf(bus_id, "%x:%x:%x.%x", &domain, &bus, &device, &function) != 4 ||
+                bus > 0xff || device > 0x1f || function > 7) {
+            every = true;
+            return;
+        }
+        add(bus << 16 | device << 8 | function);
+    }
+};
+
 // What both ledgers hold and compute; each adds only where its numbers come from.
 struct ledger_terms {
     bool unified = false;            // the GPU allocates out of this DRAM
@@ -61,6 +97,8 @@ struct ledger_terms {
     uint64_t prefill_pages = 0;
     // Unified memory on Linux (ledger.h): the server's file pages the floor keeps, grown by refaults.
     uint64_t file_reserve = 0, refaults = 0, file_updates = 0;
+    // The GPUs the process's contexts allocate on (context_client::use_gpu); only the Windows ledger reads it.
+    gpu_set gpus;
 
     [[nodiscard]] uint64_t floor() const noexcept { return add(add(file_reserve, margin), explicit_reserve); }
 
