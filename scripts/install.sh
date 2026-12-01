@@ -133,6 +133,9 @@ build_source() {
     if [ "$preset" = linux-cuda ] || [ "$preset" = linux-rocm ]; then
         cmake --build "build-$preset" --parallel "$jobs" \
             --target inferssd-server inferssd-cpuprobe inferssd-ssdprobe inferssd-memprobe
+    elif [ "$preset" = macos-metal ]; then
+        cmake --build "build-$preset" --parallel "$jobs" \
+            --target inferssd-server inferssd-cpuprobe inferssd-ssdprobe inferssd-clipstral
     else
         cmake --build "build-$preset" --parallel "$jobs" \
             --target inferssd-server inferssd-cpuprobe inferssd-ssdprobe

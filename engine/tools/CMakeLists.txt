@@ -2,6 +2,10 @@
 
 find_package(Threads REQUIRED)
 
+if(APPLE AND GGML_CPU AND NOT GGML_BACKEND_DL)
+    enable_language(OBJCXX)
+endif()
+
 # third-party
 
 # ...
@@ -38,6 +42,9 @@ else()
         add_subdirectory(export-lora)
     endif()
     add_subdirectory(inferssd-probe)
+    if((APPLE OR WIN32) AND GGML_CPU AND NOT GGML_BACKEND_DL)
+        add_subdirectory(clipstral)
+    endif()
     add_subdirectory(fit-params)
     add_subdirectory(results)
 endif()

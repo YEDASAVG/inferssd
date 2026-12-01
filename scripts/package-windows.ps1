@@ -49,7 +49,7 @@ function Remove-StagedDirectory([string]$Path) {
 try {
   $configure = @('-S', $root, '-B', $build, '-DGGML_NATIVE=OFF', '-DGGML_BACKEND_DL=OFF',
     '-DGGML_CPU_ALL_VARIANTS=OFF', '-DGGML_OPENMP=OFF', '-DLLAMA_OPENSSL=OFF', '-DLLAMA_BUILD_TESTS=OFF')
-  $targets = @('inferssd-server', 'inferssd-cpuprobe', 'inferssd-ssdprobe')
+  $targets = @('inferssd-server', 'inferssd-cpuprobe', 'inferssd-ssdprobe', 'inferssd-clipstral')
   if ($Backend -eq 'cuda') {
     $cuda = $env:CUDA_PATH.Replace('\', '/')
     # The package runs on every GPU its toolkit compiles for: its first architecture is the toolkit's
@@ -110,6 +110,8 @@ try {
   if (!$crtFiles.Count) { throw 'The Visual C++ redistributable CRT files were not found; run from vcvars64.bat.' }
   foreach ($folder in 'bin', 'python') { $crtFiles | Copy-Item -Destination (Join-Path $package $folder) -Force }
   $crtFiles | Copy-Item -Destination (Join-Path $build 'bin') -Force
+  $clipstral = & (Join-Path $package 'bin\inferssd-clipstral.exe') --protocol
+  if ($LASTEXITCODE -ne 0 -or $clipstral -ne 'inferssd-clipstral/1') { throw 'The packaged Clipstral executable failed its protocol check.' }
   Native clang++ @('--target=x86_64-pc-windows-msvc', '-std=c++17', '-O2', '-DUNICODE', '-D_UNICODE', (Join-Path $PSScriptRoot 'windows-launcher.cpp'), '-o', (Join-Path $package 'bin\inferssd.exe'))
   Native $python @('-I', (Join-Path $PSScriptRoot 'engine-resources.py'), '--build', $build, '--output', (Join-Path $stage 'resources.json'))
   $resource = Get-Content -LiteralPath (Join-Path $stage 'resources.json') -Raw | ConvertFrom-Json

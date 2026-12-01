@@ -43,7 +43,7 @@ cmake --preset macos-metal -B "$build" \
     -DCMAKE_INSTALL_RPATH=@loader_path \
     -DLLAMA_OPENSSL=OFF \
     -DLLAMA_BUILD_TESTS=OFF
-cmake --build "$build" --parallel "$jobs" --target inferssd-server inferssd-cpuprobe inferssd-ssdprobe
+cmake --build "$build" --parallel "$jobs" --target inferssd-server inferssd-cpuprobe inferssd-ssdprobe inferssd-clipstral
 
 stage=$(mktemp -d "${TMPDIR:-/tmp}/inferssd-package.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
@@ -51,6 +51,8 @@ package="$stage/package"
 mkdir -p "$package/bin" "$package/templates" "$package/licenses"
 # The libraries keep their version links; each binary names @rpath/lib<name>.0.dylib.
 cp -P "$build"/bin/*.dylib "$package/bin/"
+cp "$build/bin/inferssd-clipstral" "$package/bin/"
+test "$("$package/bin/inferssd-clipstral" --protocol)" = inferssd-clipstral/1
 
 curl -fsSL --retry 3 -o "$stage/python.tar.gz" "$PYTHON_URL"
 printf '%s  %s\n' "$PYTHON_SHA256" "$stage/python.tar.gz" | shasum -a 256 -c - >/dev/null ||
