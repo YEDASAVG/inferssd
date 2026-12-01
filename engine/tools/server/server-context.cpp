@@ -4380,6 +4380,12 @@ struct server_res_generator : server_http_res {
         status = json_value(error_data, "code", 500);
         data = safe_json_to_str({{ "error", error_data }});
     }
+    // the response is done, or given up: its status goes to the request's usage record
+    ~server_res_generator() {
+        if (usage) {
+            usage->set_status(status);
+        }
+    }
 };
 
 void server_context::on_sleeping_changed(std::function<void(bool)> callback) {

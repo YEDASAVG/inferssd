@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <memory>
 #include <set>
+#include <stdexcept>
 
 struct server_context_impl; // private implementation
 
@@ -143,15 +144,22 @@ private:
     // the usage record of a request to a counted route, or nullptr when usage events are off
     server_usage_request_ptr begin_usage(const server_http_req & req) const;
     // Runs a counted route with its usage record. A reason it throws is kept on the record before it goes on
-    // to the caller, which answers with it.
+    // to the caller, which answers with it: 400 for an invalid argument, else 500 (ex_wrapper in server.cpp).
     template <typename F>
     auto counted(const server_http_req & req, F && route) const {
         const server_usage_request_ptr usage = begin_usage(req);
         try {
             return route(usage);
+        } catch (const std::invalid_argument & e) {
+            if (usage) {
+                usage->set_error(e.what());
+                usage->set_status(400);
+            }
+            throw;
         } catch (const std::exception & e) {
             if (usage) {
                 usage->set_error(e.what());
+                usage->set_status(500);
             }
             throw;
         }

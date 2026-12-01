@@ -203,6 +203,10 @@ void server_usage_request::set_truncated() {
     truncated = true;
 }
 
+void server_usage_request::set_status(int value) {
+    status = value;
+}
+
 void server_usage_request::prompt_progress(int64_t prompt_tokens, int64_t cached, int64_t read_tokens) {
     log->prompt_progress(request_id, prompt_tokens, cached, read_tokens);
 }
@@ -225,7 +229,7 @@ void server_usage_request::finish() {
     }
     log->usage_finalized(request_id, { server_usage_outcome(outcome.load()), input_tokens.load(), output_tokens.load(),
                                        cached_tokens.load(), prompt_us.load(), output_us.load(), truncated.load(),
-                                       reason });
+                                       status.load(), reason });
 }
 
 //
@@ -325,6 +329,9 @@ void server_usage_log::usage_finalized(const std::string & request_id, const fin
         { "outcome",       outcome_name(usage.outcome)                },
         { "truncated",     usage.truncated                            },
     };
+    if (usage.status > 0) {
+        line["status"] = usage.status;
+    }
     if (!usage.error.empty()) {
         // the reason may hold bytes of the request, which need not be UTF-8
         line["error"] = printable(usage.error, 300);

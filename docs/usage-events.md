@@ -51,6 +51,7 @@ A reader takes the records and fields it knows and passes over the rest, so that
 | `output_ms` | Milliseconds spent generating. |
 | `outcome` | `completed`, `failed` or `cancelled`. |
 | `truncated` | On `usage_finalized`: whether the server cut the prompt to fit the context. |
+| `status` | On `usage_finalized`: the HTTP status the request was answered with. A streamed answer that fails after it began keeps 200. Left out when the server stopped before it answered. |
 | `error` | On a `failed` request: the reason, as the response's `message` gives it, cut to 300 characters. On `server_failed`: why the model could not be loaded, cut to 300 characters. |
 | `prompt_tokens` | On `prompt_progress`: the prompt's tokens. |
 | `read_tokens` | On `prompt_progress`: the prompt's tokens the slot holds now, `cached_tokens` included. |

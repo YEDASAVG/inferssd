@@ -78,6 +78,7 @@ static void test_events() {
         request->add(812, 28);
         request->add_work(700, 1234.9, 2000.2);
         request->set_outcome(SERVER_USAGE_COMPLETED);
+        request->set_status(200);
     }
     {
         // failed before it ran, from a caller with no key: the first reason is the one kept
@@ -118,6 +119,8 @@ static void test_events() {
     require(lines[5].at("cached_tokens") == 700 && lines[5].at("prompt_ms") == 1234 && lines[5].at("output_ms") == 2000, "work");
     require(lines[5].at("outcome") == "completed" && !lines[5].contains("error") && lines[5].at("truncated") == false,
             "a completed request has no error and was not cut: " + lines[5].dump());
+    require(lines[5].at("status") == 200, "the status it was answered with: " + lines[5].dump());
+    require(!lines[7].contains("status"), "a request with no answer recorded has no status: " + lines[7].dump());
     require(lines[6].at("route") == "/v1/chat/completions" && !lines[6].contains("client") && !lines[6].contains("user_agent"),
             "an unnamed caller leaves the fields out: " + lines[6].dump());
     require(lines[7].at("outcome") == "failed" && lines[7].at("error") == "image input is not supported", "the first reason is kept");

@@ -55,6 +55,8 @@ struct server_usage_request {
     void set_outcome(server_usage_outcome outcome);
     // the server cut the prompt to fit the context
     void set_truncated();
+    // the HTTP status the request was answered with; the last one set stands
+    void set_status(int status);
     // how far a slot has read the prompt of one of the request's tasks: of prompt_tokens, the cached_tokens it
     // already held and read_tokens it holds now, cached ones included
     void prompt_progress(int64_t prompt_tokens, int64_t cached_tokens, int64_t read_tokens);
@@ -77,6 +79,7 @@ struct server_usage_request {
     std::string                       error;
     std::atomic<int>                  outcome{ SERVER_USAGE_FAILED };
     std::atomic<bool>                 truncated{ false };
+    std::atomic<int>                  status{ 0 };
     std::atomic<bool>                 finished{ false };
 };
 
@@ -116,6 +119,7 @@ struct server_usage_log : std::enable_shared_from_this<server_usage_log> {
         int64_t              prompt_us;
         int64_t              output_us;
         bool                 truncated;
+        int                  status;
         std::string          error;
     };
 
