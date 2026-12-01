@@ -70,6 +70,9 @@ struct server_context {
     // write the final usage of every request still open, as it stands; call after start_loop() has returned
     void finish_usage();
 
+    // the usage events for the host, where the server also writes its own state; nullptr when they are off
+    std::shared_ptr<server_usage_log> usage_events() const;
+
     // save the slots' states in the prompt cache on disk, where a server started later finds them; call after
     // start_loop() has returned
     void keep_states();

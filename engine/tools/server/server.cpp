@@ -12,9 +12,11 @@
 #include "llama.h"
 #include "log.h"
 
+#include <algorithm>
 #include <atomic>
 #include <clocale>
 #include <exception>
+#include <mutex>
 #include <signal.h>
 #include <thread> // for std::thread::hardware_concurrency
 
@@ -71,6 +73,49 @@ static server_http_context::handler_t ex_wrapper(server_http_context::handler_t 
         return res;
     };
 }
+
+// While the model loads: the first error the engine logs, which says why a load failed (llama.cpp logs the reason and
+// returns nullptr, and each caller on the way out logs a more general error of its own: "failed to load model"). The
+// log callback is wrapped for the load and put back after it.
+struct load_error_capture {
+    struct state {
+        ggml_log_callback callback  = nullptr;
+        void *            user_data = nullptr;
+        std::mutex        mutex;
+        std::string       error;
+    };
+
+    load_error_capture() {
+        llama_log_get(&captured.callback, &captured.user_data);
+        llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
+            auto * s = static_cast<state *>(user_data);
+            if (level == GGML_LOG_LEVEL_ERROR && text != nullptr) {
+                std::string line = text;
+                while (!line.empty() && (line.back() == '\n' || line.back() == '\r' || line.back() == ' ')) {
+                    line.pop_back();
+                }
+                std::lock_guard<std::mutex> lock(s->mutex);
+                if (s->error.empty()) {
+                    s->error = line;
+                }
+            }
+            s->callback(level, text, s->user_data);
+        }, &captured);
+    }
+
+    ~load_error_capture() { llama_log_set(captured.callback, captured.user_data); }
+
+    std::string error() {
+        std::lock_guard<std::mutex> lock(captured.mutex);
+        return captured.error;
+    }
+
+    load_error_capture(const load_error_capture &)             = delete;
+    load_error_capture & operator=(const load_error_capture &) = delete;
+
+  private:
+    state captured;
+};
 
 int main(int argc, char ** argv) {
     std::setlocale(LC_NUMERIC, "C");
@@ -278,6 +323,11 @@ int main(int argc, char ** argv) {
 
         // load the model
         LOG_INF("%s: loading model\n", __func__);
+        const auto    usage_events      = ctx_server.usage_events();
+        const int64_t requested_context = params.n_ctx;
+        if (usage_events) {
+            usage_events->server_loading();
+        }
 
         if (server_models::is_child_server()) {
             ctx_server.on_sleeping_changed([&](bool sleeping) {
@@ -285,7 +335,16 @@ int main(int argc, char ** argv) {
             });
         }
 
-        if (!ctx_server.load_model(params)) {
+        bool loaded = false;
+        {
+            load_error_capture capture;
+            loaded = ctx_server.load_model(params);
+            if (!loaded && usage_events) {
+                const std::string error = capture.error();
+                usage_events->server_failed(error.empty() ? "failed to load the model" : error);
+            }
+        }
+        if (!loaded) {
             clean_up();
             if (ctx_http.thread.joinable()) {
                 ctx_http.thread.join();
@@ -298,6 +357,12 @@ int main(int argc, char ** argv) {
         ctx_http.is_ready.store(true);
 
         LOG_INF("%s: model loaded\n", __func__);
+        if (usage_events) {
+            // the slot's context, which the server keeps within the trained one
+            const llama_context * ctx     = ctx_server.get_llama_context();
+            const int64_t         trained = llama_model_n_ctx_train(llama_get_model(ctx));
+            usage_events->server_ready(std::min<int64_t>(llama_n_ctx_seq(ctx), trained), trained, requested_context);
+        }
 
         shutdown_handler = [&](int) {
             // this will unblock start_loop()
@@ -342,6 +407,9 @@ int main(int argc, char ** argv) {
 
         // this call blocks the main thread until queue_tasks.terminate() is called
         ctx_server.start_loop();
+        if (const auto usage_events = ctx_server.usage_events()) {
+            usage_events->server_stopping();
+        }
         ctx_server.finish_usage();
         ctx_server.keep_states();
 

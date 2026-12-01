@@ -15,7 +15,9 @@ before the engine is released. A line the reader no longer matches does not fail
 less.
 
 Prefer adding a field to the usage events over adding a line here. What the events carry, the app no longer
-needs from the log.
+needs from the log. They now carry the server's state (loading, ready with its context, failed and why,
+stopping) and how far each prompt has been read, so an app that reads them needs none of the lines below: the
+list stays for app builds that still read the log.
 
 ## The line prefix
 

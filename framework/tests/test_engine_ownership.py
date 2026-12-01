@@ -76,6 +76,20 @@ def launch_mock(tmp_path, monkeypatch):
     return value, guardian, calls, ends
 
 
+def test_the_launch_names_its_run_directory_in_the_usage_events(tmp_path, monkeypatch):
+    monkeypatch.setenv("INFERSSD_USAGE_DIR", str(tmp_path / "usage"))
+    value, guardian, calls, ends = launch_mock(tmp_path, monkeypatch)
+    try:
+        lines = (tmp_path / "usage" / "usage-events.jsonl").read_text("utf-8").splitlines()
+        (record,) = [json.loads(line) for line in lines]
+        assert record["type"] == "launch_started"
+        assert record["run_directory"] == str(value.directory.resolve())
+        assert (value.directory / "runtime.json").exists()
+    finally:
+        if value._lock is not None:
+            os.close(value._lock)
+
+
 def test_owned_metadata_after_lock_and_stable_module(tmp_path, monkeypatch):
     value, guardian, calls, ends = launch_mock(tmp_path, monkeypatch)
     try:

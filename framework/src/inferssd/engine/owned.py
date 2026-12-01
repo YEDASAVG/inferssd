@@ -25,6 +25,7 @@ from inferssd.platform.host import (
 from inferssd.platform.policy import Policy
 from inferssd.platform.run_directory import Reservation
 from inferssd.platform.worker import cleanup_confirmed, save
+from inferssd.telemetry import usage_events
 
 SERVER_LOG_TAIL_LINES = 10
 SERVER_LOG_TAIL_BYTES = 64 * 1024
@@ -148,6 +149,7 @@ class OwnedProcess:
                 self._lock = borrow_lock(inherited_lock_fd, policy.lock_path)
             reservation.verify()
             save(path, specification)
+            usage_events.launch_started(self.directory.resolve())
             self.connection, child_end = link()
             with (self.directory / "owner.log").open("xb") as log:
                 self.guardian = spawn_detached(

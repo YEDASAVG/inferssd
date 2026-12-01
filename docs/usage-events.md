@@ -4,8 +4,11 @@
 [Back to documentation](README.md)
 
 The server can record each inference request it served for the host that runs it: the route it came to, who
-sent it, how many tokens it used, how long it took and how it ended. It writes nothing unless `INFERSSD_USAGE_DIR` names a directory. `inferssd serve` and `cli` pass the
-variable through to the server unchanged.
+sent it, how far its prompt has been read, how many tokens it used, how long it took and how it ended. It records
+its own state as well: when it starts to load the model, when it answers and with what context, why it could not
+load the model, and when it stops. A host reads these records instead of the server log. The server writes nothing
+unless `INFERSSD_USAGE_DIR` names a directory. `inferssd serve` and `cli` pass the variable through to the server
+unchanged.
 
 ## File
 
@@ -20,18 +23,23 @@ of the run and says so once in its log, so a partial line is never followed by a
 ## Records
 
 ```json
-{"event_id":"Xc2kq0RmB7aTn4Lw:1","type":"request_received","request_id":"req-8b1KfQ2s9mZ0aLx3cV7nT4yR","occurred_at":"2026-11-10T04:59:58Z","route":"/v1/responses","client":"codex","user_agent":"codex_cli_rs/0.169.0"}
-{"event_id":"Xc2kq0RmB7aTn4Lw:2","type":"usage_finalized","request_id":"req-8b1KfQ2s9mZ0aLx3cV7nT4yR","occurred_at":"2026-11-10T05:00:03Z","token_count":840,"input_tokens":812,"output_tokens":28,"cached_tokens":700,"prompt_ms":1234,"output_ms":2000,"outcome":"completed"}
+{"event_id":"Xc2kq0RmB7aTn4Lw:1","type":"server_loading","occurred_at":"2026-11-10T04:58:40Z"}
+{"event_id":"Xc2kq0RmB7aTn4Lw:2","type":"server_ready","occurred_at":"2026-11-10T04:59:12Z","context":65536,"trained_context":262144,"requested_context":0}
+{"event_id":"Xc2kq0RmB7aTn4Lw:3","type":"request_received","request_id":"req-8b1KfQ2s9mZ0aLx3cV7nT4yR","occurred_at":"2026-11-10T04:59:58Z","route":"/v1/responses","client":"codex","user_agent":"codex_cli_rs/0.169.0"}
+{"event_id":"Xc2kq0RmB7aTn4Lw:4","type":"prompt_progress","request_id":"req-8b1KfQ2s9mZ0aLx3cV7nT4yR","occurred_at":"2026-11-10T04:59:58Z","prompt_tokens":812,"cached_tokens":700,"read_tokens":700}
+{"event_id":"Xc2kq0RmB7aTn4Lw:5","type":"prompt_progress","request_id":"req-8b1KfQ2s9mZ0aLx3cV7nT4yR","occurred_at":"2026-11-10T05:00:00Z","prompt_tokens":812,"cached_tokens":700,"read_tokens":812}
+{"event_id":"Xc2kq0RmB7aTn4Lw:6","type":"usage_finalized","request_id":"req-8b1KfQ2s9mZ0aLx3cV7nT4yR","occurred_at":"2026-11-10T05:00:03Z","token_count":840,"input_tokens":812,"output_tokens":28,"cached_tokens":700,"prompt_ms":1234,"output_ms":2000,"outcome":"completed","truncated":false}
+{"event_id":"Xc2kq0RmB7aTn4Lw:7","type":"server_stopping","occurred_at":"2026-11-10T05:12:31Z"}
 ```
 
-A reader takes the fields it knows and passes over the rest, so that a later version can add to them.
+A reader takes the records and fields it knows and passes over the rest, so that a later version can add to them.
 
 | Field | Meaning |
 | --- | --- |
 | `event_id` | `<run>:<seq>`. The run is random for each server process; `seq` starts at 1 and follows the file order. Unique across runs, so a reader that reads a line twice can drop it by this ID. |
-| `type` | `request_received` or `usage_finalized`. |
-| `request_id` | Random for each HTTP request; pairs its two records. |
-| `occurred_at` | UTC, to the second, when the request reached its route or when its usage was final. |
+| `type` | `request_received`, `prompt_progress` or `usage_finalized` for a request; `server_loading`, `server_ready`, `server_failed` or `server_stopping` for the server; `launch_started` or `server_failed` for the `inferssd` command. |
+| `request_id` | Random for each HTTP request; joins its records. |
+| `occurred_at` | UTC, to the second, when the record's event happened. |
 | `route` | On `request_received`: the path the request came to, as the client wrote it, without its query. |
 | `client` | On `request_received`, when the request has an API key: the name in a key `inferssd-<name>`, else the key's first 10 characters. See [Who sent a request](#who-sent-a-request). |
 | `user_agent` | On `request_received`, when the request has a `User-Agent` header: its printable ASCII, cut to 120 characters. |
@@ -42,10 +50,48 @@ A reader takes the fields it knows and passes over the rest, so that a later ver
 | `prompt_ms` | Milliseconds spent reading the rest of the prompt. |
 | `output_ms` | Milliseconds spent generating. |
 | `outcome` | `completed`, `failed` or `cancelled`. |
-| `error` | On a `failed` request: the reason, as the response's `message` gives it, cut to 300 characters. |
+| `truncated` | On `usage_finalized`: whether the server cut the prompt to fit the context. |
+| `error` | On a `failed` request: the reason, as the response's `message` gives it, cut to 300 characters. On `server_failed`: why the model could not be loaded, cut to 300 characters. |
+| `prompt_tokens` | On `prompt_progress`: the prompt's tokens. |
+| `read_tokens` | On `prompt_progress`: the prompt's tokens the slot holds now, `cached_tokens` included. |
+| `context` | On `server_ready`: the context the model was loaded with, in tokens. |
+| `trained_context` | On `server_ready`: the context the model was trained with. |
+| `requested_context` | On `server_ready`: the context the launch asked for, or 0 when it left the size to the server, which then sizes it to the memory there is (at most `trained_context`). |
+| `run_directory` | On `launch_started`: the run's directory, which holds its `server.log` and the launch's other records. |
 
 `cached_tokens`, `prompt_ms` and `output_ms` are 0 for a request that ended before its prompt was read, whatever
 its outcome.
+
+## How far a prompt has been read
+
+A slot writes `prompt_progress` for a request's prompt when it starts on it (`read_tokens` is then
+`cached_tokens`), at most once a second while it reads the rest, and once when the whole prompt is in
+(`read_tokens` is `prompt_tokens`); the answer is written after that. A prompt read in one pass, as `inferssd serve`
+reads one for a model with routed experts, has no record between the first and the last. A request that ends
+before its prompt is read has no last one. A request of several prompts writes records for each.
+
+## The server's own state
+
+A server process writes, in this order:
+
+- `server_loading` when it starts to load the model;
+- `server_ready` once the model is loaded and the server answers, or `server_failed` when the model could not be
+  loaded, with the first error the engine logged while loading it (the most specific: each caller on the way out
+  logs a more general one);
+- `server_stopping` when it stops on SIGINT or SIGTERM, before it writes the open requests as `cancelled`.
+
+The records of one server process share the run in their `event_id`, so the records from `server_loading` on are
+that process's. A process that is killed writes no `server_stopping`.
+
+## The command's records
+
+`inferssd serve` and `cli` write records of their own, under a run of their own:
+
+- `launch_started`, with `run_directory`, once the launch is written to its run's directory and before the server
+  starts. Measuring the machine on a first launch comes before it.
+- `server_failed` when the command fails, before or around the server, with the message it prints
+  (`inferssd: <message>`). When the server failed to load the model, the command's record follows the server's,
+  which gives the engine's own reason.
 
 ## Who sent a request
 
@@ -70,8 +116,8 @@ srv         begin: usage events: request req-8b1KfQ2s9mZ0aLx3cV7nT4yR to /v1/res
 slot launch_slot_: id  0 | task 12 | usage events: request req-8b1KfQ2s9mZ0aLx3cV7nT4yR
 ```
 
-The desktop app reads these and other lines of the log by their text: [server log lines the desktop app
-reads](server-log.md) lists them.
+Desktop app builds from before these records read these and other lines of the log by their text: [server log
+lines the desktop app reads](server-log.md) lists them.
 
 The first line is written when the request reaches its route, before anything else the route logs; the second
 when a slot takes one of the request's tasks, after that task's `processing task` line.

@@ -285,6 +285,9 @@ struct server_slot {
 
     // usage record of the running task, taken from the task at launch
     server_usage_request_ptr usage;
+    // when the last prompt_progress of the running task's prompt was written, and whether its prompt has been read
+    int64_t t_progress_event_us = 0;
+    bool    prompt_read_event   = false;
 
     // used to determine the slot that has been used the longest
     int64_t t_last_used = -1;
@@ -428,6 +431,8 @@ struct server_slot {
         SLT_DBG(*this, "%s", "\n");
 
         n_prompt_tokens_cache = 0;
+        t_progress_event_us   = 0;
+        prompt_read_event     = false;
 
         last_nl_pos    = 0;
         generated_text = "";
@@ -695,8 +700,27 @@ struct server_slot {
                 usage->add_work(task->is_child() ? 0 : n_prompt_tokens_cache, task->is_child() ? 0 : t_prompt_processing,
                                 t_token_generation);
             }
+            if (truncated) {
+                usage->set_truncated();
+            }
         }
         usage.reset();
+    }
+
+    // Write how far the prompt has been read to the request's usage events: when the slot starts on it (START), at
+    // most once a second while it reads, and once when the whole prompt is in. A child shares its parent's prompt.
+    void report_prompt_progress(bool start) {
+        if (!usage || !task || task->is_child() || prompt_read_event) {
+            return;
+        }
+        const int64_t now  = ggml_time_us();
+        const bool    read = state == SLOT_STATE_DONE_PROMPT;
+        if (!start && !read && now - t_progress_event_us < 1000000) {
+            return;
+        }
+        t_progress_event_us = now;
+        prompt_read_event   = read;
+        usage->prompt_progress(task->n_tokens(), n_prompt_tokens_cache, read ? task->n_tokens() : prompt.n_tokens());
     }
 
     void release() {
@@ -3550,6 +3574,9 @@ private:
 
                     // The cache decision can change again when sequence removal fails.
                     // Reserve only after the remaining prompt length is final.
+                    if (slot.state == SLOT_STATE_PROCESSING_PROMPT && slot.t_progress_event_us == 0) {
+                        slot.report_prompt_progress(true);
+                    }
                     if (slot.task->need_sampling()) {
                         const uint32_t prompt_tokens = static_cast<uint32_t>(slot.task->n_tokens());
                         const uint32_t prefill_tokens = prompt_tokens -
@@ -3942,12 +3969,18 @@ private:
                         send_partial_response(slot, {}, true);
                     }
                 }
+                if (slot.state == SLOT_STATE_PROCESSING_PROMPT) {
+                    slot.report_prompt_progress(false);
+                }
 
                 if (slot.i_batch < (int) i || slot.i_batch >= (int) (i + n_tokens)) {
                     continue; // continue loop of slots
                 }
 
                 if (slot.state == SLOT_STATE_DONE_PROMPT) {
+                    // the batch with the prompt's last token is decoded: the whole prompt is read
+                    slot.report_prompt_progress(false);
+
                     if (slot.task->type == SERVER_TASK_TYPE_EMBEDDING) {
                         // prompt evaluated for embedding
                         send_embedding(slot, batch_view);
@@ -4263,6 +4296,10 @@ void server_context::terminate() {
 
 void server_context::finish_usage() {
     impl->finish_usage();
+}
+
+std::shared_ptr<server_usage_log> server_context::usage_events() const {
+    return impl->usage_log;
 }
 
 void server_context::keep_states() {

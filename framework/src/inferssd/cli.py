@@ -13,6 +13,7 @@ from inferssd.app.command import add_commands as add_app_commands
 from inferssd.app.command import run as run_app
 from inferssd.machine.command import add_command as add_profile_command
 from inferssd.machine.command import run as run_profile
+from inferssd.telemetry import usage_events
 from inferssd.version import line, report
 
 
@@ -53,4 +54,5 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except KeyboardInterrupt:
         return 130
     except (OSError, ValueError, RuntimeError) as error:
+        usage_events.server_failed(str(error))
         parser.exit(2, f"inferssd: {error}\n")

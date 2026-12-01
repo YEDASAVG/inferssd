@@ -2,8 +2,9 @@
 #pragma once
 
 // Usage events for the host that runs the server: a request_received line when an inference request reaches its
-// route and at most one usage_finalized line when it ends. INFERSSD_USAGE_DIR selects the directory; without it
-// nothing is written. The format is described in docs/usage-events.md.
+// route, prompt_progress lines while a slot reads its prompt, and at most one usage_finalized line when it ends; and
+// lines for the server's own state, from loading the model to stopping. INFERSSD_USAGE_DIR selects the directory;
+// without it nothing is written. The format is described in docs/usage-events.md.
 //
 // The server log names each request's ID where the request starts and where a slot takes one of its tasks, so
 // a record here and the log lines of the same request can be read together.
@@ -52,6 +53,11 @@ struct server_usage_request {
     // spent on the rest of the prompt and on the output
     void add_work(int64_t cached_tokens, double prompt_ms, double output_ms);
     void set_outcome(server_usage_outcome outcome);
+    // the server cut the prompt to fit the context
+    void set_truncated();
+    // how far a slot has read the prompt of one of the request's tasks: of prompt_tokens, the cached_tokens it
+    // already held and read_tokens it holds now, cached ones included
+    void prompt_progress(int64_t prompt_tokens, int64_t cached_tokens, int64_t read_tokens);
     // why the request failed, in the words its response gives; the first reason is kept
     void set_error(const std::string & message);
     const std::string & id() const { return request_id; }
@@ -70,6 +76,7 @@ struct server_usage_request {
     std::mutex                        error_mutex;
     std::string                       error;
     std::atomic<int>                  outcome{ SERVER_USAGE_FAILED };
+    std::atomic<bool>                 truncated{ false };
     std::atomic<bool>                 finished{ false };
 };
 
@@ -87,6 +94,14 @@ struct server_usage_log : std::enable_shared_from_this<server_usage_log> {
     // finish every request still open; the server calls this after its loop has stopped
     void finish_open();
 
+    // the server's own state: it began to load the model; it answers, with the context it loaded the model with,
+    // the model's trained context and the context the launch asked for (0 when it left it to the server); it
+    // could not load the model, and why (the first error the engine logged while loading); it is stopping
+    void server_loading();
+    void server_ready(int64_t context, int64_t trained_context, int64_t requested_context);
+    void server_failed(const std::string & error);
+    void server_stopping();
+
   private:
     friend struct server_usage_request;
 
@@ -100,11 +115,14 @@ struct server_usage_log : std::enable_shared_from_this<server_usage_log> {
         int64_t              cached_tokens;
         int64_t              prompt_us;
         int64_t              output_us;
+        bool                 truncated;
         std::string          error;
     };
 
     void request_received_locked(const std::string & request_id, const server_usage_caller & caller);
     void usage_finalized(const std::string & request_id, const final_usage & usage);
+    void prompt_progress(const std::string & request_id, int64_t prompt_tokens, int64_t cached_tokens,
+                         int64_t read_tokens);
     void forget(const server_usage_request * request);
     // append one complete line; the caller holds mutex
     void write_locked(std::string line);

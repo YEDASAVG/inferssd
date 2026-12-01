@@ -131,6 +131,14 @@ std::string client_name(std::string key) {
     return printable(key, 10);
 }
 
+// the fields every record starts with
+json event_head(const std::string & run_id, uint64_t seq, const char * type) {
+    return {
+        { "event_id",    run_id + ":" + std::to_string(seq) },
+        { "type",        type                                },
+    };
+}
+
 const char * outcome_name(server_usage_outcome outcome) {
     switch (outcome) {
         case SERVER_USAGE_COMPLETED:
@@ -191,6 +199,14 @@ void server_usage_request::set_outcome(server_usage_outcome value) {
     outcome = value;
 }
 
+void server_usage_request::set_truncated() {
+    truncated = true;
+}
+
+void server_usage_request::prompt_progress(int64_t prompt_tokens, int64_t cached, int64_t read_tokens) {
+    log->prompt_progress(request_id, prompt_tokens, cached, read_tokens);
+}
+
 void server_usage_request::set_error(const std::string & message) {
     std::lock_guard<std::mutex> lock(error_mutex);
     if (error.empty()) {
@@ -208,7 +224,8 @@ void server_usage_request::finish() {
         reason = error;
     }
     log->usage_finalized(request_id, { server_usage_outcome(outcome.load()), input_tokens.load(), output_tokens.load(),
-                                       cached_tokens.load(), prompt_us.load(), output_us.load(), reason });
+                                       cached_tokens.load(), prompt_us.load(), output_us.load(), truncated.load(),
+                                       reason });
 }
 
 //
@@ -306,11 +323,57 @@ void server_usage_log::usage_finalized(const std::string & request_id, const fin
         { "prompt_ms",     usage.prompt_us / 1000                     },
         { "output_ms",     usage.output_us / 1000                     },
         { "outcome",       outcome_name(usage.outcome)                },
+        { "truncated",     usage.truncated                            },
     };
     if (!usage.error.empty()) {
         // the reason may hold bytes of the request, which need not be UTF-8
         line["error"] = printable(usage.error, 300);
     }
+    write_locked(line.dump());
+}
+
+void server_usage_log::prompt_progress(const std::string & request_id, int64_t prompt_tokens, int64_t cached_tokens,
+                                       int64_t read_tokens) {
+    std::lock_guard<std::mutex> lock(mutex);
+    json line = event_head(run_id, ++seq, "prompt_progress");
+    line["request_id"]    = request_id;
+    line["occurred_at"]   = utc_now();
+    line["prompt_tokens"] = prompt_tokens;
+    line["cached_tokens"] = cached_tokens;
+    line["read_tokens"]   = read_tokens;
+    write_locked(line.dump());
+}
+
+void server_usage_log::server_loading() {
+    std::lock_guard<std::mutex> lock(mutex);
+    json line = event_head(run_id, ++seq, "server_loading");
+    line["occurred_at"] = utc_now();
+    write_locked(line.dump());
+}
+
+void server_usage_log::server_ready(int64_t context, int64_t trained_context, int64_t requested_context) {
+    std::lock_guard<std::mutex> lock(mutex);
+    json line = event_head(run_id, ++seq, "server_ready");
+    line["occurred_at"]       = utc_now();
+    line["context"]           = context;
+    line["trained_context"]   = trained_context;
+    line["requested_context"] = requested_context;
+    write_locked(line.dump());
+}
+
+void server_usage_log::server_failed(const std::string & error) {
+    std::lock_guard<std::mutex> lock(mutex);
+    json line = event_head(run_id, ++seq, "server_failed");
+    line["occurred_at"] = utc_now();
+    // the engine's own words, which may quote a path or a file's bytes
+    line["error"] = printable(error, 300);
+    write_locked(line.dump());
+}
+
+void server_usage_log::server_stopping() {
+    std::lock_guard<std::mutex> lock(mutex);
+    json line = event_head(run_id, ++seq, "server_stopping");
+    line["occurred_at"] = utc_now();
     write_locked(line.dump());
 }
 
