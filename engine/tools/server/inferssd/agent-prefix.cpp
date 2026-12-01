@@ -335,9 +335,10 @@ json server_agent_request(json req, bool anthropic, const std::string & director
     const auto app = windows ? app_of(req, anthropic) : std::string();
     const auto convert = [&](const json & body) {
         auto result = anthropic ? server_chat_convert_anthropic_to_oai(body) : server_chat_convert_responses_to_chatcmpl(body);
-        // Codex CLI has two layouts as well. Its native, profiled and fallback
-        // paths all use the same client-visible turns, even without an installed pack.
-        if (app == "codex" && !result.contains(SERVER_SOURCE_HISTORY)) {
+        // Only a recognized app can switch layouts. Capture its client-visible history
+        // before profile rewrites, including when the pack is absent. Turn lookup ignores
+        // billing metadata without removing it from the ordinary Messages conversion.
+        if (!app.empty() && !result.contains(SERVER_SOURCE_HISTORY)) {
             server_restore_source_turns(result, result.at("messages").get_ref<json::array_t &>());
         }
         return result;
