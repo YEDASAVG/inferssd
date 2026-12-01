@@ -1864,11 +1864,6 @@ json server_chat_convert_anthropic_to_oai(const json & body) {
 
     const size_t first_user_context_chars = anthropic_join_environment(oai_messages);
     anthropic_demote_mid_conversation_system_messages(oai_messages);
-    if (server_identifier_env::current().windows) {
-        // The billing nonce changes between turns of the same Claude session.
-        server_strip_anthropic_billing_header(oai_messages);
-        server_restore_source_turns(oai_body, oai_messages.get_ref<json::array_t &>());
-    }
     oai_body["messages"] = oai_messages;
     if (first_user_context_chars > 0) {
         // read and removed by oaicompat_chat_params_parse
