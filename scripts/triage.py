@@ -6,7 +6,7 @@ An issue form already sets its type label (bug, app, model-request, enhancement,
 or question). This adds the labels its answers name and assigns the issue to the owner
 of the first matching rule. When an issue's answers change, the labels the old answers
 named and the new ones do not are removed; labels added by hand stay. Pull requests are
-left to the automated reviewer (docs/development/review.md).
+left to the automated reviewer.
 
 Run by .github/workflows/triage.yml with the event from GITHUB_EVENT_NAME and
 GITHUB_EVENT_PATH. With --dry-run it prints the calls instead of making them.

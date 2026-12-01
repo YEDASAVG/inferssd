@@ -63,25 +63,26 @@ struct envelopes {
 };
 
 namespace native {
+// `gpus`: the GPUs the process uses (gpu_set); Windows reads the video memory of those discrete adapters only.
 // This process's host memory: Windows PrivateUsage less device_commit, macOS phys_footprint.
-bool process_use(uint64_t & bytes);
+bool process_use(uint64_t & bytes, const gpu_set & gpus = gpu_set::all());
 #if defined(_WIN32)
 // The process's commit (PrivateUsage), which the kernel holds against a job's memory limits.
 bool commit_use(uint64_t & bytes);
 // The video memory the process holds in the local segments of discrete adapters, which WDDM charges to its
 // commit. An adapter is discrete when it also has a non-local segment group and is not an indirect display adapter,
 // which reports the memory of the adapter it renders on; 0 without one.
-bool device_commit(uint64_t & bytes);
+bool device_commit(uint64_t & bytes, const gpu_set & gpus = gpu_set::all());
 // The video memory the process may still allocate in the local segments of the discrete adapters it holds memory on
 // (each one's budget less its usage), which WDDM will charge to its commit when it does; 0 without one.
-bool device_claimable(uint64_t & bytes);
+bool device_claimable(uint64_t & bytes, const gpu_set & gpus = gpu_set::all());
 #endif
 // Memory available to a new allocation (the system term before the floor).
-bool available(uint64_t & bytes);
+bool available(uint64_t & bytes, const gpu_set & gpus = gpu_set::all());
 // The machine's physical memory.
 bool physical(uint64_t & bytes);
 // Windows: appends the memory limits of the process's job; true with none outside a job. Elsewhere true, none.
-bool job_limits(envelopes & out);
+bool job_limits(envelopes & out, const gpu_set & gpus = gpu_set::all());
 } // namespace native
 
 // reclaimable_file and the file counters of ledger_terms stay inert here.
@@ -102,19 +103,19 @@ struct native_ledger : ledger_terms {
     // The finite envelopes in force; false when one that applies cannot be read.
     bool limits(envelopes & out) const {
         out.count = 0;
-        if (!native::job_limits(out)) { return false; }
+        if (!native::job_limits(out, gpus)) { return false; }
         if (!budget && out.count) { return true; }
         uint64_t used = 0;
-        if (!native::process_use(used)) { return false; }
+        if (!native::process_use(used, gpus)) { return false; }
         if (budget) { out.push({"budget", budget, used}); }
         else if (machine) { out.push({"machine", machine, used}); }
         else { return false; }
         return true;
     }
-    bool memory_available(uint64_t & bytes) const { return native::available(bytes); }
+    bool memory_available(uint64_t & bytes) const { return native::available(bytes, gpus); }
     bool memory_available_at_full_boost(uint64_t & bytes, uint64_t & headroom) const {
         headroom = 0;
-        return native::available(bytes);
+        return native::available(bytes, gpus);
     }
     bool update_file_reserve() { return false; }
 

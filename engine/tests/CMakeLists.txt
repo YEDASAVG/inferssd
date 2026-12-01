@@ -952,7 +952,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     target_include_directories(test-server-identifiers PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-server-identifiers PRIVATE server-context)
     inferssd_ci_test(test-server-identifiers test-server-identifiers)
-    llama_build_and_test(ssd/test-server-app-versions.cpp)
+    llama_build_and_test(ssd/test-server-app-versions.cpp WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
     target_include_directories(test-server-app-versions PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-server-app-versions PRIVATE server-context)
     inferssd_ci_test(test-server-app-versions test-server-app-versions)
@@ -985,6 +985,10 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     target_include_directories(test-server-responses-custom-tools PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-server-responses-custom-tools PRIVATE server-context)
     inferssd_ci_test(test-server-responses-custom-tools test-server-responses-custom-tools)
+    llama_build_and_test(ssd/test-server-context-tools.cpp WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+    target_include_directories(test-server-context-tools PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+    target_link_libraries(test-server-context-tools PRIVATE server-context)
+    inferssd_ci_test(test-server-context-tools test-server-context-tools)
     llama_build_and_test(ssd/test-server-code-mode.cpp WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
                          ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-qwen2.gguf)
     target_include_directories(test-server-code-mode PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
@@ -1092,6 +1096,8 @@ llama_build_and_test(test-chat-auto-parser.cpp WORKING_DIRECTORY ${PROJECT_SOURC
 llama_build_and_test(test-chat-template.cpp)
 llama_build_and_test(test-json-partial.cpp)
 llama_build_and_test(test-log.cpp)
+llama_build_and_test(test-log-timestamps.cpp)
+inferssd_ci_test(test-log-timestamps test-log-timestamps)
 llama_build_and_test(
     test-peg-parser.cpp
     peg-parser/simple-tokenize.cpp

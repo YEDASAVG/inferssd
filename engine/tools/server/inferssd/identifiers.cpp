@@ -904,7 +904,8 @@ const server_identifier_env & server_identifier_env::current() {
     return env;
 }
 
-server_identifier_map server_identifiers_apply(json & body, const server_identifier_env & env) {
+server_identifier_map server_identifiers_apply(json & body, const server_identifier_env & env,
+                                               bool working_directories_as_is) {
     pair_list pairs;
     // a home directory of a few bytes ("/", "C:\") would match too much
     const bool home = env.home.size() >= 4 && !env.home_stand_in.empty();
@@ -940,7 +941,7 @@ server_identifier_map server_identifiers_apply(json & body, const server_identif
         }
     }
     // then the working directories of Claude's environment, in any message, once the folders they may lie in are known
-    if (messages.is_array()) {
+    if (messages.is_array() && !working_directories_as_is) {
         for (auto & msg : messages) {
             auto learn = [&](std::string & text) { learn_working_directories(text, env, learned); };
             if (msg.is_object() && msg.contains("content")) {

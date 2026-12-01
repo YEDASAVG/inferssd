@@ -190,10 +190,11 @@ int64_t server_prompt_reuse_full(
 
 // The places of a prompt where the server keeps a state for later prompts (oaicompat_chat_params_parse): the end of
 // the shared prefix (the leading system messages and the tools, which every conversation with the app's setup starts
-// with) and of the context prefix (with the user's context too: the second system message of a Responses request, or
-// the environment Claude's apps send, up to the date that ends it or else the user's words), whose states go to the
-// prompt cache, and the branch points inside them, where the prompt of another user or setup is likely to part from
-// this one (where a group of tools ends, where the data in the user's context starts), which the slot keeps
+// with) and of the context prefix (with the user's context too: the second system message of a Responses request and
+// the environment Codex sends after it up to its date, or the environment Claude's apps send, up to the date that ends
+// it or else the user's words), whose states go to the prompt cache, and the branch points inside them, where the
+// prompt of another user or setup is likely to part from this one (where a group of tools ends, where the data in the
+// user's context starts and where the user's own data starts after a detail mode's), which the slot keeps
 // checkpoints at when the memory can save an earlier state after a batch (a memory that cannot, a recurrent one, keeps
 // those in the user's context inside the batch when it can: llama_state_seq_keep_at), and the states kept in the
 // prompt cache carry. 0 for none.
@@ -201,7 +202,7 @@ struct server_prompt_points {
     int64_t              n_shared  = 0;
     int64_t              n_context = 0;
     std::vector<int64_t> branch;         // sorted, each inside the shared or the context prefix
-    std::vector<int64_t> context_branch; // those of branch in the user's context (where its data starts), sorted
+    std::vector<int64_t> context_branch; // those of branch in the user's context (where its data, and the user's own data, starts), sorted
 
     // every point, sorted
     std::vector<int64_t> all() const {
@@ -228,12 +229,15 @@ struct server_prompt_points {
         return at(n_shared) || at(n_context);
     }
 
-    // the first branch point in the user's context in (n0, n1), the tokens of a batch past its first: where a memory
-    // that cannot save an earlier state keeps one inside the batch; 0 for none
+    // the last branch point in the user's context in (n0, n1), the tokens of a batch past its first: where a memory
+    // that cannot save an earlier state keeps one inside the batch; 0 for none. The points there are where the data
+    // starts, which a prompt of another detail mode parts at, and where the user's own data starts, after the mode's
+    // sections, which a prompt of the same mode and other data of the user's parts at; the prefix caches are made
+    // for each mode, so a batch that holds both keeps the later one.
     int64_t context_branch_in(int64_t n0, int64_t n1) const {
-        for (const int64_t n : context_branch) {
-            if (n > n0 && n < n1) {
-                return n;
+        for (auto it = context_branch.rbegin(); it != context_branch.rend(); ++it) {
+            if (*it > n0 && *it < n1) {
+                return *it;
             }
         }
         return 0;
@@ -275,7 +279,8 @@ inline bool server_prompt_save_before_switch(float f_keep, common_context_seq_rm
 // and 4 tokens before the end of the prompt (the generation prompt may be rendered differently in the next turn). It
 // does not stop at the branch points: each stop reads the model's weights once more, a cost every new prompt pays for
 // a state that serves only some later ones; a memory that can save an earlier state keeps them after the batch, and a
-// recurrent one keeps those in the user's context inside it when it can (llama_state_seq_keep_at).
+// recurrent one keeps the last of those in the user's context inside it when it can (llama_state_seq_keep_at,
+// server_prompt_points::context_branch_in).
 inline bool server_prompt_batch_stops(int64_t n_done, int64_t n_prompt, const server_prompt_points & points,
                                       int64_t n_batch) {
     const int64_t n_end = n_prompt - std::min<int64_t>(n_batch, 4);

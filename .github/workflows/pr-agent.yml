@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# The automated reviewer of docs/development/review.md. It runs on a self-hosted runner that holds the
+# The automated reviewer of pull requests. It runs on a self-hosted runner that holds the
 # reviewer and its device tools (PR_AGENT names its entry point); nothing from the pull request runs here.
 name: pr-agent
 

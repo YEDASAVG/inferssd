@@ -331,6 +331,19 @@ inline constexpr const char * SERVER_USER_CONTEXT_SYSTEM_MESSAGE = "inferssd_use
 // reads and removes it, and counts the data again once the identifiers' stand-ins are in it (inferssd/identifiers.h).
 inline constexpr const char * SERVER_USER_CONTEXT_DATA_CHARS = "inferssd_user_context_data_chars";
 
+// A chat request field set with SERVER_USER_CONTEXT_DATA_CHARS when the data opens with the sections of a detail mode,
+// which every user of the mode has: their number of characters, from the data's start (after the blank line before
+// it). The user's own data follows them (the skills of the user's own roots, the commands approved, the tools
+// deferred, the tools of the user's MCP servers), and the server keeps a state where it starts as well.
+// oaicompat_chat_params_parse reads and removes it.
+inline constexpr const char * SERVER_USER_CONTEXT_MODE_DATA_CHARS = "inferssd_user_context_mode_data_chars";
+
+// A chat request field set by the conversion of a Responses request (server_chat_convert_responses_to_chatcmpl): the
+// names of the tools that the request's user context offers as text at its end, with the data there (the tools of the
+// MCP servers that not every user of the app has, see inferssd/app-versions.h). oaicompat_chat_params_parse reads and
+// removes it, renders the prompt without them, and builds the grammar and the parser of the reply with every tool.
+inline constexpr const char * SERVER_CONTEXT_TOOLS = "inferssd_context_tools";
+
 // A chat request field set by the conversion of a Responses request (server_chat_convert_responses_to_chatcmpl): the
 // names of its custom tools as the prompt offers them, each a function of the one string argument "input".
 // oaicompat_chat_params_parse offers them after the other tools (server_order_tools) and passes the field on; the task
@@ -348,10 +361,21 @@ inline constexpr const char * SERVER_CODE_MODE = "inferssd_code_mode";
 // the number of characters at the start of the first user message's text (its text parts in order) that are the
 // user's context, ahead of the user's own words: the system reminders that open the message and the environment block
 // that Claude Code and the Claude desktop app send after it, moved there, up to the date that ends the block when it
-// ends with one, which changes each day. The server keeps a state there, the context prefix.
+// ends with one, which changes each day. Set by the conversion of a Responses request too
+// (server_chat_convert_responses_to_chatcmpl): the environment Codex and the ChatGPT desktop app open the
+// conversation with, up to the date and the time zone, moved to its end. The server keeps a state there, the context
+// prefix.
 // oaicompat_chat_params_parse reads and removes it, and counts the characters again once the identifiers' stand-ins
 // are in them (inferssd/identifiers.h).
 inline constexpr const char * SERVER_FIRST_USER_CONTEXT_CHARS = "inferssd_first_user_context_chars";
+
+// A chat request field set with SERVER_FIRST_USER_CONTEXT_CHARS by the conversion of a Claude Code request whose
+// working directories went to the user's part of the environment, after the state the server keeps
+// (server_chat_convert_anthropic_to_oai): they then keep their place under the home's stand-in, and only the folder
+// of Claude Code's memory for the project, in the system prompt, gets the stand-in of a project folder
+// (inferssd/identifiers.h), so a folder beside the working directory is where the model sees it.
+// oaicompat_chat_params_parse reads and removes it.
+inline constexpr const char * SERVER_WORKING_DIRECTORIES_AS_IS = "inferssd_working_directories_as_is";
 
 json oaicompat_chat_params_parse(
     json & body, /* openai api json semantics */

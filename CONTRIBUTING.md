@@ -28,9 +28,9 @@ assigns each new issue to an owner.
 - Pull requests are squash-merged, so the pull request title becomes the commit title on `main`.
 - Keep internal code names, task numbers, machine names, run IDs, credentials, personal paths, private
   addresses and links to private repositories out of code, branch names, commits, pull requests and issues.
-- Pull requests are reviewed, verified on devices and merged by an automated reviewer that follows
-  [pull request review](docs/development/review.md). It takes pull requests from collaborators with write
-  access on its own; for other authors, a maintainer reads the change first and then starts it.
+- Pull requests are reviewed, verified on devices and merged by an automated reviewer. It takes pull
+  requests from collaborators with write access on its own; for other authors, a maintainer reads the change
+  first and then starts it.
 
 ### Pull request titles
 

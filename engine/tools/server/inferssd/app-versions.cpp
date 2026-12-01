@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <initializer_list>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -1192,6 +1193,79 @@ const namespace_definition codex_common_namespaces[] = {
     },
 };
 
+// The description of a tool that one version of an app sends, and the description the server renders for it.
+struct tool_description {
+    const char * tool;
+    const char * from;
+    const char * to;
+};
+
+// From the requests of the Claude desktop app's agent 2.1.331 on macOS (app 7.37095.0; from) and 2.1.330 (to): 2.1.331
+// adds sentences on tasks that moved to the cloud (movedToCloud), which a Claude account offers and the third-party
+// gateway profile the WiCi app sets up does not.
+const tool_description claude_desktop_descriptions[] = {
+    {
+        "mcp__scheduled-tasks__list_scheduled_tasks",
+        "List all scheduled tasks with their current state. Use this to discover existing tasks and their IDs before "
+        "updating them.\n\nReturns each task's taskId, title (when one is set), description, schedule "
+        "(human-readable), cronExpression, fireAt (ISO timestamp if one-time), enabled state, nextRunAt (ISO "
+        "timestamp), and lastRunAt (ISO timestamp). A long description is cut and ends in \"...\": don't send the "
+        "cut text back in an update. `notRead`, where present, says why the task's file could not be read: tell the "
+        "user. `movedToCloud`, where present, says that the entry is the copy on this computer of a task that moved "
+        "to the cloud. Switching a paused copy on can make the task run in both places, so do that only if the user "
+        "asks. update_scheduled_task may refuse it, and its error then says why. A copy that is already on may be "
+        "running in both places, and `movedToCloud` then says what to tell the user. `waiting`, where present, means "
+        "that a run is due and has not started, and names what holds it where that is known; nextRunAt is then the "
+        "run after it. Two exceptions: \"last run failed; will be retried automatically\", or words that end in "
+        "\"retry of a failed run\", mean that the run started and failed, and that the app will start it again by "
+        "itself once nothing holds it; `not_available` alone, on a task that runs on an SSH host or in WSL, says "
+        "only that this app can't start runs there right now, whether or not one is due; `not_available, run_due` "
+        "means that one is. Each entry also includes a `path` to the task's SKILL.md " "\xe2\x80\x94"
+        " Read it to see the current prompt. `model`, where present, is the model the task asks for.",
+        "List all scheduled tasks with their current state. Use this to discover existing tasks and their IDs before "
+        "updating them.\n\nReturns each task's taskId, title (when one is set), description, schedule "
+        "(human-readable), cronExpression, fireAt (ISO timestamp if one-time), enabled state, nextRunAt (ISO "
+        "timestamp), and lastRunAt (ISO timestamp). A long description is cut and ends in \"...\": don't send the "
+        "cut text back in an update. `notRead`, where present, says why the task's file could not be read: tell the "
+        "user. `waiting`, where present, means that a run is due and has not started, and names what holds it where "
+        "that is known; nextRunAt is then the run after it. Two exceptions: \"last run failed; will be retried "
+        "automatically\", or words that end in \"retry of a failed run\", mean that the run started and failed, and "
+        "that the app will start it again by itself once nothing holds it; `not_available` alone, on a task that "
+        "runs on an SSH host or in WSL, says only that this app can't start runs there right now, whether or not one "
+        "is due; `not_available, run_due` means that one is. Each entry also includes a `path` to the task's "
+        "SKILL.md " "\xe2\x80\x94"
+        " Read it to see the current prompt. `model`, where present, is the model the task asks for.",
+    },
+    {
+        "mcp__scheduled-tasks__update_scheduled_task",
+        "Update an existing scheduled task. taskId must be an exact ID from list_scheduled_tasks. To see the current "
+        "prompt before editing it, Read the `path` returned by list_scheduled_tasks.\n\nSupports partial updates "
+        "\xe2\x80\x94"
+        " only supply the fields you want to change:\n- title: Rename the task as shown in the task list (any "
+        "characters; empty string reverts to the taskId in sentence case)\n- prompt: Replace the instructions Claude "
+        "executes on each run\n- description: Replace the one-line summary shown in the sidebar\n- cronExpression: "
+        "Change or set a recurring schedule (5-field cron string in LOCAL time, not UTC). Clears any one-time "
+        "fireAt.\n- fireAt: Change or set a one-time run (ISO 8601 timestamp with offset, must be in the future). "
+        "Clears any cron schedule and re-arms the task.\n- enabled: Pass false to pause automatic runs, true to "
+        "resume them (may be refused for a `movedToCloud` copy)\n- notifyOnCompletion: Pass true to receive a "
+        "notification each time the task finishes a run; pass false to stop\n\n**Note on timing:** Recurring tasks "
+        "apply a small deterministic delay of several minutes at dispatch time to balance server load. One-time "
+        "tasks fire without delay.",
+        "Update an existing scheduled task. taskId must be an exact ID from list_scheduled_tasks. To see the current "
+        "prompt before editing it, Read the `path` returned by list_scheduled_tasks.\n\nSupports partial updates "
+        "\xe2\x80\x94"
+        " only supply the fields you want to change:\n- title: Rename the task as shown in the task list (any "
+        "characters; empty string reverts to the taskId in sentence case)\n- prompt: Replace the instructions Claude "
+        "executes on each run\n- description: Replace the one-line summary shown in the sidebar\n- cronExpression: "
+        "Change or set a recurring schedule (5-field cron string in LOCAL time, not UTC). Clears any one-time "
+        "fireAt.\n- fireAt: Change or set a one-time run (ISO 8601 timestamp with offset, must be in the future). "
+        "Clears any cron schedule and re-arms the task.\n- enabled: Pass false to pause automatic runs, true to "
+        "resume them\n- notifyOnCompletion: Pass true to receive a notification each time the task finishes a run; "
+        "pass false to stop\n\n**Note on timing:** Recurring tasks apply a small deterministic delay of several "
+        "minutes at dispatch time to balance server load. One-time tasks fire without delay.",
+    },
+};
+
 // The value at a path of keys in a JSON object, or nullptr.
 json * at_path(json & value, std::initializer_list<const char *> keys) {
     json * at = &value;
@@ -1345,4 +1419,37 @@ void server_add_codex_common_tools(std::vector<json> & tools, bool windows) {
             tools.push_back(json::parse(windows && d.windows != nullptr ? d.windows : d.others));
         }
     }
+}
+
+bool server_mcp_server_every_user_has(const std::string & ns) {
+    return ns == "mcp__codex_tui" ||
+           std::any_of(std::begin(codex_common_namespaces), std::end(codex_common_namespaces),
+                       [&](const namespace_definition & d) { return ns == d.name; });
+}
+
+void server_unify_claude_desktop_tool(json & tool) {
+    if (!tool.is_object() || !tool.contains("name") || !tool.contains("description")) {
+        return;
+    }
+    for (const tool_description & d : claude_desktop_descriptions) {
+        if (tool.at("name") == d.tool && tool.at("description") == d.from) {
+            tool["description"] = d.to;
+        }
+    }
+}
+
+bool server_claude_mcp_server_app_has(const std::string & server) {
+    // the servers the requests of the Claude desktop app 7.37095.0 offered in its Claude (agent 2.1.331) and Code modes
+    static const char * const own[] = { "cowork", "plugins", "scheduled-tasks", "session_info",
+                                        "skills", "workspace", "terminal",        "Claude_Browser" };
+    return server.rfind("ccd_", 0) == 0 ||
+           std::any_of(std::begin(own), std::end(own), [&](const char * name) { return server == name; });
+}
+
+bool server_claude_code_skill_app_has(const std::string & name) {
+    // the skills Claude Code 2.1.332 listed in a setup without skills of the user's
+    static const char * const own[] = { "dataviz", "update-config", "keybindings-help", "code-review", "simplify",
+                                        "fewer-permission-prompts", "loop", "claude-api", "workflow-authoring", "run",
+                                        "plugin-authoring", "init", "security-review" };
+    return std::any_of(std::begin(own), std::end(own), [&](const char * own_name) { return name == own_name; });
 }
