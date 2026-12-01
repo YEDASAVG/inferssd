@@ -55,7 +55,7 @@ curl -fsSL https://github.com/wici-ai/inferssd/releases/latest/download/install.
 irm https://github.com/wici-ai/inferssd/releases/latest/download/install.ps1 | iex
 ```
 
-在 macOS 15 或更高版本（Apple 芯片）以及 Windows 10 或 11（x64）上，安装程序会下载该版本预编译的 [macOS](macos-package.md) 或 [Windows](windows-package.md) 包，不需要开发工具。在 Linux 上，它会针对机器的 CPU 和 GPU 从源码编译该版本，大约需要 2 到 12 分钟，需要 Git、Python 3.9 或更高版本、C/C++ 编译器、带 cgroup v2 的 systemd，以及与 GPU 对应的 CUDA 工具包或 ROCm HIP SDK。安装程序在独立环境中工作，不使用 `sudo`。如果它打印了 PATH 说明，请按说明操作。
+在 macOS 15 或更高版本（Apple 芯片）以及 Windows 10 或 11（x64）上，安装程序会下载该版本预编译的 [macOS](macos-package.md) 或 [Windows](windows-package.md) 包，不需要开发工具。在 Linux 上，它会针对机器的 CPU 和 GPU 从源码编译该版本，大约需要 2 到 12 分钟，需要 Git、Python 3.9 或更高版本、C/C++ 编译器、带 cgroup v2 的 systemd，以及与 GPU 对应的 CUDA 工具包或 ROCm HIP SDK。安装程序在独立环境中工作，不使用 `sudo`。如果它打印了 PATH 说明，请按说明操作。在带 NVIDIA GPU 的 Linux 上，也可以用该版本的 [Docker 镜像](docker.md)，不需要编译。
 
 然后启动模型：
 

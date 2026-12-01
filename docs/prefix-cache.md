@@ -92,7 +92,12 @@ The state carries checkpoints where the prompts of other users or setups are lik
 such as Gemma 4, keeps one at each group of tools and where the data in the user's context starts. Supported
 Qwen3-Next and Qwen3.5/3.6 hybrid models can keep the point where that data starts during a single-sequence
 text ubatch. A request of the same app and setup that parts there, in the app's other mode or with commands the
-user approved, can resume from that checkpoint.
+user approved, can resume from that checkpoint. So can one with MCP servers of the user's own: in Codex and ChatGPT
+desktop app requests the server offers their tools as text with that data, at the end of the user's context, and the
+template's tool list at the top of the prompt keeps the tools every user has, the app's own and those of the MCP
+servers another installed app adds, which the server gives every request. The model still calls them as any other
+tool. Codex's list of skills is split the same way: Codex's system skills and the OpenAI plugins the apps bundle stay,
+and the skills the user installed go to the end of the context.
 
 The stand-ins are those of the system the server runs on, so a server renders another system's requests as that
 system's servers do only when told which system they come from. With `INFERSSD_IDENTIFIERS_OS` set to `macos`,

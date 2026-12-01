@@ -84,6 +84,57 @@ def test_linux_negative_envelope(tmp_path, monkeypatch, file, value, error):
 
 
 @posix
+def test_linux_container_cgroup_is_the_envelope(tmp_path, monkeypatch):
+    # In a container's cgroup namespace the process sits at the root, which carries its limits.
+    p = policy(tmp_path, "linux")
+    files = {
+        "/proc/self/cgroup": "0::/\n",
+        "/proc/123/cgroup": "0::/\n",
+        "/proc/123/limits": "Max locked memory 4096 8192 bytes\n",
+        "/proc/meminfo": "MemTotal: 2000000 kB\nMemAvailable: 1000000 kB\n",
+        "/sys/fs/cgroup/memory.max": str(p.memory_budget_bytes),
+        "/sys/fs/cgroup/memory.swap.max": "0",
+        "/sys/fs/cgroup/memory.current": "100",
+        "/sys/fs/cgroup/memory.peak": "200",
+        "/sys/fs/cgroup/memory.events": "oom 0\noom_kill 0\n",
+    }
+    monkeypatch.setattr(Path, "read_text", lambda self, *a, **kw: files[str(self)])
+    monkeypatch.setattr(Path, "exists", lambda self: str(self) in files)
+    monkeypatch.setattr(resources.sys, "platform", "linux")
+    monkeypatch.setattr(resources.resource, "getrlimit", lambda _: (4096, 8192))
+    runtime = resources.Resources(p)
+    assert runtime.prepare()["scope"] == "/sys/fs/cgroup"
+    assert runtime.sample(123)["available_bytes"] == 1000000 * 1024
+    files["/sys/fs/cgroup/memory.swap.max"] = "max"
+    with pytest.raises(RuntimeError, match="zero-swap"):
+        runtime.sample(123)
+
+
+@pytest.mark.parametrize(
+    "group,expected",
+    [
+        ("0::/\n", ("17179869184", "0")),  # a container's own cgroup namespace
+        ("0::/system.slice/docker-1.scope\n", ("1024", "")),  # the host's; swap not accounted
+        ("12:memory:/docker/1\n", ("", "")),  # cgroup v1
+    ],
+)
+def test_scope_memory_reads_the_cgroup_the_process_runs_in(group, expected):
+    files = {
+        "/proc/self/cgroup": group,
+        "/sys/fs/cgroup/memory.max": "17179869184\n",
+        "/sys/fs/cgroup/memory.swap.max": "0\n",
+        "/sys/fs/cgroup/system.slice/docker-1.scope/memory.max": "1024\n",
+    }
+
+    def read(path):
+        if path not in files:
+            raise FileNotFoundError(path)
+        return files[path]
+
+    assert resources.scope_memory(read) == expected
+
+
+@posix
 @pytest.mark.parametrize(
     "soft,minimum,accepted", [(0, 4096, False), (4096, 4096, True), (None, 1 << 40, True)]
 )

@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <sstream>
 #include <unordered_set>
@@ -235,11 +236,105 @@ std::string server_chat_custom_tool_input(const std::string & arguments, bool pa
     return json_string_written(arguments, pos);
 }
 
+// The skills of the user's own skill roots, taken out of a skills_instructions part (`text`) and returned as a part of
+// their own; empty, and the text as it was, when it has none or is not laid out as Codex 0.172 writes it. Codex lists
+// the skill roots in a table whose short labels (r0, r1, ...) the skills' paths use, the user's own roots first, so one
+// skill of the user's own renumbers every other skill. The roots every user of the app has, Codex's system skills
+// (skills/.system) and the OpenAI plugins the apps bundle (plugins/cache/openai-*), stay with their skills, numbered
+// from r0 in the order sent, as for a user without skills of their own; the user's roots, numbered after them, and
+// their skills go to the returned part, with a line that says how to use them, as a small model passes over skills
+// offered there otherwise.
+static std::string responses_move_user_skills(std::string & text) {
+    static const std::string open = "<skills_instructions>", roots_heading = "### Skill roots\n",
+                             skills_heading = "### Available skills\n", close = "</skills_instructions>";
+    const size_t start = text.find_first_not_of(" \t\r\n");
+    if (start == std::string::npos || text.compare(start, open.size(), open) != 0 ||
+        text.find('\r') != std::string::npos) {
+        return "";
+    }
+    const size_t r = text.find(roots_heading);
+    const size_t s = r == std::string::npos ? r : text.find(skills_heading, r);
+    const size_t c = s == std::string::npos ? s : text.find(close, s);
+    if (c == std::string::npos) {
+        return "";
+    }
+    const auto lines_of = [](const std::string & block) {
+        std::vector<std::string> lines;
+        for (size_t at = 0; at < block.size();) {
+            const size_t nl = block.find('\n', at);
+            const size_t end = nl == std::string::npos ? block.size() : nl;
+            if (end > at) {
+                lines.push_back(block.substr(at, end - at));
+            }
+            at = end + 1;
+        }
+        return lines;
+    };
+    // the roots: (label, path, every user has it)
+    struct root { std::string label, path; bool shared; };
+    std::vector<root> roots;
+    for (const std::string & line : lines_of(text.substr(r + roots_heading.size(), s - r - roots_heading.size()))) {
+        const size_t eq = line.find("` = `");
+        if (line.compare(0, 3, "- `") != 0 || eq == std::string::npos || line.back() != '`') {
+            return "";
+        }
+        std::string path = line.substr(eq + 5, line.size() - eq - 6);
+        std::string slashes = path;
+        std::replace(slashes.begin(), slashes.end(), '\\', '/');
+        const std::string sys = "/skills/.system";
+        const bool shared = (slashes.size() >= sys.size() && slashes.compare(slashes.size() - sys.size(), sys.size(), sys) == 0) ||
+                            slashes.find("/plugins/cache/openai-") != std::string::npos;
+        roots.push_back({ line.substr(3, eq - 3), std::move(path), shared });
+    }
+    std::map<std::string, std::string> label;
+    std::vector<const root *> order;
+    for (const bool shared : { true, false }) {
+        for (const root & rt : roots) {
+            if (rt.shared == shared) {
+                label[rt.label] = "r" + std::to_string(order.size());
+                order.push_back(&rt);
+            }
+        }
+    }
+    const size_t n_shared = std::count_if(roots.begin(), roots.end(), [](const root & rt) { return rt.shared; });
+    if (n_shared == 0 || n_shared == roots.size()) {
+        return "";
+    }
+    std::string kept_skills, moved_skills;
+    for (std::string line : lines_of(text.substr(s + skills_heading.size(), c - s - skills_heading.size()))) {
+        const size_t file = line.find("(file: ");
+        const size_t slash = file == std::string::npos ? file : line.find('/', file);
+        if (line.compare(0, 2, "- ") != 0) {
+            return "";
+        }
+        bool own = false;
+        if (slash != std::string::npos) {
+            const std::string from = line.substr(file + 7, slash - file - 7);
+            const auto it = label.find(from);
+            if (it == label.end()) {
+                return "";
+            }
+            own = std::find_if(roots.begin(), roots.end(), [&](const root & rt) { return rt.label == from; })->shared == false;
+            line.replace(file + 7, from.size(), it->second);
+        }
+        (own ? moved_skills : kept_skills) += line + "\n";
+    }
+    std::string kept_roots, moved_roots;
+    for (size_t i = 0; i < order.size(); ++i) {
+        (i < n_shared ? kept_roots : moved_roots) += "- `r" + std::to_string(i) + "` = `" + order[i]->path + "`\n";
+    }
+    text = text.substr(0, r + roots_heading.size()) + kept_roots + skills_heading + kept_skills + text.substr(c);
+    return open + "\n## More skills\nThe user also installed the skills below. Use them exactly like the skills above: when a "
+           "task matches one, read its SKILL.md first. Their short paths expand with these roots.\n" + roots_heading +
+           moved_roots + skills_heading + moved_skills + close;
+}
+
 // Takes out of the user's context the data that grows as the user works and returns it, to go at the context's end:
 // the command prefixes the user approved (a list at the end of the permission instructions, one more each time the
 // user allows a command for good) and the tools the account defers (a part of its own). The sections the ChatGPT
 // desktop app adds to its app context when the user picks the detail mode Prose rather than Commands go there too,
 // first: Non-technical UI and Writing blocks, which say how to talk to the user and refer to nothing around them. The
+// skills of the user's own skill roots follow them (responses_move_user_skills). The
 // rest of the context then stays the same from one conversation and one mode to the next, and the server keeps a
 // state where the data starts. Only these move, each with the line that says what it is; the rest keeps its order.
 static std::vector<std::string> responses_move_context_data(std::vector<std::string> & context_texts) {
@@ -263,6 +358,12 @@ static std::vector<std::string> responses_move_context_data(std::vector<std::str
             }
             data.push_back(text.substr(begin + 2, end - begin - 2));
             text.erase(begin, end - begin);
+        }
+    }
+    for (auto & text : context_texts) {
+        std::string skills = responses_move_user_skills(text);
+        if (!skills.empty()) {
+            data.push_back(std::move(skills));
         }
     }
     static const std::string approved = "\n\n## Approved command prefixes\n";
@@ -921,6 +1022,51 @@ static void responses_fold_root_entries(std::string & text) {
     }
 }
 
+// JSON as Python's json.dumps writes it, and so the chat templates' tojson: ", " between items, ": " after a key.
+static std::string json_dump_spaced(const json & value) {
+    if (value.is_object()) {
+        std::string out = "{";
+        for (auto it = value.begin(); it != value.end(); ++it) {
+            out += (it == value.begin() ? "" : ", ") + json(it.key()).dump() + ": " + json_dump_spaced(it.value());
+        }
+        return out + "}";
+    }
+    if (value.is_array()) {
+        std::string out = "[";
+        for (size_t i = 0; i < value.size(); ++i) {
+            out += (i == 0 ? "" : ", ") + json_dump_spaced(value[i]);
+        }
+        return out + "]";
+    }
+    return value.dump();
+}
+
+// The text that offers, at the end of the user's context, the tools of the user's own MCP servers, which not every
+// user of the app has (server_mcp_server_every_user_has; SERVER_CONTEXT_TOOLS): the template offers the others at the
+// top of the prompt, where a tool one user has and another lacks would part their prompts there, so that every user
+// of the app shares the tools and the app's instructions, and one with such tools only the end of the context with
+// another. It says how to call them, as a small model offered tools there otherwise runs them through exec_command.
+// Each tool is a line as the chat templates write a tool, in the order given; `tools` are chat-completions tools with
+// their servers.
+static std::string responses_context_tools_text(const std::vector<std::pair<std::string, json>> & tools) {
+    std::string lines;
+    for (const auto & [server, tool] : tools) {
+        const json & function = tool.at("function");
+        json shown = { { "name", function.at("name") } };
+        if (function.contains("description")) {
+            shown["description"] = function.at("description");
+        }
+        if (function.contains("parameters")) {
+            shown["parameters"] = function.at("parameters");
+        }
+        lines += json_dump_spaced({ { "type", "function" }, { "function", shown } }) + "\n";
+    }
+    return "# More tools\n\nThe user's MCP servers add the functions below. Call them the way you call the functions "
+           "declared earlier in this prompt, with a tool call, not through exec_command or another tool. When a request "
+           "matches one of them, call it directly.\n\n<tools>\n" +
+           lines + "</tools>";
+}
+
 json server_chat_convert_responses_to_chatcmpl(const json & response_body,
         const std::vector<server_desktop_passage> & profile, bool declared_tools_only) {
     if (!response_body.contains("input")) {
@@ -1226,7 +1372,8 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body,
     if (desktop_profile) {
         chatcmpl_body[SERVER_DESKTOP_PROFILE] = true;
     }
-    if (responses_collapse_system_messages(chatcmpl_messages, &context_data_chars, desktop_profile)) {
+    const bool user_context = responses_collapse_system_messages(chatcmpl_messages, &context_data_chars, desktop_profile);
+    if (user_context) {
         // read and removed by oaicompat_chat_params_parse: the shared prefix ends with the first system message
         chatcmpl_body[SERVER_USER_CONTEXT_SYSTEM_MESSAGE] = true;
         if (context_data_chars > 0) {
@@ -1252,6 +1399,9 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body,
         std::vector<json> chatcmpl_tools;
         std::unordered_set<std::string> tool_names;
         std::vector<std::string> custom_tools; // see SERVER_CUSTOM_TOOLS
+        // the tools of the user's own MCP servers, with their server (responses_context_tools_text)
+        std::vector<std::pair<std::string, json>> context_tools;
+        std::string context_server; // the server of the namespace whose tools are being added, if one of those
         const auto add_tool = [&](json function, bool custom) {
             const std::string name = json_value(function, "name", std::string());
             if (!tool_names.insert(name).second) {
@@ -1270,6 +1420,9 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body,
                 {"type",     "function"},
                 {"function", function},
             });
+            if (!context_server.empty()) {
+                context_tools.emplace_back(context_server, chatcmpl_tools.back());
+            }
         };
         for (json resp_tool : resp_tools) {
             // the tools of Codex versions render as one (see inferssd/app-versions.h)
@@ -1284,6 +1437,7 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body,
                 // output splits the name again.
                 const std::string ns      = json_value(resp_tool, "name", std::string());
                 const std::string ns_desc = json_value(resp_tool, "description", std::string());
+                context_server = ns.rfind("mcp__", 0) == 0 && !server_mcp_server_every_user_has(ns) ? ns : "";
                 for (json sub_tool : json_value(resp_tool, "tools", json::array())) {
                     const std::string sub_type = json_value(sub_tool, "type", std::string());
                     if (ns.empty() || (sub_type != "function" && sub_type != "custom")) {
@@ -1304,6 +1458,7 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body,
                     }
                     add_tool(sub_tool, sub_type == "custom");
                 }
+                context_server.clear();
                 continue;
             }
             if (type == "custom" && !code_mode.tools.empty() &&
@@ -1346,6 +1501,24 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body,
         }
         if (!custom_tools.empty()) {
             chatcmpl_body[SERVER_CUSTOM_TOOLS] = custom_tools;
+        }
+        // The tools of the user's own MCP servers join the data at the end of the user's context
+        // (SERVER_USER_CONTEXT_DATA_CHARS) as text, and the template leaves them out (SERVER_CONTEXT_TOOLS); the request
+        // keeps them, so the model's calls of them are parsed as any other. Without the user's context, or with no
+        // other tool for the template to offer, they stay with the others.
+        if (user_context && !context_tools.empty() && context_tools.size() < chatcmpl_tools.size()) {
+            // grouped by server in the order of the servers' names, each server's tools as sent
+            std::stable_sort(context_tools.begin(), context_tools.end(),
+                             [](const auto & a, const auto & b) { return a.first < b.first; });
+            const std::string text = responses_context_tools_text(context_tools);
+            json & context = chatcmpl_body.at("messages").at(1).at("content");
+            context = context.get<std::string>() + "\n\n" + text;
+            chatcmpl_body[SERVER_USER_CONTEXT_DATA_CHARS] = context_data_chars + 2 + text.size();
+            json names = json::array();
+            for (const auto & [server, tool] : context_tools) {
+                names.push_back(tool.at("function").at("name"));
+            }
+            chatcmpl_body[SERVER_CONTEXT_TOOLS] = std::move(names);
         }
         chatcmpl_body.erase("tools");
         if (!chatcmpl_tools.empty()) {
@@ -1711,6 +1884,8 @@ json server_chat_convert_anthropic_to_oai(const json & body) {
                 if (claude_code) {
                     server_unify_claude_code_tool(tool);
                 }
+                // the tools of the Claude desktop app's agent versions render as one (see inferssd/app-versions.h)
+                server_unify_claude_desktop_tool(tool);
                 oai_tools.push_back({
                     {"type", "function"},
                     {"function", {
