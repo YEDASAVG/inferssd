@@ -69,6 +69,12 @@ all three are published, the release job attaches the archives, manifests and pi
 the GitHub release named by the version, which tags the commit when it is published. A version
 that is already a tag stops the run before anything is built. `APP_VERSIONING_TOKEN` is required.
 
+When a WiCi Infer release requires a new engine, add `scripts/desktop-compatibility.json` to the
+InferSSD release commit with the first Desktop build that needs it, for example
+`{"required_from_desktop_build": 403}`. The three latest package lists record that Desktop cutoff
+and the first engine build published under it. Later engine releases keep the announced
+dependency if the Desktop cutoff stays the same or the file is absent.
+
 The release's notes list the pull requests merged since the last release, by their titles; a
 release with highlights of its own has a section in [CHANGELOG.md](../CHANGELOG.md), which comes
 first.

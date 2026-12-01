@@ -45,6 +45,13 @@ try {
   if ($LASTEXITCODE -ne 0 -or $version.label -ne $manifest.label) { throw 'Installed package version mismatch.' }
   & $installed serve --help | Out-Null
   if ($LASTEXITCODE -ne 0) { throw 'Installed command failed.' }
+  $clipstral = Join-Path $env:INFERSSD_HOME 'current\bin\inferssd-clipstral.exe'
+  if (!(Test-Path -LiteralPath $clipstral -PathType Leaf)) { throw 'The installed Clipstral executable is missing.' }
+  $protocol = & $clipstral --protocol
+  if ($LASTEXITCODE -ne 0 -or ($protocol -join "`n") -cne 'inferssd-clipstral/1') {
+    throw 'The installed Clipstral executable failed its protocol check.'
+  }
+  Write-Output "Installed Clipstral protocol: $protocol"
   if (Test-Path -LiteralPath (Join-Path $work 'developer-tools-called')) { throw 'Installation or runtime called a developer tool.' }
   Write-Output 'Precompiled package relocated, installed and ran without developer tools.'
 } finally {

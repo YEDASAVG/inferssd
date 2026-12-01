@@ -74,6 +74,11 @@ installed=$("$INFERSSD_BIN_DIR/inferssd" --version --json)
 echo "$installed"
 [ "$(printf '%s' "$installed" | /usr/bin/plutil -extract label raw -o - -)" = "$(field label)" ] ||
     fail 'the installed engine does not report the package label'
+clipstral="$INFERSSD_HOME/current/bin/inferssd-clipstral"
+[ -x "$clipstral" ] || fail 'the installed Clipstral executable is missing'
+protocol=$("$clipstral" --protocol) || fail 'the installed Clipstral executable could not run'
+[ "$protocol" = inferssd-clipstral/1 ] || fail 'the installed Clipstral executable reports an unexpected protocol'
+echo "Installed Clipstral protocol: $protocol"
 
 echo "== Profile"
 "$INFERSSD_BIN_DIR/inferssd" profile --json >"$work/profile.json" 2>"$work/profile.log" ||

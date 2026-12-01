@@ -11,6 +11,10 @@ as the desktop app's releases do. Then the package list, the .json with the arch
 replaces latest-macos.json, latest-windows-vulkan.json or latest-windows-cuda.json, which the
 installers read. The list never moves to an older build.
 
+The optional desktop-compatibility.json beside this script declares the first
+WiCi Infer build that requires this engine release or later. An existing
+dependency stays pinned for as long as the declared Desktop cutoff is the same.
+
 The CDN keeps a file for a year, so a name never gets other bytes: a package built again for a
 version already uploaded is refused. Re-run the failed release job of the Release run that built
 it instead; it uploads the same bytes, which the service skips. See docs/macos-package.md.
@@ -34,6 +38,8 @@ LISTS = {"macos-arm64": ("darwin-arm64", "latest-macos.json", ".tar.gz"),
          "windows-x64-cuda": ("windows-x64", "latest-windows-cuda.json", ".zip")}
 # The CDN in front of the service refuses Python's default User-Agent.
 AGENT = "inferssd-publish"
+MAX_SAFE_BUILD = 9_007_199_254_740_991
+DESKTOP_COMPATIBILITY = Path(__file__).with_name("desktop-compatibility.json")
 
 
 def call(
@@ -59,12 +65,28 @@ def fail(message: str) -> None:
     sys.exit("publish-package: " + message)
 
 
+def required_desktop_build() -> int | None:
+    try:
+        metadata = json.loads(DESKTOP_COMPATIBILITY.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        fail(f"cannot read {DESKTOP_COMPATIBILITY.name}: {error}")
+    if not isinstance(metadata, dict) or metadata.keys() != {"required_from_desktop_build"}:
+        fail(f"{DESKTOP_COMPATIBILITY.name} must declare required_from_desktop_build")
+    build = metadata["required_from_desktop_build"]
+    if type(build) is not int or not 0 < build <= MAX_SAFE_BUILD:
+        fail(f"{DESKTOP_COMPATIBILITY.name} required_from_desktop_build must be a positive safe integer")
+    return build
+
+
 def main() -> None:
     if len(sys.argv) != 2:
         fail("usage: publish-package.py DIST_DIR")
     token = os.environ.get("APP_VERSIONING_TOKEN")
     if not token:
         fail("APP_VERSIONING_TOKEN is not set")
+    required_from = required_desktop_build()
     folder = Path(sys.argv[1])
     found = [(suffix, path) for suffix in LISTS for path in sorted(folder.glob(f"inferssd-*-{suffix}.json"))]
     if len(found) != 1:
@@ -88,6 +110,7 @@ def main() -> None:
     if package["schema"] != "inferssd-package 1" or not matches:
         fail(f"{archive.name} does not match {manifest.name}")
 
+    compatibility = {}
     status, body = call("GET", f"{SERVICE}/config/{listing_name}")
     if status == 200:
         current = json.loads(body)
@@ -96,8 +119,26 @@ def main() -> None:
                 f"{listing_name} already names build {current['build']} ({current.get('label')}), "
                 f"later than {package['build']}"
             )
+        previous_compatibility = current.get("compatibility")
+        if isinstance(previous_compatibility, dict):
+            compatibility.update(previous_compatibility)
     elif status != 404:
         fail(f"reading {listing_name} answered {status}")
+
+    package_compatibility = package.get("compatibility")
+    if isinstance(package_compatibility, dict):
+        compatibility.update(package_compatibility)
+    requirement = compatibility.get("app_engine_requirement")
+    if required_from is not None and (not isinstance(requirement, dict) or requirement.get("from_app_build") != required_from):
+        build = package["build"]
+        if type(build) is not int or not 0 < build <= MAX_SAFE_BUILD:
+            fail("the package build must be a positive safe integer")
+        compatibility["app_engine_requirement"] = {
+            "from_app_build": required_from,
+            "minimum_engine_build": build,
+        }
+    if compatibility:
+        package["compatibility"] = compatibility
 
     name = archive.name
     status, body = call(
