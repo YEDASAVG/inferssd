@@ -1321,7 +1321,8 @@ static std::vector<size_t> server_order_tools(json & tools, const std::vector<st
 json oaicompat_chat_params_parse(
     json & body, /* openai api json semantics */
     const server_chat_params & opt,
-    std::vector<raw_buffer> & out_files)
+    std::vector<raw_buffer> & out_files,
+    bool * out_tools_unavailable)
 {
     json llama_params;
 
@@ -1626,6 +1627,10 @@ json oaicompat_chat_params_parse(
 
     // Apply chat template to the list of messages
     auto chat_params = common_chat_templates_apply(opt.tmpls.get(), inputs);
+    if (out_tools_unavailable) {
+        *out_tools_unavailable = !inputs.tools.empty() && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE &&
+                                 chat_params.tool_calls_unsupported;
+    }
     // The tools the user's context offers (SERVER_CONTEXT_TOOLS) are in the grammar and the parser of the reply, which
     // take every tool, and not in the template's list of tools: the prompt, and its prefixes below, leave them out.
     if (inputs.tools.size() > n_shown_tools) {

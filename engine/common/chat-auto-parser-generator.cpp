@@ -46,6 +46,7 @@ common_chat_params peg_generator::generate_parser(const common_chat_template &  
     data.prompt           = common_chat_template_direct_apply(tmpl, inputs, &data.prompt_input_spans);
     data.format           = COMMON_CHAT_FORMAT_PEG_NATIVE;
     data.preserved_tokens = autoparser.preserved_tokens;
+    data.tool_calls_unsupported = autoparser.tools.format.mode == tool_format::NONE;
 
     auto parser = autoparser.build_parser(inputs);
     data.parser = parser.save();

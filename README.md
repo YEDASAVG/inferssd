@@ -174,6 +174,8 @@ hf download unsloth/DeepSeek-V4.1-Flash-1017-GGUF --include "UD-IQ1_S/*" --local
 inferssd serve -m ~/models/deepseek/UD-IQ1_S/DeepSeek-V4.1-Flash-1017-UD-IQ1_S-00001-of-00005.gguf
 ```
 
+When the active chat template cannot return tool calls, requests with optional tools can still generate text. The response includes `X-InferSSD-Tool-Calls: unavailable`, including when streaming. Requests that require a tool call return HTTP 400. Use a tool-capable template for those requests.
+
 With `serve`, open `http://127.0.0.1:8080` in your browser, or point any OpenAI-compatible client at `http://127.0.0.1:8080/v1`. Add `--host 0.0.0.0` to reach it from other devices on your network; the API has no authentication, so anyone who can reach the port can use it.
 
 The first `-hf` run downloads the model files to `~/.local/share/inferssd/models` (`%LOCALAPPDATA%\inferssd\models` on Windows) and measures your machine. Use `--model-dir /path/on/ssd` to choose the drive. There is no memory setting to choose: InferSSD uses the memory available. Stop with **Ctrl+C**, or `/exit` in chat.

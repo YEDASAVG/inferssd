@@ -182,6 +182,7 @@ struct common_chat_params {
     // Legacy renderers which transform content in ways that cannot be tracked
     // must fail closed if the input actually contains special-token spellings.
     std::vector<std::string> untracked_content;
+    bool                                tool_calls_unsupported = false; // The selected parser cannot extract tool calls.
     std::string                         grammar;
     bool                                grammar_lazy         = false;
     std::string                         generation_prompt;

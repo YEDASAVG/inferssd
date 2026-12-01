@@ -5037,45 +5037,40 @@ void server_routes::init_routes() {
         });
     };
 
-    this->post_chat_completions = [this](const server_http_req & req) {
-        auto res = create_response();
+    const auto complete_chat = [this](const server_http_req & req, json body, task_response_type type,
+                                       const server_usage_request_ptr & usage) {
+        std::vector<raw_buffer> files;
+        bool tools_unavailable = false;
+        const json parsed = oaicompat_chat_params_parse(body, meta->chat_params, files, &tools_unavailable);
+        if (tools_unavailable && body.contains("tool_choice")) {
+            const auto & choice = body.at("tool_choice");
+            if (choice == "required" || (choice.is_object() && choice.value("type", "") == "function")) {
+                throw std::invalid_argument("The active chat template cannot return the required tool call. "
+                                            "Select a template that supports tool calling.");
+            }
+        }
+        auto res = handle_completions_impl(req, SERVER_TASK_TYPE_COMPLETION, parsed, files, type, usage);
+        if (tools_unavailable) {
+            res->headers["X-InferSSD-Tool-Calls"] = "unavailable";
+        }
+        return res;
+    };
+
+    this->post_chat_completions = [this, complete_chat](const server_http_req & req) {
         // counted before the body is read, so a request that fails to parse still counts
         return counted(req, [&](const server_usage_request_ptr & usage) {
-        std::vector<raw_buffer> files;
-        json body = json::parse(req.body);
-        json body_parsed = oaicompat_chat_params_parse(
-            body,
-            meta->chat_params,
-            files);
-        return handle_completions_impl(
-            req,
-            SERVER_TASK_TYPE_COMPLETION,
-            body_parsed,
-            files,
-            TASK_RESPONSE_TYPE_OAI_CHAT,
-            usage);
+            json body = json::parse(req.body);
+            return complete_chat(req, std::move(body), TASK_RESPONSE_TYPE_OAI_CHAT, usage);
         });
     };
 
-    this->post_responses_oai = [this](const server_http_req & req) {
-        auto res = create_response();
+    this->post_responses_oai = [this, complete_chat](const server_http_req & req) {
         // counted before the body is read, so a request that fails to parse still counts
         return counted(req, [&](const server_usage_request_ptr & usage) {
-        std::vector<raw_buffer> files;
-        json body = server_chat_convert_responses_to_chatcmpl(json::parse(req.body));
-        SRV_DBG("%s\n", "Request converted: OpenAI Responses -> OpenAI Chat Completions");
-        SRV_DBG("converted request: %s\n", body.dump().c_str());
-        json body_parsed = oaicompat_chat_params_parse(
-            body,
-            meta->chat_params,
-            files);
-        return handle_completions_impl(
-            req,
-            SERVER_TASK_TYPE_COMPLETION,
-            body_parsed,
-            files,
-            TASK_RESPONSE_TYPE_OAI_RESP,
-            usage);
+            json body = server_chat_convert_responses_to_chatcmpl(json::parse(req.body));
+            SRV_DBG("%s\n", "Request converted: OpenAI Responses -> OpenAI Chat Completions");
+            SRV_DBG("converted request: %s\n", body.dump().c_str());
+            return complete_chat(req, std::move(body), TASK_RESPONSE_TYPE_OAI_RESP, usage);
         });
     };
 
@@ -5107,25 +5102,13 @@ void server_routes::init_routes() {
             TASK_RESPONSE_TYPE_OAI_ASR);
     };
 
-    this->post_anthropic_messages = [this](const server_http_req & req) {
-        auto res = create_response();
+    this->post_anthropic_messages = [this, complete_chat](const server_http_req & req) {
         // counted before the body is read, so a request that fails to parse still counts
         return counted(req, [&](const server_usage_request_ptr & usage) {
-        std::vector<raw_buffer> files;
-        json body = server_chat_convert_anthropic_to_oai(json::parse(req.body));
-        SRV_DBG("%s\n", "Request converted: Anthropic -> OpenAI Chat Completions");
-        SRV_DBG("converted request: %s\n", body.dump().c_str());
-        json body_parsed = oaicompat_chat_params_parse(
-            body,
-            meta->chat_params,
-            files);
-        return handle_completions_impl(
-            req,
-            SERVER_TASK_TYPE_COMPLETION,
-            body_parsed,
-            files,
-            TASK_RESPONSE_TYPE_ANTHROPIC,
-            usage);
+            json body = server_chat_convert_anthropic_to_oai(json::parse(req.body));
+            SRV_DBG("%s\n", "Request converted: Anthropic -> OpenAI Chat Completions");
+            SRV_DBG("converted request: %s\n", body.dump().c_str());
+            return complete_chat(req, std::move(body), TASK_RESPONSE_TYPE_ANTHROPIC, usage);
         });
     };
 

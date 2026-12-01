@@ -1417,6 +1417,8 @@ json server_chat_convert_anthropic_to_oai(const json & body) {
             std::string type = json_value(tc, "type", std::string());
             if (type == "auto") {
                 oai_body["tool_choice"] = "auto";
+            } else if (type == "none") {
+                oai_body["tool_choice"] = "none";
             } else if (type == "any" || type == "tool") {
                 oai_body["tool_choice"] = "required";
             }

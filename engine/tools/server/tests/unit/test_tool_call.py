@@ -98,6 +98,46 @@ WEATHER_TOOL = ToolDefinition(
     ),
 )
 
+@pytest.mark.parametrize("route", ["/v1/chat/completions", "/v1/responses", "/v1/messages"])
+def test_chatml_tool_capability(route: str):
+    server.jinja = True
+    server.chat_template = "chatml"
+    server.start()
+    messages = [{"role": "user", "content": "Hello"}]
+    name = TEST_TOOL["function"]["name"]
+    if route == "/v1/messages":
+        plain = {"messages": messages, "max_tokens": 1}
+        tools = [{"name": name, "input_schema": TEST_TOOL["function"]["parameters"]}]
+        none = {"type": "none"}
+        required = [{"type": "any"}, {"type": "tool", "name": name}]
+    elif route == "/v1/responses":
+        plain = {"input": messages, "max_output_tokens": 1}
+        tools = [{"type": "function", **TEST_TOOL["function"]}]
+        none = "none"
+        required = ["required", {"type": "function", "name": name}]
+    else:
+        plain = {"messages": messages, "max_tokens": 1}
+        tools = [TEST_TOOL]
+        none = "none"
+        required = ["required", {"type": "function", "function": {"name": name}}]
+
+    offered = {**plain, "tools": tools}
+    for body in [plain, {**offered, "tool_choice": none}]:
+        res = server.make_request("POST", route, body)
+        assert res.status_code == 200
+        assert "X-InferSSD-Tool-Calls" not in res.headers
+
+    for stream in [False, True]:
+        res = server.make_request("POST", route, {**offered, "stream": stream})
+        assert res.status_code == 200
+        assert res.headers["X-InferSSD-Tool-Calls"] == "unavailable"
+
+    for choice in required:
+        res = server.make_request("POST", route, {**offered, "tool_choice": choice, "stream": True})
+        assert res.status_code == 400
+        assert "template" in res.body["error"]["message"]
+
+
 def do_test_completion_with_required_tool_tiny(server: ServerProcess, tool: dict, argument_key: str | None, n_predict, **kwargs):
     body = server.make_any_request("POST", "/v1/chat/completions", data={
         "max_tokens": n_predict,

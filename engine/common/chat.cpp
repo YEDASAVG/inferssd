@@ -2329,6 +2329,7 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
         LOG_WRN("Forcing pure content template, will not render reasoning or tools separately.");
         // Create the result structure
         common_chat_params data;
+        data.tool_calls_unsupported = true;
         auto params_copy               = params;
         params_copy.reasoning_format   = COMMON_REASONING_FORMAT_NONE;
         data.prompt                    = common_chat_template_direct_apply_impl(tmpl, params_copy, std::nullopt, std::nullopt, std::nullopt, &data.prompt_input_spans);
